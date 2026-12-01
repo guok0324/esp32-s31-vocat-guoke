@@ -21,7 +21,7 @@ struct Config {
     bool cloud_guide_seen = false;  // First-boot optional cloud bind wizard dismissed/done
 };
 
-/** Immutable hardware Device ID burned in ESP32-S31 eFuse MAC (e.g. "VC-1C29-04D3-84C8"). */
+/** Hardware Device ID burned in ESP32-S31 eFuse MAC (e.g. "VC-XXXX-XXXX-XXXX"). */
 std::string permanent_device_id();
 
 /** Semantic firmware version injected via CMake PROJECT_VER (e.g. "3.2.0"). */

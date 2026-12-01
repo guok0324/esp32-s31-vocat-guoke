@@ -2,15 +2,15 @@
 
 # 🐱 ESP32-S31 VoCat Watch OS (`esp32-s31-vocat-guoke`)
 
-**基于 ESP32-S31 + ESP-IDF 6.3 + ESP-Brookesia + LVGL 9.5 的 1.85 寸 360×360 圆屏 AI 语音伴侣固件**
+**基于 ESP32-S31 的 1.85 寸 360×360 圆屏 AI 语音伴侣开源固件与云端协同平台**
 
 [![Chip](https://img.shields.io/badge/Chip-ESP32--S31-E7352C?style=flat-square&logo=espressif&logoColor=white)](https://www.espressif.com/)
-[![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v6.3-007ACC?style=flat-square)](https://github.com/espressif/esp-idf)
-[![LVGL](https://img.shields.io/badge/LVGL-v9.5-39BEF7?style=flat-square)](https://lvgl.io/)
-[![Display](https://img.shields.io/badge/Display-360%C3%97360%20QSPI%20Round-21C65A?style=flat-square)](#硬件规格与分区布局)
+[![Version](https://img.shields.io/badge/Watch%20OS-v3.2.3-0071E3?style=flat-square)](https://xiaozhi.yqreal.top)
+[![Display](https://img.shields.io/badge/Display-360%C3%97360%20Round%20Touch-21C65A?style=flat-square)](#-硬件规格与分区布局)
+[![Cloud](https://img.shields.io/badge/Cloud%20Console-xiaozhi.yqreal.top-0D9488?style=flat-square)](https://xiaozhi.yqreal.top)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-FF5500?style=flat-square)](LICENSE)
 
-[核心界面展示](#-界面与主题展示) · [功能亮点](#-核心功能亮点) · [仓库源码架构](#-仓库源码与组件架构) · [编译与烧录](#-编译与烧录指南) · [Web 总控与 Key 配置](#-web-总控与-api-key-配置) · [非商用许可](#-许可协议与非商用声明)
+[界面与主题展示](#-界面与主题展示) · [新手开荒全教程](#-新手开荒全教程从空白主板到完整体验) · [API Key 获取指南](#-api-key-获取与配置指南天气--在线音乐) · [云端监控与无线 OTA](#-云端总控远程监控与无线-ota) · [注意事项与排错](#-开荒注意事项与常见问题) · [源码编译](#-源码编译开发者进阶) · [非商用协议](#-许可协议与非商用声明)
 
 </div>
 
@@ -18,48 +18,101 @@
 
 ## ✨ 界面与主题展示
 
-> 本项目内置 1:1 像素级 HTML 圆屏交互模拟器（[`docs/ui_simulator.html`](docs/ui_simulator.html)），浏览器双击即可直接体验全套页面、手势跟手过渡与 RGB565 主题切换；下方展示图均由模拟器直接渲染。
+> 本项目内置 1:1 像素级 HTML 圆屏交互模拟器（[`docs/ui_simulator.html`](docs/ui_simulator.html)），浏览器双击即可直接体验全套页面、手势跟手过渡与三套主题切换；你也可以访问官网 👉 **[https://xiaozhi.yqreal.top](https://xiaozhi.yqreal.top)** 体验动态交互预览。
 
-### 1. 三套可热切换 RGB565 视觉主题
+### 1. 三套可热切换视觉主题
 
-可在手表 **设置 → 主题风格** 或 **局域网 Web 总控台** 中一键实时切换，并持久化保存至 NVS 分区：
+可在手表 **设置 → 主题风格**、**局域网 Web 总控台** 或 **云端控制台** 中一键实时切换，自动持久保存至板载 NVS：
 
-![三套可热切换 RGB565 视觉主题](docs/images/themes-showcase.png)
+![三套可热切换视觉主题](docs/images/themes-showcase.png)
 
-### 2. 核心功能界面全览
+### 2. 核心圆屏功能界面全览
 
 ![ESP32-S31 VoCat Watch OS 核心界面全览](docs/images/screens-overview.png)
 
 ---
 
-## 🚀 核心功能亮点
+## 🚀 核心功能亮点（v3.2.3）
 
-### 🎨 圆屏原生 Watch OS v3.2 UI 系统
-- **零花屏专属开机动画**：启动时先向 ST77916 GRAM 刷入纯黑画面再开启背光（Recovery OTA Loader 同样全程熄屏静默升级），彻底告别上电花屏；随后以 60 FPS 呈现双轨光环与 VoCat 猫耳徽章动画，最终定格 **`ESP32-S31 VoCat`** 与 **`by guok0324`** 品牌签名。
-- **三套 RGB565 精准色板主题**：`玄黑精密表盘` / `星夜萌宠拟物` / `瑞士极简几何`，全站纯色层级对齐 5-6-5 格点，杜绝圆屏渐变色带。
-- **圆盘跟手过渡 + 表情视差**：拖动切换页面时，面板保持完整圆形边框与主题光环，底部 AI 表情层同步产生 1/4 视差滑动；关闭全屏 `clip_corner` 离屏层避免 ARGB8888 合成瓶颈，保证流畅帧率。
-- **防误触滚动拦截**：针对 125 Hz 电容触控实现惯性刹停拦截、累计位移判据与滚后冷却期，彻底解决相册/列表滑动时误点问题。
-- **负一屏三层堆叠牌组**：顶部为彩云实时天气头卡，下方提供闹钟 / 音乐 / 系统状态三层可滚动堆叠卡片，无闹钟时自动显示友好空态。
-- **通知中心媒体卡片**：实心音符盘 + 可拖动进度条切点 + 播放/暂停/切歌控制，暂停后保留常驻控制便于随时续播。
+- **零花屏定制开机动画**：上电先向屏幕刷入纯黑画面再开启背光（Recovery OTA 升级器同样全程熄屏静默刷新），彻底告别启动花屏，随后流畅呈现双轨光环、猫耳徽章与 **`ESP32-S31 VoCat / by guok0324`** 品牌动画。
+- **三套圆屏原生主题**：`玄黑精密表盘` / `星夜萌宠拟物` / `瑞士极简几何`，支持圆盘跟手拖拽过渡、底层表情视差及电容触控防误触拦截。
+- **语音对话与灵动表情**：支持离线唤醒词「你好小智」与语音对话，待机时呈现灵动眨眼互动表情。
+- **统一照片与录像相册 + 主人专属云端监控**：支持本地拍照录像归档、缩放与回放；设备主人登录云端控制台后，可随时开启**远程实时视频监控**与一键抓拍（仅设备绑定主人可查看，退出自动关闭摄像头）。
+- **彩云天气 & 双源音乐播控**：右滑负一屏即可查看彩云实况与多天预报；支持 MicroSD 本地音乐与在线搜歌点播（`jkapi.com`），下拉通知中心常驻播控条。
+- **手机级无线 OTA 升级**：手表内置「设置 → 系统更新」独立页面，清晰展示新版本号、包体大小（MB）与可滚动更新内容；支持退出页面后台静默下载、校验完成后全局弹窗询问重启，并在升级完成后自动清理 SD 卡安装包。
 
-### 📷 统一时间序相册 & 摄像头视觉
-- **照片 + MJPEG 录像统一混排**：按拍摄时间倒序呈现，支持全部 / 照片 / 录像筛选。
-- **高性能缩略图流水线**：128 项完整槽位 + 64 槽视口优先 LRU 后台解码 + 烘焙 14px 圆角，支持最高 `2560×1920` 软件 JPEG 兼容与硬件 JPEG 加速。
-- **交互增强**：照片支持全屏 `1.0× ↔ 1.8×` 缩放平移；录像支持内置播放进度控制；删除具备居中确认弹窗、单图无闪烁局部移除并自动顺延下一张。
+---
 
-### 🎵 零卡顿音频与双源播放
-- **SD 音频零内部 SRAM 预读**：通过 [`patches/asp-file-prefetch.patch`](patches/asp-file-prefetch.patch) 实现 PSRAM 128 KB 环形预读缓冲 + Core 0 独立读取任务，配合 40 MHz SDMMC 总线协商，解决播放本地 SD 音乐偶发掉帧卡顿。
-- **多音源与蓝牙音箱**：支持 SD 卡本地 MP3/WAV、在线点歌流媒体（带 HTTP 预缓冲）、蓝牙音频连接，以及基于 XiaoZhi 的语音对话与唤醒词（WakeNet9）。
+## 🧭 新手开荒全教程（从空白主板到完整体验）
 
-### 🌦 彩云天气 v2.6 与多城市管理
-- 完整接入彩云天气 v2.6 实况、未来 48 小时逐小时、未来 3 天逐天预报及生活指数。
-- 支持手表端左上角快速切换城市，及 Web 总控台可视化增删与排序城市列表。
-- **完全解耦开源**：代码仓库不含任何个人 API Key，所有 Key 均通过 Web 总控台写入板载 NVS。
+如果你刚拿到一块全新的 **VoCat ESP32-S31** 开发板，完全不需要安装任何编程环境，只需准备一根**支持数据传输的 Type-C 数据线**与 **Chrome / Edge 浏览器**，按下面 5 步即可开荒完成：
 
-### 🌐 局域网 + 云端双通道总控与手机级无线 OTA（v3.2.2）
-- **局域网 Web 总控台**：设备联网后自动启动 `http://<设备IP>`（适合相机实时流、相册下载、SD 大文件管理）。
-- **官方云端总控平台**：👉 **[https://xiaozhi.yqreal.top](https://xiaozhi.yqreal.top)**（浅色旗舰级产品展示 + 零内部 SRAM 栈占用 WSS 长连接），支持芯片熔丝永久设备号（`VC-XXXX-XXXX-XXXX`）、手表端 4 位核对码弹窗确认绑定、跨网切换主题/天气/音乐/音量/通知与管理员后台发布/编辑固件日志；首次启动提供非强制绑定向导，可随时在「设置 → 云端绑定」中管理。
-- **手机级无线 OTA + 后台下载 + 全局重启弹窗 + 控制台登录刷机**：手表内置「设置 → 系统更新」独立页面，清晰展示新版本号、安装包大小（MB）与可滚动更新日志；下载支持退出页面后在后台继续运行，SHA-256 校验完成后自动在全局顶层弹出「系统更新就绪 — 稍后 / 立即重启」确认框；16 MB Flash 采用 `ota_0 (11 MB)` + 极简 `factory` Recovery OTA Loader (`287 KB`) 两段式防变砖架构（未插 MicroSD 卡时三端均拦截提示），升级完成后自动清理 `/sdcard/.ota` 安装源文件并完整保留 NVS 配置；固件下载与 Chrome/Edge 浏览器 USB 一键刷机均收纳于登录后的云端控制台内。
+### 第一步：准备硬件与 MicroSD 卡（强烈建议）
+1. **Type-C 数据线**：务必使用能传数据的线（纯充电线电脑无法识别串口）。
+2. **MicroSD（TF）卡**：格式化为 **FAT32** 插入手表卡槽。
+   - 作用：存放照片/录像、本地 MP3 音乐，以及作为**无线 OTA 升级**的固件缓存盘。
+   - *说明*：不插 SD 卡手表仍可正常开机对话，但无法使用无线 OTA（后续升级需通过电脑 USB 刷写）。
+
+### 第二步：浏览器一键烧录出厂固件（免装环境）
+1. 打开官方云端平台 👉 **[https://xiaozhi.yqreal.top](https://xiaozhi.yqreal.top)**，点击「**进入云端控制台**」。
+2. 切换至「**快速注册**」（无需邮箱或手机号，完成滑块验证即可注册并登录）。
+3. 在控制台左侧点击「**USB 刷机与固件**」。
+4. 将 VoCat ESP32-S31 通过 USB 连接到电脑，固件选择最新的 **`Stable 稳定版 · 完整出厂包 (full.bin)`**（写入地址 `0x0`）。
+5. 点击「**连接 USB 并开始刷写**」，在浏览器弹窗中选择对应串口（Windows 通常显示为 `USB JTAG/serial debug unit (COMx)`），等待进度条走到 `100%` 自动重启即可。
+
+> [!TIP]
+> **如果浏览器一直提示连接串口失败？**
+> 按住主板上的 `BOOT` 按键不放 → 短按一下 `RST` 复位键 → 松开 `BOOT` 键，让芯片手动进入下载模式后重新点击「连接 USB 并开始刷写」。
+
+### 第三步：连接 Wi-Fi 与查看设备号
+1. 首次开机播放完 `ESP32-S31 VoCat` 开机动画后，手表会自动进入配网或连接已保存 Wi-Fi。
+2. 若尚未配网，进入手表 **设置 → Wi-Fi 网络** 或用手机连接手表配网热点完成 Wi-Fi 配置。
+3. 联网后首次开机将弹出非强制的「**绑定云端总控**」引导界面，屏幕上会显示你的专属**设备号**（格式如 `VC-XXXX-XXXX-XXXX`）。
+   - 如果想先体验本地功能，点击「**暂不绑定**」即可跳过，随时可在 **设置 → 云端绑定** 或 **设置 → 关于本机** 查看设备号。
+
+### 第四步：绑定到云端控制台（手表实体确认）
+1. 登录 **[https://xiaozhi.yqreal.top/console](https://xiaozhi.yqreal.top/console)**，点击左上角「**+ 绑定**」。
+2. 输入手表屏幕上显示的**设备号**（如 `VC-XXXX-XXXX-XXXX`）与自定义备注名（如“书桌小猫”），点击「**向手表发送绑定确认请求**」。
+3. 此时网页与手表屏幕会同步显示一组 **4 位核对码**，核对一致后在手表屏幕点击「**确认绑定**」，即完成安全绑定。
+
+### 第五步：配置天气与音乐 API Key（一次配置，升级不丢失）
+- 本开源固件**不含任何硬编码个人 Key**，请按下方指南分别获取免费/个人 Key，在**云端控制台 → 主题与密钥**或**局域网总控台（`http://<手表IP>`）**填入保存即可解锁完整天气与在线听歌功能！
+
+---
+
+## 🔑 API Key 获取与配置指南（天气 + 在线音乐）
+
+### 1. 彩云天气 API Token（实时天气、48 小时预报与多天预报）
+1. 访问彩云科技开放平台：👉 **[https://platform.caiyunapp.com/](https://platform.caiyunapp.com/)**
+2. 注册并登录个人开发者账号，进入控制台 → **创建应用**（选择天气 API v2.6，个人免费额度完全够用）。
+3. 复制生成的 **`API Token`**。
+4. 打开云端控制台（**主题与密钥**）或局域网总控台（`http://<手表IP>` → **系统配置**），将 Token 粘贴到「**彩云天气 API Token**」并点击保存；随后在「**天气与城市**」中添加你所在的城市及经纬度即可立即生效。
+
+### 2. 在线音乐 API Key（在线搜歌、点歌与流媒体播放）
+1. 访问接口平台：👉 **[https://jkapi.com](https://jkapi.com)**
+2. 注册并登录账号，在站内找到音乐搜索/解析接口（对应默认接口地址 `https://jkapi.com/api/music`）并获取你的专属 **`API Key`**。
+3. 打开云端控制台（**主题与密钥**）或局域网总控台（`http://<手表IP>` → **系统配置**），粘贴到「**在线音乐 API Key**」，选择偏好音源平台（`wy` 网易云 / `qq` QQ 音乐）并点击保存即可解锁手表在线点歌。
+
+> [!IMPORTANT]
+> **重新刷写主程序或无线 OTA 升级后需要重填 Key 吗？—— 不需要！**
+> 所有 API Key、Wi-Fi 密码、主题选择、天气城市与闹钟均保存在独立 `nvs` 分区（`0x9000`）。无线 OTA 或仅刷写 `app.bin`（`0x70000`）均**不会擦除 `nvs` 分区**。只有在你主动擦除整片 Flash 或刷写完整出厂包覆盖 `nvs` 时才需重新填写。
+
+---
+
+## 🌐 云端总控、远程监控与无线 OTA
+
+| 使用场景 | 推荐入口 | 主要能力 |
+| :--- | :--- | :--- |
+| **跨网远程管理** | **[https://xiaozhi.yqreal.top/console](https://xiaozhi.yqreal.top/console)** | 实时状态查看、主题热切换、配置天气/音乐 Key、增删城市、音乐/音量控制、推送提醒、**主人专属远程视频监控**、推送无线 OTA、Chrome USB 一键刷机 |
+| **局域网高速管理** | `http://<手表局域网IP>` | 高帧率局域网相机预览、照片与录像相册原图下载、MicroSD 卡文件上传/整理 |
+
+### 📹 云端远程实时视频监控（仅设备主人可用）
+- 在云端控制台选中你已绑定的手表，切换到「**实时监控**」标签页，选择流畅度（省流 3 FPS / 均衡 5 FPS / 高清 7 FPS），点击「**开启实时监控**」即可跨网观看手表摄像头实时画面，支持「**抓拍保存图片**」。
+- **隐私与安全保证**：服务端严格校验设备归属，**仅当前绑定的设备主人本人**可拉取画面（其他账号与站点管理员均无权查看或修改他人设备设置）；切换标签页或关闭浏览器后，手表会自动释放摄像头，防止发热与耗电。
+
+### 📲 手机级无线 OTA 升级（两段式防变砖）
+- 在手表端进入 **设置 → 系统更新**（或在 **关于本机** 点击「前往系统更新」），即可查看最新版本号、安装包大小（MB）及更新内容。
+- 点击「**下载并更新**」后，可直接退出该页面继续使用手表，下载会在后台静默进行；校验 SHA-256 完成后，屏幕顶层会自动弹出「**系统更新就绪**」提示框，点击「**立即重启**」即自动进入熄屏 Recovery Loader 完成刷写并清理 `/sdcard/.ota` 安装源文件。
 
 ---
 
@@ -69,54 +122,27 @@
 | :--- | :---: | :--- |
 | **表情首页（Emote）** | `↑` 上滑 | 拉出 **控制中心**（电量环 / Wi-Fi / 蓝牙 / 静音 / 天气 / 设置 / 亮度音量） |
 | **表情首页（Emote）** | `↓` 下滑 | 拉出 **通知中心**（音乐进度控制卡 + 实时通知列表） |
-| **表情首页（Emote）** | `→` 右滑 | 进入 **负一屏**（彩云天气头卡 + 三层堆叠卡片） |
+| **表情首页（Emote）** | `→` 右滑 | 进入 **负一屏**（彩云天气头卡 + 闹钟/音乐/系统三层堆叠卡片） |
 | **表情首页（Emote）** | `←` 左滑 | 进入 **应用桌面**（对话 / 相机 / 相册 / 音乐 / 闹钟 / 天气 / 计时 / 2048 / 设置 / 关于） |
-| **子应用页面** | `→` 左边缘右滑 | 平滑返回上级页面（桌面或表情首页） |
+| **子应用页面** | `→` 左边缘右滑 | 平滑返回上级页面（应用桌面或表情首页） |
 
 ---
 
-## 🗂 仓库源码与组件架构
+## ⚠️ 开荒注意事项与常见问题
 
-本仓库包含**全部经修改的应用层、HAL 板级驱动、GUI、系统/媒体服务与表情桥接源码**，具体分层如下：
-
-```text
-esp32-s31-vocat-guoke/
-├── README.md                                  # 项目说明与快速上手指南
-├── LICENSE                                    # PolyForm Noncommercial 1.0.0（禁止商用）
-├── NOTICE                                     # 上游 Espressif Apache-2.0 版权归属声明
-├── gen_fonts.py                               # 中文字库生成脚本（lv_font_conv）
-├── docs/
-│   ├── UI_DESIGN.md                           # 360×360 圆屏设计规范与 RGB565 色板文档
-│   ├── ui_simulator.html                      # 1:1 像素级圆屏交互模拟器（单文件可本地打开）
-│   └── images/                                # README 展示图
-├── patches/                                   # 针对 ESP-IDF / managed_components 的可复现补丁
-│   ├── asp-file-prefetch.patch                # SD 音频 128 KB PSRAM 预读环形缓冲（消除掉帧）
-│   ├── av-processor-feeder-48k.patch          # 48 kHz 音频喂流适配
-│   ├── av-processor-seek.patch                # 音频进度条 Seek 支持
-│   ├── esp-codec-audio-fixes.patch            # 音频编解码修复
-│   ├── esp-idf-s31.patch                      # ESP-IDF 6.3 针对 ESP32-S31 的适配补丁
-│   ├── esp8389-vocat-clock.patch              # VoCat ES8389 音频时钟修复
-│   ├── http-prebuffer.patch                   # 在线音频 HTTP 预缓冲
-│   └── managed-s31.patch                      # managed_components 针对 S31 的适配补丁
-└── brookesia-s31/                             # 基于 ESP-Brookesia 的完整定制源码
-    ├── hal/                                   # 板级 HAL 适配（含 VoCat S31 屏幕/触控/音频/相机）
-    ├── gui/                                   # brookesia_gui_lvgl 图形封装
-    ├── service/                               # 系统/网络/音频/视频/蓝牙/Agent/表情服务
-    │   └── expression/brookesia_expression_emote/  # 表情动画桥接与定时器层源码
-    └── examples/agent/chatbot/                # 主固件工程
-        ├── partitions_16m.csv                 # 16 MB Flash 分区表
-        ├── littlefs/                          # 提示音等内置只读资源
-        └── main/
-            ├── modules/display/               # Watch OS 全部页面、过渡动画、主题引擎与字库
-            ├── modules/media/                 # 统一相册缩略图、SW/HW JPEG 与 MJPEG 解码
-            ├── modules/weather/               # 彩云天气 v2.6 客户端与缓存服务
-            ├── modules/web/                   # 双端口局域网 Web 总控台（前后端内嵌）
-            ├── modules/config/                # NVS 持久化配置中心
-            └── modules/storage/               # 40 MHz SDMMC 与文件系统封装
-```
-
-> **关于动态表情资产（`.eaf`）与第三方依赖**：
-> 仓库已完整包含 `brookesia_expression_emote` 表情服务桥接源码；而底层的 `espressif2022/esp_emote_expression` 表情动画引擎与 `360_360` 表情资源包、`lvgl` 9.5、`esp-sr`（WakeNet9 唤醒模型）、`esp_gmf_*` 等上游托管组件，均在 `idf.py build` 时由 **ESP-IDF Component Manager** 自动下载，并由 `main/CMakeLists.txt` 中的 `build_speaker_assets_bin()` 自动打包生成 `anim_icon.bin` 烧录到 `anim_icon` 分区，无需手动整理或上传大体积二进制包。
+1. **首次刷机必须刷 `full.bin`（地址 `0x0`）**：
+   - `full.bin` 打包了引导程序（bootloader）、16 MB 两段式 OTA 分区表、WakeNet9 离线唤醒词模型、Recovery OTA 升级器、内置提示音、360×360 动态表情资产与主程序。
+   - **切勿**对空白主板只刷 `app.bin`（`0x70000`），否则缺少分区表与表情资产无法正常启动。
+2. **无线 OTA 必须插入 MicroSD 卡**：
+   - 因为 16 MB Flash 采用 `ota_0 (11 MB) + factory Recovery (1.25 MB)` 架构以最大化主程序空间，OTA 下载包暂存于 MicroSD 卡 `/sdcard/.ota/update.bin`。未插卡时手表与云端都会拦截提示，请插卡重试或登录控制台通过 USB 刷写 `app.bin`。
+3. **升级期间请保持供电**：
+   - Recovery 刷写阶段（约 15–25 秒）屏幕保持熄灭以防花屏，此时请勿拔电；即使意外断电，下一次上电 `OtaLoader` 仍会自动从 SD 卡恢复刷写，不会变砖。
+4. **天气显示“未配置 Key”或无法在线搜歌**：
+   - 请确认已在控制台正确填入并保存了**彩云天气 API Token**（`platform.caiyunapp.com`）或**在线音乐 API Key**（`https://jkapi.com`），并确保手表已连上可访问外网的 Wi-Fi。
+5. **忘记设备号或想换绑其他账号**：
+   - 设备号由芯片出厂只读 MAC 生成（格式 `VC-XXXX-XXXX-XXXX`），随时可在手表 **设置 → 云端绑定** 或 **关于本机** 中查看；如需更换绑定账号，可在原账号控制台解绑，或直接在手表 **设置 → 云端绑定** 点击「**解除绑定**」。
+6. **关于账号与隐私**：
+   - 云端注册无需邮箱/手机号，请妥善记住自己的用户名和密码；站点管理员仅可查看设备运行总览与发布固件包，无法远程修改你的手表设置或查看你的监控画面。
 
 ---
 
@@ -132,70 +158,73 @@ esp32-s31-vocat-guoke/
 | **摄像头** | SC101IOT DVP 摄像头（XCLK 52 / PCLK 51 / VSYNC 8 / DE 53 / D0–D7 57,49,50,48,56,55,54,47 / PWR 10） |
 | **外部存储** | MicroSD 卡槽（SDMMC 1-bit，最高 40 MHz：CLK 24 / CMD 25 / DAT0 20，挂载 `/sdcard`） |
 
-### 16 MB Flash 分区表（`partitions_16m.csv` · 两段式防变砖 OTA 布局）
+### 16 MB Flash 分区表（`partitions_16m.csv`）
 | 分区名 | 类型 | 偏移 | 大小 | 用途说明 |
 | :--- | :--- | :--- | ---: | :--- |
-| `nvs` | `data/nvs` | `0x9000` | `24 KB` | **独立配置分区**：保存 Wi-Fi、API Key、主题、城市与闹钟，**刷机/OTA 永不丢失** |
+| `nvs` | `data/nvs` | `0x9000` | `24 KB` | **独立配置分区**：保存 Wi-Fi、API Key、主题、城市与闹钟，**OTA/单独刷 app 永不丢失** |
 | `phy_init` | `data/phy` | `0xf000` | `4 KB` | RF 校准参数 |
 | `otadata` | `data/ota` | `0x10000` | `8 KB` | OTA 启动槽位切换数据 |
 | `model` | `data/littlefs` | `0x12000` | `376 KB` | WakeNet9 离线语音唤醒模型 |
 | `ota_0` | `app/ota_0` | `0x70000` | `11 MB` | 主程序固件区（Watch OS） |
-| `factory` | `app/factory` | `0xB70000` | `1.25 MB` | 极简 Recovery OTA 升级器（286 KB，防断电变砖） |
+| `factory` | `app/factory` | `0xB70000` | `1.25 MB` | 极简 Recovery OTA 升级器（287 KB，熄屏静默恢复防变砖） |
 | `littlefs_data` | `data/littlefs` | `0xCB0000` | `500 KB` | 内置提示音资源 |
 | `anim_icon` | `data/littlefs` | `0xD2D000` | `2880 KB` | 自动打包的 360×360 动态表情资产 |
 
 ---
 
-## 📦 编译与烧录指南
+## 💻 源码编译（开发者进阶）
 
-### 1. 环境准备
-- **ESP-IDF**：`v6.3`（需支持 `esp32s31` 目标芯片）
-- 克隆本仓库：
-  ```bash
-  git clone https://github.com/guok0324/esp32-s31-vocat-guoke.git
-  cd esp32-s31-vocat-guoke
-  ```
+### 仓库架构
+```text
+esp32-s31-vocat-guoke/
+├── README.md                                  # 项目说明与开荒全指南
+├── LICENSE / NOTICE                           # PolyForm Noncommercial 1.0.0 与上游声明
+├── gen_fonts.py                               # 中文字库生成脚本（lv_font_conv）
+├── tools/build_release_bins.py                # 一键打包 app.bin 与 16MB 合并 full.bin
+├── docs/                                      # 圆屏设计规范、1:1 HTML 模拟器与展示图
+├── patches/                                   # 针对 ESP-IDF / managed_components 的可复现补丁
+└── brookesia-s31/                             # 基于 ESP-Brookesia 的完整定制源码
+    ├── hal/ / gui/ / service/                 # 板级 HAL、LVGL 桥接、音频/视频/蓝牙/表情服务
+    └── examples/agent/
+        ├── ota_loader/                        # 287 KB 熄屏 Recovery OTA 升级器
+        └── chatbot/                           # Watch OS 主固件工程
+            ├── partitions_16m.csv
+            └── main/modules/
+                ├── cloud/                     # 云端 WSS 客户端、绑定弹窗、OTA 后台下载与视频监控推流
+                ├── display/                   # 零花屏开机动画、Watch OS 全页面、三主题引擎与字库
+                ├── media/                     # 统一相册缩略图、SW/HW JPEG 与 MJPEG 解码
+                ├── weather/                   # 彩云天气 v2.6 客户端与缓存服务
+                ├── web/                       # 双端口局域网 Web 总控台
+                ├── config/                    # NVS 持久化配置中心
+                └── storage/                   # 40 MHz SDMMC 与文件系统封装
+```
 
-### 2. 首次拉取组件并应用补丁
-首次进入工程目录执行 `reconfigure` 拉取托管组件，然后按需应用 `patches/` 目录中的补丁：
+> **关于动态表情资产与第三方组件**：底层 `esp_emote_expression` 表情动画引擎、`360_360` 表情资产包、`lvgl 9.5`、`esp-sr`（WakeNet9）等托管组件均会在 `idf.py build` 时由 ESP-IDF Component Manager 自动拉取并打包生成 `anim_icon.bin`。
 
+### 编译命令
 ```bash
+# 1. 克隆仓库（需 ESP-IDF v6.x 且支持 esp32s31）
+git clone https://github.com/guok0324/esp32-s31-vocat-guoke.git
+cd esp32-s31-vocat-guoke
+
+# 2. 首次拉取组件并按需应用 patches/ 目录下对应补丁
 cd brookesia-s31/examples/agent/chatbot
 idf.py set-target esp32s31
 idf.py reconfigure
+
+# 3. 编译主程序与 Recovery OTA 升级器
+idf.py build
+cd ../ota_loader && idf.py build
+
+# 4. 打包 app.bin 与完整出厂合并包 full.bin
+cd ../../../..
+python tools/build_release_bins.py 3.2.3
+
+# 5. 使用 esptool 烧录完整出厂包（全新主板）或仅更新主程序（保留 NVS 配置）
+esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash --compress 0x0 release/vocat-s31-v3.2.3-full.bin
+# 仅更新主程序：
+# esptool --chip esp32s31 -p COM20 -b 460800 write-flash 0x70000 release/vocat-s31-v3.2.3-app.bin
 ```
-
-> **重要补丁说明（推荐全部应用以获得完整无卡顿体验）**：
-> - `patches/esp-idf-s31.patch` → 应用至 `$IDF_PATH`
-> - `patches/asp-file-prefetch.patch`、`patches/av-processor-feeder-48k.patch`、`patches/av-processor-seek.patch`、`patches/esp-codec-audio-fixes.patch`、`patches/esp8389-vocat-clock.patch`、`patches/http-prebuffer.patch`、`patches/managed-s31.patch` → 应用至 `brookesia-s31/examples/agent/chatbot/managed_components/` 对应组件目录
-
-### 3. 编译与烧录
-```bash
-# 完整编译并烧录全部所需分区（首次烧录推荐，含 bootloader / 分区表 / 表情资产 / 主固件）
-idf.py -p COM20 build flash monitor
-```
-
-日常仅修改应用代码迭代时，可只刷写 `factory` 应用分区，**速度更快且保留全部 NVS 配置**：
-```bash
-idf.py -p COM20 app-flash
-```
-
----
-
-## 🔑 Web 总控与 API Key 配置
-
-为了开源安全，本仓库**不包含任何硬编码 API Key**。天气与在线音乐均通过局域网 Web 总控台统一配置：
-
-1. **连接设备 Wi-Fi**：在手表 **设置 → Wi-Fi 网络** 配网（或连接设备热点配网），连接成功后在 **设置 → 关于本机** 查看设备局域网 IP。
-2. **打开 Web 总控台**：同一局域网下的手机或电脑浏览器访问 `http://<设备IP>`（或 `http://<设备IP>:8080`）。
-3. **申请并填写彩云天气免费 API Key**：
-   - 打开彩云科技开发者平台：👉 **[https://platform.caiyunapp.com/](https://platform.caiyunapp.com/)**（Web 总控台「系统配置」页内亦提供直达按钮与分步引导）
-   - 注册/登录后进入控制台 → 创建应用（个人免费额度即可满足手表实时刷新需求）
-   - 复制生成的 `Token` 粘贴到 Web 总控台 **系统配置 → 彩云天气 API Key** 并点击保存，手表将立即刷新天气数据。
-
-> [!TIP]
-> **重新烧录固件需要重填 Key 吗？—— 不需要！**
-> Web 总控台保存的所有 API Key、城市列表、主题选择、闹钟及 Wi-Fi 凭据均存储在独立的 `nvs` 分区（`0x9000`）。日常执行 `idf.py flash` / `app-flash` / `esptool write-flash 0xb0000` 均**不会擦除 `nvs` 分区**，一次配置即可在后续固件升级中永久保留（仅在主动执行 `idf.py erase-flash` 清空整片 Flash 时才需重新填写）。
 
 ---
 

@@ -34,6 +34,7 @@
 
 #include "brookesia/service_helper.hpp"
 #include "modules/alarm/alarm_manager.hpp"
+#include "modules/camera_capture.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
@@ -70,6 +71,17 @@ std::atomic<bool> s_ota_busy{false};
 std::atomic<bool> s_ota_autochecked{false};
 std::atomic<bool> s_guide_shown_boot{false};
 TaskHandle_t s_wss_task = nullptr;
+
+/* Cloud live camera streaming (owner-only remote monitor) */
+std::atomic<bool> s_cam_streaming{false};
+std::atomic<int> s_cam_fps{5};
+std::atomic<int> s_cam_quality{62};
+std::atomic<int64_t> s_cam_last_ka_us{0};
+std::mutex s_cam_mu;
+std::vector<uint8_t> s_cam_pending_jpeg;
+TaskHandle_t s_cam_task = nullptr;
+uint8_t *s_ws_mask_buf = nullptr;
+size_t s_ws_mask_cap = 0;
 
 /* LVGL overlays (always mutated strictly on Display thread) */
 lv_obj_t *s_bind_overlay = nullptr;
@@ -544,30 +556,33 @@ void maybe_show_first_boot_guide()
 
         lv_obj_t *id_card = lv_obj_create(s_guide_overlay);
         watch_ui::apply_theme_card(id_card, false);
-        lv_obj_set_size(id_card, 260, 68);
+        lv_obj_set_size(id_card, 260, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_ver(id_card, 12, 0);
+        lv_obj_set_style_pad_hor(id_card, 14, 0);
+        lv_obj_set_flex_flow(id_card, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(id_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_gap(id_card, 10, 0);
         lv_obj_set_style_border_width(id_card, 1, 0);
         lv_obj_set_style_border_color(id_card, lv_color_hex(t.accent), 0);
-        lv_obj_align(id_card, LV_ALIGN_TOP_MID, 0, 122);
+        lv_obj_align(id_card, LV_ALIGN_TOP_MID, 0, 114);
         lv_obj_remove_flag(id_card, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *id_cap = lv_label_create(id_card);
         lv_obj_set_style_text_font(id_cap, &font_ui_14, 0);
         lv_obj_set_style_text_color(id_cap, lv_color_hex(t.text_sub), 0);
-        lv_label_set_text(id_cap, "永久设备号");
-        lv_obj_align(id_cap, LV_ALIGN_TOP_MID, 0, 7);
+        lv_label_set_text(id_cap, "设备号");
 
         lv_obj_t *id_val = lv_label_create(id_card);
         lv_obj_set_style_text_font(id_val, &font_ui_20, 0);
         lv_obj_set_style_text_color(id_val, lv_color_hex(t.accent), 0);
         const std::string dev_id = watch_config::permanent_device_id();
         lv_label_set_text(id_val, dev_id.c_str());
-        lv_obj_align(id_val, LV_ALIGN_BOTTOM_MID, 0, -7);
 
         lv_obj_t *note = lv_label_create(s_guide_overlay);
         lv_obj_set_style_text_font(note, &font_ui_14, 0);
         lv_obj_set_style_text_color(note, lv_color_hex(t.text_sub), 0);
         lv_label_set_text(note, "稍后可在 设置-云端绑定 开启");
-        lv_obj_align(note, LV_ALIGN_TOP_MID, 0, 200);
+        lv_obj_align(note, LV_ALIGN_TOP_MID, 0, 206);
 
         lv_obj_t *skip_btn = lv_obj_create(s_guide_overlay);
         lv_obj_remove_style_all(skip_btn);
@@ -578,7 +593,7 @@ void maybe_show_first_boot_guide()
         lv_obj_set_style_bg_color(skip_btn, lv_color_hex(t.surface_press), LV_STATE_PRESSED);
         lv_obj_set_style_border_width(skip_btn, 1, 0);
         lv_obj_set_style_border_color(skip_btn, lv_color_hex(t.rim), 0);
-        lv_obj_align(skip_btn, LV_ALIGN_TOP_MID, 0, 236);
+        lv_obj_align(skip_btn, LV_ALIGN_TOP_MID, 0, 240);
         lv_obj_add_flag(skip_btn, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_remove_flag(skip_btn, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -1134,11 +1149,94 @@ bool ws_send_frame(esp_tls_t *tls, uint8_t opcode, const uint8_t *payload, size_
     if (!tls_write_all(tls, hdr, hlen)) return false;
     if (len == 0) return true;
 
-    std::vector<uint8_t> masked(len);
-    for (size_t i = 0; i < len; ++i) {
-        masked[i] = payload[i] ^ mask[i & 3];
+    if (len > s_ws_mask_cap) {
+        uint8_t *nb = static_cast<uint8_t *>(
+            heap_caps_realloc(s_ws_mask_buf, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!nb) return false;
+        s_ws_mask_buf = nb;
+        s_ws_mask_cap = len;
     }
-    return tls_write_all(tls, masked.data(), len);
+    for (size_t i = 0; i < len; ++i) {
+        s_ws_mask_buf[i] = payload[i] ^ mask[i & 3];
+    }
+    return tls_write_all(tls, s_ws_mask_buf, len);
+}
+
+void stop_cloud_cam_stream()
+{
+    s_cam_streaming.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(s_cam_mu);
+    s_cam_pending_jpeg.clear();
+}
+
+void cloud_cam_worker(void *)
+{
+    ESP_LOGI(TAG, "Cloud camera monitor starting (fps=%d q=%d)", s_cam_fps.load(), s_cam_quality.load());
+    if (!camera_capture::acquire(camera_capture::Lease::CloudStream)) {
+        ESP_LOGW(TAG, "Cloud camera acquire failed");
+        s_cam_streaming.store(false, std::memory_order_release);
+        s_cam_task = nullptr;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    std::vector<uint8_t> jpg;
+    jpg.reserve(24 * 1024);
+    while (s_cam_streaming.load(std::memory_order_acquire) && s_running.load(std::memory_order_acquire)) {
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - s_cam_last_ka_us.load(std::memory_order_acquire) > 18000000LL) {
+            ESP_LOGI(TAG, "Cloud camera monitor keepalive timeout, stopping");
+            s_cam_streaming.store(false, std::memory_order_release);
+            break;
+        }
+        const int fps = std::clamp(s_cam_fps.load(std::memory_order_acquire), 1, 8);
+        const int q = std::clamp(s_cam_quality.load(std::memory_order_acquire), 35, 78);
+        const int64_t t0 = esp_timer_get_time();
+        jpg.clear();
+        if (camera_capture::capture_jpeg_frame(jpg, q, false) && !jpg.empty() && jpg.size() <= 65000) {
+            std::lock_guard<std::mutex> lock(s_cam_mu);
+            s_cam_pending_jpeg.swap(jpg);
+        }
+        const int elapsed_ms = static_cast<int>((esp_timer_get_time() - t0) / 1000LL);
+        const int target_ms = 1000 / fps;
+        const int wait_ms = std::max(25, target_ms - elapsed_ms);
+        vTaskDelay(pdMS_TO_TICKS(wait_ms));
+    }
+
+    camera_capture::release(camera_capture::Lease::CloudStream);
+    {
+        std::lock_guard<std::mutex> lock(s_cam_mu);
+        s_cam_pending_jpeg.clear();
+    }
+    ESP_LOGI(TAG, "Cloud camera monitor stopped");
+    s_cam_task = nullptr;
+    vTaskDelete(nullptr);
+}
+
+void start_cloud_cam_stream(int fps, int quality)
+{
+    bool is_bound = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        is_bound = s_snap.bound;
+    }
+    if (!is_bound) {
+        ESP_LOGW(TAG, "Ignoring cloud cam start: device is not bound");
+        return;
+    }
+    s_cam_fps.store(std::clamp(fps, 1, 8), std::memory_order_release);
+    s_cam_quality.store(std::clamp(quality, 35, 78), std::memory_order_release);
+    s_cam_last_ka_us.store(esp_timer_get_time(), std::memory_order_release);
+    if (s_cam_streaming.exchange(true, std::memory_order_acq_rel) && s_cam_task != nullptr) {
+        return;
+    }
+    if (s_cam_task == nullptr) {
+        if (xTaskCreatePinnedToCoreWithCaps(
+                cloud_cam_worker, "cloud_cam", 8 * 1024, nullptr, 4, &s_cam_task, 1, MALLOC_CAP_SPIRAM) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to spawn cloud_cam worker");
+            s_cam_streaming.store(false, std::memory_order_release);
+        }
+    }
 }
 
 bool ws_handshake(esp_tls_t *tls)
@@ -1280,12 +1378,25 @@ void handle_server_json(const std::string &raw)
             watch_alarm::AlarmManager::get_instance().push_notification("云端绑定成功", "已绑定账号: " + std::string(owner ? owner : ""), "云端");
         }
     } else if (mtype == "unbound") {
+        stop_cloud_cam_stream();
         {
             std::lock_guard<std::mutex> lock(s_mu);
             s_snap.bound = false;
             s_snap.owner.clear();
         }
         watch_alarm::AlarmManager::get_instance().push_notification("云端已解绑", "此手表已解除云端账号绑定", "云端");
+    } else if (mtype == "cam_stream") {
+        const char *act = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "action"));
+        if (act && std::strcmp(act, "start") == 0) {
+            cJSON *jfps = cJSON_GetObjectItemCaseSensitive(msg, "fps");
+            cJSON *jq = cJSON_GetObjectItemCaseSensitive(msg, "quality");
+            start_cloud_cam_stream(cJSON_IsNumber(jfps) ? jfps->valueint : 5,
+                                   cJSON_IsNumber(jq) ? jq->valueint : 62);
+        } else if (act && std::strcmp(act, "keepalive") == 0) {
+            s_cam_last_ka_us.store(esp_timer_get_time(), std::memory_order_release);
+        } else if (act && std::strcmp(act, "stop") == 0) {
+            stop_cloud_cam_stream();
+        }
     } else if (mtype == "ota_channel") {
         const char *ch = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "channel"));
         if (ch && (std::strcmp(ch, "stable") == 0 || std::strcmp(ch, "beta") == 0)) {
@@ -1391,6 +1502,22 @@ void cloud_wss_task(void *)
                 }
             }
 
+            /* 1b. Flush latest cloud camera JPEG frame as binary WS frame (opcode 0x02) */
+            if (s_cam_streaming.load(std::memory_order_acquire)) {
+                std::vector<uint8_t> jpg;
+                {
+                    std::lock_guard<std::mutex> lock(s_cam_mu);
+                    if (!s_cam_pending_jpeg.empty()) {
+                        jpg.swap(s_cam_pending_jpeg);
+                    }
+                }
+                if (!jpg.empty()) {
+                    if (!ws_send_frame(tls, 0x02, jpg.data(), jpg.size())) {
+                        goto disconnect;
+                    }
+                }
+            }
+
             /* 2. Periodic keepalive ping & telemetry */
             const int64_t now = esp_timer_get_time();
             if (now - last_ping_us >= 25000000LL) {
@@ -1407,10 +1534,11 @@ void cloud_wss_task(void *)
                 if (!ws_send_frame(tls, 0x01, reinterpret_cast<const uint8_t *>(txt.data()), txt.size())) goto disconnect;
             }
 
-            /* 3. Poll incoming frame (200ms slice) */
+            /* 3. Poll incoming frame (shorter slice during live camera stream for low latency) */
             uint8_t op = 0;
             std::string payload;
-            int pr = ws_poll_frame(tls, op, payload, 200);
+            const int poll_ms = s_cam_streaming.load(std::memory_order_acquire) ? 35 : 200;
+            int pr = ws_poll_frame(tls, op, payload, poll_ms);
             if (pr < 0) goto disconnect;
             if (pr == 0) continue;
 
@@ -1424,6 +1552,7 @@ void cloud_wss_task(void *)
         }
 
 disconnect:
+        stop_cloud_cam_stream();
         esp_tls_conn_destroy(tls);
         {
             std::lock_guard<std::mutex> lock(s_mu);
@@ -1467,6 +1596,7 @@ void CloudClient::start()
 
 void CloudClient::stop()
 {
+    stop_cloud_cam_stream();
     s_running.store(false);
     std::lock_guard<std::mutex> lock(s_mu);
     s_snap.connected = false;
@@ -1489,6 +1619,7 @@ CloudSnapshot CloudClient::snapshot() const
 
 void CloudClient::request_local_unbind()
 {
+    stop_cloud_cam_stream();
     {
         std::lock_guard<std::mutex> lock(s_mu);
         s_snap.bound = false;

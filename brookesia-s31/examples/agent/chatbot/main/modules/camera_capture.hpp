@@ -17,9 +17,10 @@
 namespace camera_capture {
 
 enum class Lease : uint32_t {
-    Preview   = 1u << 0,
-    WebStream = 1u << 1,
-    Snapshot  = 1u << 2,
+    Preview     = 1u << 0,
+    WebStream   = 1u << 1,
+    Snapshot    = 1u << 2,
+    CloudStream = 1u << 3,
 };
 
 constexpr int kInWidth = 1280;

@@ -884,22 +884,25 @@ void ScreenSettings::build_ui()
 
     cloud_id_card_ = lv_obj_create(page_cloud_);
     watch_ui::apply_theme_card(cloud_id_card_, false);
-    lv_obj_set_size(cloud_id_card_, 248, 74);
-    lv_obj_align(cloud_id_card_, LV_ALIGN_TOP_MID, 0, 78);
+    lv_obj_set_size(cloud_id_card_, 252, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_ver(cloud_id_card_, 12, 0);
+    lv_obj_set_style_pad_hor(cloud_id_card_, 14, 0);
+    lv_obj_set_flex_flow(cloud_id_card_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(cloud_id_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(cloud_id_card_, 10, 0);
+    lv_obj_align(cloud_id_card_, LV_ALIGN_TOP_MID, 0, 74);
     lv_obj_remove_flag(cloud_id_card_, LV_OBJ_FLAG_SCROLLABLE);
 
     label_cloud_cid_cap_ = lv_label_create(cloud_id_card_);
     lv_obj_set_style_text_font(label_cloud_cid_cap_, &font_ui_14, 0);
     lv_obj_set_style_text_color(label_cloud_cid_cap_, col(watch_ui::theme().text_sub), 0);
-    lv_label_set_text(label_cloud_cid_cap_, "永久设备号 · xiaozhi.yqreal.top");
-    lv_obj_align(label_cloud_cid_cap_, LV_ALIGN_TOP_MID, 0, 9);
+    lv_label_set_text(label_cloud_cid_cap_, "设备号 · xiaozhi.yqreal.top");
 
     label_cloud_cid_val_ = lv_label_create(cloud_id_card_);
     lv_obj_set_style_text_font(label_cloud_cid_val_, &font_ui_20, 0);
     lv_obj_set_style_text_color(label_cloud_cid_val_, col(watch_ui::theme().accent), 0);
     const std::string perm_id = watch_config::permanent_device_id();
     lv_label_set_text(label_cloud_cid_val_, perm_id.c_str());
-    lv_obj_align(label_cloud_cid_val_, LV_ALIGN_BOTTOM_MID, 0, -9);
 
     label_cloud_status_ = lv_label_create(page_cloud_);
     lv_obj_set_width(label_cloud_status_, 244);
@@ -908,14 +911,14 @@ void ScreenSettings::build_ui()
     lv_obj_set_style_text_font(label_cloud_status_, &font_ui_14, 0);
     lv_obj_set_style_text_color(label_cloud_status_, col(watch_ui::theme().text_sub), 0);
     lv_label_set_text(label_cloud_status_, "正在获取云端状态…");
-    lv_obj_align(label_cloud_status_, LV_ALIGN_TOP_MID, 0, 166);
+    lv_obj_align(label_cloud_status_, LV_ALIGN_TOP_MID, 0, 174);
 
     btn_cloud_action_ = lv_obj_create(page_cloud_);
     style_reset(btn_cloud_action_);
     lv_obj_set_size(btn_cloud_action_, 196, 50);
     lv_obj_set_style_radius(btn_cloud_action_, 25, 0);
     lv_obj_set_style_bg_opa(btn_cloud_action_, LV_OPA_COVER, 0);
-    lv_obj_align(btn_cloud_action_, LV_ALIGN_TOP_MID, 0, 232);
+    lv_obj_align(btn_cloud_action_, LV_ALIGN_TOP_MID, 0, 236);
     lv_obj_add_flag(btn_cloud_action_, LV_OBJ_FLAG_CLICKABLE);
     label_cloud_btn_ = lv_label_create(btn_cloud_action_);
     lv_obj_set_style_text_font(label_cloud_btn_, &font_ui_20, 0);

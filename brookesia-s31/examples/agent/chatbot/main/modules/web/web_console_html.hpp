@@ -523,9 +523,18 @@ input:focus,select:focus{border-color:var(--accent)}
         </select>
       </div>
       <div class="field">
-        <label>在线音乐 API Key（留空表示不修改当前 Key，存 NVS 刷机不丢失）</label>
-        <input type="password" id="cfgApiKey" placeholder="输入音乐 API Key 后点击保存">
+        <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span>在线音乐 API Key（留空表示不修改当前 Key，存 NVS 刷机不丢失）</span>
+          <a class="btn sm ghost" href="https://jkapi.com" target="_blank" rel="noopener" style="text-decoration:none">前往 jkapi.com 获取 Key ↗</a>
+        </label>
+        <input type="password" id="cfgApiKey" placeholder="粘贴在 jkapi.com 申请的音乐 API Key">
         <div class="sub" id="cfgKeyHint">当前状态：--</div>
+        <div class="sub" style="margin-top:6px;padding:8px 10px;border-radius:8px;background:rgba(56,189,248,.08);border:1px solid rgba(56,189,248,.2);line-height:1.6">
+          <strong>在线音乐 Key 获取步骤：</strong><br>
+          1. 点击右上角「前往 jkapi.com 获取 Key ↗」打开 <code>https://jkapi.com</code> 注册/登录账号；<br>
+          2. 在接口列表中开通音乐搜索与解析接口并复制专属 <code>API Key</code>；<br>
+          3. 粘贴到上方输入框点击「保存全部参数」，即刻解锁手表在线搜歌与播控（写入 NVS，后续升级不丢失）。
+        </div>
       </div>
       <div class="field">
         <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
