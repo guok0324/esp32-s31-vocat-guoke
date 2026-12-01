@@ -55,10 +55,10 @@
 - 支持手表端左上角快速切换城市，及 Web 总控台可视化增删与排序城市列表。
 - **完全解耦开源**：代码仓库不含任何个人 API Key，所有 Key 均通过 Web 总控台写入板载 NVS。
 
-### 🌐 局域网 + 云端双通道总控与无线 OTA
+### 🌐 局域网 + 云端双通道总控与无线 OTA（v3.2.1 实机已验证）
 - **局域网 Web 总控台**：设备联网后自动启动 `http://<设备IP>`（适合相机实时流、相册下载、SD 大文件管理）。
-- **官方云端总控平台**：👉 **[https://xiaozhi.yqreal.top](https://xiaozhi.yqreal.top)**（零内部 SRAM 栈占用 WSS 长连接），支持芯片熔丝永久设备号（`VC-XXXX-XXXX-XXXX`）、手表端 4 位核对码弹窗确认绑定、跨网切换主题/天气/音乐/音量/通知与管理员后台发布固件。
-- **两段式防变砖无线 OTA + 浏览器一键刷机**：16 MB Flash 采用 `ota_0 (11 MB)` + 极简 `factory` Recovery OTA Loader (`286 KB`) 架构，SD 卡暂存 SHA-256 校验后自动重启写入，断电不变砖且完整保留 NVS；全新空白主板可直接在 **[https://xiaozhi.yqreal.top/flash](https://xiaozhi.yqreal.top/flash)** 用 Chrome/Edge 一键刷入合并出厂包 `full.bin`。
+- **官方云端总控平台**：👉 **[https://xiaozhi.yqreal.top](https://xiaozhi.yqreal.top)**（零内部 SRAM 栈占用 WSS 长连接），支持芯片熔丝永久设备号（`VC-XXXX-XXXX-XXXX`）、手表端 4 位核对码弹窗确认绑定、跨网切换主题/天气/音乐/音量/通知与管理员后台发布固件；首次启动提供非强制绑定向导，可随时在「设置 → 云端绑定」中管理。
+- **两段式防变砖无线 OTA + 无卡保护 + 浏览器一键刷机**：16 MB Flash 采用 `ota_0 (11 MB)` + 极简 `factory` Recovery OTA Loader (`286 KB`) 架构，需插入 MicroSD 卡暂存并双次校验 SHA-256（未插卡时手表设置页、云端 RPC 与控制台三端均拦截并提示前往网页 USB 烧录）；`OtaLoader` 内置顺序擦写与外设电源轨管理，真机已完整实测 `v3.2.0 → v3.2.1` 无线 OTA 及中途复位自恢复，完整保留 NVS 配置；全新空白主板可直接在 **[https://xiaozhi.yqreal.top/flash](https://xiaozhi.yqreal.top/flash)** 用 Chrome/Edge 一键刷入合并出厂包 `full.bin`。
 
 ---
 

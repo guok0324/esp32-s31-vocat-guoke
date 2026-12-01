@@ -123,6 +123,8 @@ private:
     uint32_t theme_listener_ = 0;
     lv_obj_t *label_sound_sub_value_ = nullptr;
     lv_obj_t *cloud_id_card_ = nullptr;
+    lv_obj_t *label_cloud_cid_cap_ = nullptr;
+    lv_obj_t *label_cloud_cid_val_ = nullptr;
     lv_obj_t *label_cloud_status_ = nullptr;
     lv_obj_t *btn_cloud_action_ = nullptr;
     lv_obj_t *label_cloud_btn_ = nullptr;

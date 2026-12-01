@@ -24,6 +24,7 @@
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
+#include "modules/storage/storage_manager.hpp"
 #include "brookesia/service_helper.hpp"
 #include "brookesia/hal_interface/interfaces/audio/codec_player.hpp"
 #include "brookesia/hal_interface/interfaces/display/backlight.hpp"
@@ -873,30 +874,30 @@ void ScreenSettings::build_ui()
 
     cloud_id_card_ = lv_obj_create(page_cloud_);
     watch_ui::apply_theme_card(cloud_id_card_, false);
-    lv_obj_set_size(cloud_id_card_, 260, 74);
+    lv_obj_set_size(cloud_id_card_, 248, 74);
     lv_obj_align(cloud_id_card_, LV_ALIGN_TOP_MID, 0, 78);
     lv_obj_remove_flag(cloud_id_card_, LV_OBJ_FLAG_SCROLLABLE);
 
-    auto *cid_cap = lv_label_create(cloud_id_card_);
-    lv_obj_set_style_text_font(cid_cap, &font_ui_14, 0);
-    lv_obj_set_style_text_color(cid_cap, col(C_DIM), 0);
-    lv_label_set_text(cid_cap, "永久设备号 · xiaozhi.yqreal.top");
-    lv_obj_align(cid_cap, LV_ALIGN_TOP_MID, 0, 9);
+    label_cloud_cid_cap_ = lv_label_create(cloud_id_card_);
+    lv_obj_set_style_text_font(label_cloud_cid_cap_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(label_cloud_cid_cap_, col(watch_ui::theme().text_sub), 0);
+    lv_label_set_text(label_cloud_cid_cap_, "永久设备号 · xiaozhi.yqreal.top");
+    lv_obj_align(label_cloud_cid_cap_, LV_ALIGN_TOP_MID, 0, 9);
 
-    auto *cid_val = lv_label_create(cloud_id_card_);
-    lv_obj_set_style_text_font(cid_val, &font_ui_20, 0);
-    lv_obj_set_style_text_color(cid_val, col(C_BLUE), 0);
+    label_cloud_cid_val_ = lv_label_create(cloud_id_card_);
+    lv_obj_set_style_text_font(label_cloud_cid_val_, &font_ui_20, 0);
+    lv_obj_set_style_text_color(label_cloud_cid_val_, col(watch_ui::theme().accent), 0);
     const std::string perm_id = watch_config::permanent_device_id();
-    lv_label_set_text(cid_val, perm_id.c_str());
-    lv_obj_align(cid_val, LV_ALIGN_BOTTOM_MID, 0, -9);
+    lv_label_set_text(label_cloud_cid_val_, perm_id.c_str());
+    lv_obj_align(label_cloud_cid_val_, LV_ALIGN_BOTTOM_MID, 0, -9);
 
     label_cloud_status_ = lv_label_create(page_cloud_);
-    lv_obj_set_width(label_cloud_status_, 256);
+    lv_obj_set_width(label_cloud_status_, 244);
     lv_label_set_long_mode(label_cloud_status_, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(label_cloud_status_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(label_cloud_status_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(label_cloud_status_, col(C_DIM), 0);
-    lv_label_set_text(label_cloud_status_, "正在获取云端状态...");
+    lv_obj_set_style_text_color(label_cloud_status_, col(watch_ui::theme().text_sub), 0);
+    lv_label_set_text(label_cloud_status_, "正在获取云端状态…");
     lv_obj_align(label_cloud_status_, LV_ALIGN_TOP_MID, 0, 166);
 
     btn_cloud_action_ = lv_obj_create(page_cloud_);
@@ -936,16 +937,17 @@ void ScreenSettings::build_ui()
 
     auto *info_box = lv_obj_create(page_about_);
     watch_ui::apply_theme_card(info_box, false);
-    lv_obj_set_size(info_box, 260, LV_SIZE_CONTENT);
+    /* Strictly inside R_safe=172 chord at y=66 (W_safe=257.6px) */
+    lv_obj_set_size(info_box, 244, LV_SIZE_CONTENT);
     lv_obj_set_style_pad_ver(info_box, 12, 0);
-    lv_obj_set_style_pad_hor(info_box, 14, 0);
+    lv_obj_set_style_pad_hor(info_box, 12, 0);
     lv_obj_remove_flag(info_box, LV_OBJ_FLAG_SCROLLABLE);
     themed_rows_.push_back(info_box);
 
     label_about_detail_ = lv_label_create(info_box);
-    lv_obj_set_width(label_about_detail_, 232);
+    lv_obj_set_width(label_about_detail_, 218);
     lv_label_set_long_mode(label_about_detail_, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_color(label_about_detail_, col(C_TEXT), 0);
+    lv_obj_set_style_text_color(label_about_detail_, col(watch_ui::theme().text), 0);
     lv_obj_set_style_text_font(label_about_detail_, &font_ui_14, 0);
     lv_obj_set_style_text_align(label_about_detail_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(label_about_detail_, "");
@@ -953,9 +955,9 @@ void ScreenSettings::build_ui()
 
     about_ota_card_ = lv_obj_create(page_about_);
     watch_ui::apply_theme_card(about_ota_card_, false);
-    lv_obj_set_size(about_ota_card_, 260, LV_SIZE_CONTENT);
+    lv_obj_set_size(about_ota_card_, 244, LV_SIZE_CONTENT);
     lv_obj_set_style_pad_ver(about_ota_card_, 12, 0);
-    lv_obj_set_style_pad_hor(about_ota_card_, 14, 0);
+    lv_obj_set_style_pad_hor(about_ota_card_, 12, 0);
     lv_obj_set_flex_flow(about_ota_card_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(about_ota_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_gap(about_ota_card_, 8, 0);
@@ -963,22 +965,22 @@ void ScreenSettings::build_ui()
     themed_rows_.push_back(about_ota_card_);
 
     label_about_ota_ = lv_label_create(about_ota_card_);
-    lv_obj_set_width(label_about_ota_, 232);
+    lv_obj_set_width(label_about_ota_, 218);
     lv_label_set_long_mode(label_about_ota_, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(label_about_ota_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(label_about_ota_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(label_about_ota_, col(C_DIM), 0);
+    lv_obj_set_style_text_color(label_about_ota_, col(watch_ui::theme().text_sub), 0);
     lv_label_set_text(label_about_ota_, "系统更新 · 点击检测云端版本");
 
     bar_about_ota_ = lv_bar_create(about_ota_card_);
-    lv_obj_set_size(bar_about_ota_, 210, 8);
+    lv_obj_set_size(bar_about_ota_, 196, 8);
     lv_bar_set_range(bar_about_ota_, 0, 100);
     lv_bar_set_value(bar_about_ota_, 0, LV_ANIM_OFF);
     lv_obj_add_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
 
     btn_about_ota_ = lv_obj_create(about_ota_card_);
     style_reset(btn_about_ota_);
-    lv_obj_set_size(btn_about_ota_, 184, 48);
+    lv_obj_set_size(btn_about_ota_, 190, 48);
     lv_obj_set_style_radius(btn_about_ota_, 24, 0);
     lv_obj_set_style_bg_opa(btn_about_ota_, LV_OPA_COVER, 0);
     lv_obj_add_flag(btn_about_ota_, LV_OBJ_FLAG_CLICKABLE);
@@ -990,6 +992,11 @@ void ScreenSettings::build_ui()
         if (!Display::get_instance().is_click_allowed()) return;
         auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
         if (!self) return;
+        /* OTA strictly requires MicroSD card; retry mount in case user just inserted one */
+        if (!storage::sd_ready() && !storage::mount()) {
+            self->refresh_cloud_and_about();
+            return;
+        }
         const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
         if (cs.ota_stage == watch_cloud::OtaStage::Available && cs.ota_has_update) {
             watch_cloud::CloudClient::get_instance().start_ota_async();
@@ -1036,6 +1043,11 @@ void ScreenSettings::apply_theme_styles()
         lv_obj_set_style_border_width(cloud_id_card_, 1, 0);
         lv_obj_set_style_border_color(cloud_id_card_, col(t.accent), 0);
     }
+    if (label_cloud_cid_cap_) lv_obj_set_style_text_color(label_cloud_cid_cap_, col(t.text_sub), 0);
+    if (label_cloud_cid_val_) lv_obj_set_style_text_color(label_cloud_cid_val_, col(t.accent), 0);
+    if (label_cloud_status_) lv_obj_set_style_text_color(label_cloud_status_, col(t.text_sub), 0);
+    if (label_about_detail_) lv_obj_set_style_text_color(label_about_detail_, col(t.text), 0);
+    if (label_about_ota_) lv_obj_set_style_text_color(label_about_ota_, col(t.text_sub), 0);
     if (bar_about_ota_) {
         lv_obj_set_style_bg_color(bar_about_ota_, col(t.track), LV_PART_MAIN);
         lv_obj_set_style_bg_color(bar_about_ota_, col(t.accent), LV_PART_INDICATOR);
@@ -1079,7 +1091,7 @@ void ScreenSettings::destroy_ui()
     }
     page_main_ = page_theme_ = page_cloud_ = page_wifi_ = page_bluetooth_ = page_sound_ = page_display_ = page_about_ = nullptr;
     label_theme_value_ = label_cloud_value_ = label_wifi_value_ = label_bt_value_ = label_sound_value_ = label_display_value_ = nullptr;
-    cloud_id_card_ = label_cloud_status_ = btn_cloud_action_ = label_cloud_btn_ = nullptr;
+    cloud_id_card_ = label_cloud_cid_cap_ = label_cloud_cid_val_ = label_cloud_status_ = btn_cloud_action_ = label_cloud_btn_ = nullptr;
     about_ota_card_ = label_about_ota_ = bar_about_ota_ = btn_about_ota_ = label_about_ota_btn_ = nullptr;
     for (int i = 0; i < 3; ++i) {
         theme_cards_[i] = nullptr;
@@ -1183,11 +1195,7 @@ void ScreenSettings::refresh_cloud_and_about()
         lv_label_set_text(label_about_detail_, text.c_str());
 
         if (label_about_ota_ && bar_about_ota_ && btn_about_ota_ && label_about_ota_btn_) {
-            const std::string ota_txt = cs.ota_status.empty()
-                ? ("当前 v" + fw + " (" + cs.ota_channel + ")")
-                : cs.ota_status;
-            lv_label_set_text(label_about_ota_, ota_txt.c_str());
-
+            const bool sd_ok = storage::sd_ready();
             const bool show_bar = (cs.ota_stage == watch_cloud::OtaStage::Downloading ||
                                    cs.ota_stage == watch_cloud::OtaStage::Verifying ||
                                    cs.ota_stage == watch_cloud::OtaStage::ReadyReboot);
@@ -1198,19 +1206,34 @@ void ScreenSettings::refresh_cloud_and_about()
                 lv_obj_add_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
             }
 
-            if (cs.ota_stage == watch_cloud::OtaStage::Available && cs.ota_has_update) {
-                lv_obj_set_style_bg_color(btn_about_ota_, col(t.success), 0);
-                lv_obj_set_style_text_color(label_about_ota_btn_, col(0x041A0C), 0);
-                std::string btxt = "升级 v" + cs.latest_version;
-                lv_label_set_text(label_about_ota_btn_, btxt.c_str());
-            } else if (cs.ota_stage == watch_cloud::OtaStage::Checking || show_bar) {
+            if (!sd_ok && !show_bar) {
+                lv_obj_set_style_text_color(label_about_ota_, col(t.warn), 0);
+                lv_label_set_text(label_about_ota_,
+                                  "未检测到 SD 卡 · 无法无线 OTA\n请前往 xiaozhi.yqreal.top 网页烧录");
                 lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
                 lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
-                lv_label_set_text(label_about_ota_btn_, show_bar ? "升级中..." : "检测中...");
+                lv_label_set_text(label_about_ota_btn_, "无卡 · 网页刷机");
             } else {
-                lv_obj_set_style_bg_color(btn_about_ota_, col(t.accent), 0);
-                lv_obj_set_style_text_color(label_about_ota_btn_, col(t.accent_fg), 0);
-                lv_label_set_text(label_about_ota_btn_, "检查更新");
+                lv_obj_set_style_text_color(label_about_ota_, col(t.text_sub), 0);
+                const std::string ota_txt = cs.ota_status.empty()
+                    ? ("当前 v" + fw + " (" + cs.ota_channel + ")")
+                    : cs.ota_status;
+                lv_label_set_text(label_about_ota_, ota_txt.c_str());
+
+                if (cs.ota_stage == watch_cloud::OtaStage::Available && cs.ota_has_update) {
+                    lv_obj_set_style_bg_color(btn_about_ota_, col(t.success), 0);
+                    lv_obj_set_style_text_color(label_about_ota_btn_, col(0x041A0C), 0);
+                    std::string btxt = "升级 v" + cs.latest_version;
+                    lv_label_set_text(label_about_ota_btn_, btxt.c_str());
+                } else if (cs.ota_stage == watch_cloud::OtaStage::Checking || show_bar) {
+                    lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
+                    lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
+                    lv_label_set_text(label_about_ota_btn_, show_bar ? "升级中…" : "检测中…");
+                } else {
+                    lv_obj_set_style_bg_color(btn_about_ota_, col(t.accent), 0);
+                    lv_obj_set_style_text_color(label_about_ota_btn_, col(t.accent_fg), 0);
+                    lv_label_set_text(label_about_ota_btn_, "检查更新");
+                }
             }
         }
     }

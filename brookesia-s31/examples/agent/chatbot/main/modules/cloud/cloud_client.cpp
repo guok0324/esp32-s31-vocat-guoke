@@ -10,6 +10,7 @@
 #include <string>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 #include "cJSON.h"
@@ -416,7 +417,7 @@ void maybe_show_first_boot_guide()
         lv_obj_t *note = lv_label_create(s_guide_overlay);
         lv_obj_set_style_text_font(note, &font_ui_14, 0);
         lv_obj_set_style_text_color(note, lv_color_hex(t.text_sub), 0);
-        lv_label_set_text(note, "稍后可在「设置-云端绑定」开启");
+        lv_label_set_text(note, "稍后可在 设置-云端绑定 开启");
         lv_obj_align(note, LV_ALIGN_TOP_MID, 0, 200);
 
         lv_obj_t *skip_btn = lv_obj_create(s_guide_overlay);
@@ -448,6 +449,13 @@ void maybe_show_first_boot_guide()
 }
 
 /* ================= RPC COMMAND HANDLER ================= */
+bool ensure_sd_ready_for_ota()
+{
+    return storage::sd_ready() || storage::mount();
+}
+
+void report_ota_progress(const char *stage, int pct, const std::string &msg, OtaStage st_enum);
+
 void send_rpc_reply(const std::string &req_id, bool ok, cJSON *data, const std::string &err = "")
 {
     cJSON *rep = cJSON_CreateObject();
@@ -534,7 +542,7 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         if (name && name[0] != '\0') {
             ok = watch_weather::WeatherService::get_instance().add_city(name, lon, lat, true);
         }
-        send_rpc_reply(req_id, ok, build_telemetry_json(true), ok ? "" : "添加城市失败（最多 6 个）");
+        send_rpc_reply(req_id, ok, build_telemetry_json(true), ok ? "" : "添加城市失败 (最多 6 个)");
         return;
     }
 
@@ -542,7 +550,7 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         int idx = -1;
         if (cJSON *ji = cJSON_GetObjectItemCaseSensitive(params, "index"); cJSON_IsNumber(ji)) idx = ji->valueint;
         const bool ok = watch_weather::WeatherService::get_instance().remove_city(idx);
-        send_rpc_reply(req_id, ok, build_telemetry_json(true), ok ? "" : "删除城市失败（至少保留 1 个）");
+        send_rpc_reply(req_id, ok, build_telemetry_json(true), ok ? "" : "删除城市失败 (至少保留 1 个)");
         return;
     }
 
@@ -582,6 +590,12 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     }
 
     if (cmd == "ota_start") {
+        if (!ensure_sd_ready_for_ota()) {
+            report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 xiaozhi.yqreal.top 网页烧录", OtaStage::Error);
+            send_rpc_reply(req_id, false, nullptr,
+                           "手表未插入 MicroSD 卡，无法进行无线 OTA，请前往 xiaozhi.yqreal.top/flash 网页自行烧录");
+            return;
+        }
         std::string ver, url, sha;
         size_t sz = 0;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "version"); cJSON_IsString(j) && j->valuestring) ver = j->valuestring;
@@ -660,7 +674,7 @@ void ota_check_worker(void *)
     if (!ok || body.empty()) {
         std::lock_guard<std::mutex> lock(s_mu);
         s_snap.ota_stage = OtaStage::Error;
-        s_snap.ota_status = "检测失败，请检查网络";
+        s_snap.ota_status = "检测失败 · 请检查网络";
         s_ota_busy.store(false);
         vTaskDelete(nullptr);
         return;
@@ -722,8 +736,8 @@ void ota_download_worker(void *arg)
     const size_t expected_sz = job->size;
     delete job;
 
-    if (!storage::sd_ready()) {
-        report_ota_progress("error", 0, "需要插入 MicroSD 卡才能无线升级", OtaStage::Error);
+    if (!ensure_sd_ready_for_ota()) {
+        report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 xiaozhi.yqreal.top 网页烧录", OtaStage::Error);
         s_ota_busy.store(false);
         vTaskDelete(nullptr);
         return;
@@ -734,13 +748,13 @@ void ota_download_worker(void *arg)
         mkdir(kOtaDir, 0777);
     }
 
-    report_ota_progress("downloading", 1, "正在连接固件服务器...", OtaStage::Downloading);
+    report_ota_progress("downloading", 1, "正在连接固件服务器…", OtaStage::Downloading);
 
     esp_http_client_config_t hc{};
     hc.url = url.c_str();
-    hc.timeout_ms = 20000;
+    hc.timeout_ms = 25000;
     hc.crt_bundle_attach = esp_crt_bundle_attach;
-    hc.buffer_size = 4096;
+    hc.buffer_size = 16384;
     hc.buffer_size_tx = 1024;
 
     esp_http_client_handle_t client = esp_http_client_init(&hc);
@@ -763,17 +777,23 @@ void ota_download_worker(void *arg)
         if (status == 200) {
             FILE *fp = fopen(kOtaBinPath, "wb");
             if (fp) {
-                uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-                if (!buf) buf = static_cast<uint8_t *>(malloc(4096));
+                constexpr size_t kDlBufSize = 16384;
+                size_t chunk_cap = kDlBufSize;
+                uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(kDlBufSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                if (!buf) {
+                    chunk_cap = 4096;
+                    buf = static_cast<uint8_t *>(malloc(chunk_cap));
+                }
                 if (buf) {
                     psa_crypto_init();
                     psa_hash_operation_t sha_op = PSA_HASH_OPERATION_INIT;
                     psa_hash_setup(&sha_op, PSA_ALG_SHA_256);
 
                     int last_pct = -1;
+                    int last_log_pct = -10;
                     bool io_err = false;
                     while (true) {
-                        const int n = esp_http_client_read(client, reinterpret_cast<char *>(buf), 4096);
+                        const int n = esp_http_client_read(client, reinterpret_cast<char *>(buf), static_cast<int>(chunk_cap));
                         if (n < 0) { io_err = true; break; }
                         if (n == 0) break;
                         if (fwrite(buf, 1, static_cast<size_t>(n), fp) != static_cast<size_t>(n)) {
@@ -791,6 +811,11 @@ void ota_download_worker(void *arg)
                                 snprintf(mbuf, sizeof(mbuf), "正在下载 v%s (%d%%)", ver.c_str(), pct);
                                 report_ota_progress("downloading", pct, mbuf, OtaStage::Downloading);
                             }
+                            if (pct >= last_log_pct + 10 || pct == 94) {
+                                last_log_pct = pct;
+                                ESP_LOGI(TAG, "OTA download v%s: %d%% (%u / %u B)",
+                                         ver.c_str(), pct, static_cast<unsigned>(total_written), static_cast<unsigned>(target_len));
+                            }
                         }
                     }
 
@@ -806,6 +831,8 @@ void ota_download_worker(void *arg)
                         dl_ok = true;
                     }
                 }
+                fflush(fp);
+                fsync(fileno(fp));
                 fclose(fp);
             }
         }
@@ -815,29 +842,38 @@ void ota_download_worker(void *arg)
 
     if (!dl_ok) {
         remove(kOtaBinPath);
-        report_ota_progress("error", 0, "固件下载中断，请重试", OtaStage::Error);
+        report_ota_progress("error", 0, "固件下载中断 · 请重试", OtaStage::Error);
         s_ota_busy.store(false);
         vTaskDelete(nullptr);
         return;
     }
 
-    report_ota_progress("verifying", 96, "正在校验 SHA-256 完整性...", OtaStage::Verifying);
+    report_ota_progress("verifying", 96, "正在校验 SHA-256…", OtaStage::Verifying);
 
     std::string exp_lower = expected_sha;
     std::transform(exp_lower.begin(), exp_lower.end(), exp_lower.begin(), [](unsigned char c) { return std::tolower(c); });
     if (!exp_lower.empty() && actual_sha_hex != exp_lower) {
         ESP_LOGE(TAG, "OTA SHA256 mismatch! expected=%s actual=%s", exp_lower.c_str(), actual_sha_hex.c_str());
         remove(kOtaBinPath);
-        report_ota_progress("error", 0, "固件校验失败，已丢弃", OtaStage::Error);
+        report_ota_progress("error", 0, "固件校验失败 · 已丢弃", OtaStage::Error);
         s_ota_busy.store(false);
         vTaskDelete(nullptr);
         return;
     }
 
+    bool flag_ok = false;
     FILE *ff = fopen(kOtaFlagPath, "wb");
     if (ff) {
         fprintf(ff, "version=%s\nsha256=%s\nsize=%u\n", ver.c_str(), actual_sha_hex.c_str(), static_cast<unsigned>(total_written));
-        fclose(ff);
+        fflush(ff);
+        fsync(fileno(ff));
+        flag_ok = (fclose(ff) == 0);
+    }
+    if (!flag_ok) {
+        report_ota_progress("error", 0, "写入 SD 升级标记失败", OtaStage::Error);
+        s_ota_busy.store(false);
+        vTaskDelete(nullptr);
+        return;
     }
 
     /* Check if two-stage Recovery Loader (`factory` != running `ota_0`) is present */
@@ -846,7 +882,7 @@ void ota_download_worker(void *arg)
     const esp_partition_t *ota0 = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
 
     if (loader && ota0 && running && running->address == ota0->address) {
-        report_ota_progress("rebooting", 100, "校验通过，即将重启写入新固件", OtaStage::ReadyReboot);
+        report_ota_progress("rebooting", 100, "校验通过 · 即将重启升级", OtaStage::ReadyReboot);
         const bool switched = watch_config::run_on_internal_stack([loader]() -> bool {
             return esp_ota_set_boot_partition(loader) == ESP_OK;
         });
@@ -857,7 +893,7 @@ void ota_download_worker(void *arg)
             report_ota_progress("error", 0, "切换恢复升级分区失败", OtaStage::Error);
         }
     } else {
-        report_ota_progress("error", 100, "包已校验，请先USB刷新版出厂包启用无线升级", OtaStage::Error);
+        report_ota_progress("error", 100, "包已校验 · 请先USB刷新出厂包", OtaStage::Error);
     }
 
     s_ota_busy.store(false);
@@ -1286,7 +1322,7 @@ void CloudClient::check_ota_async()
     {
         std::lock_guard<std::mutex> lock(s_mu);
         s_snap.ota_stage = OtaStage::Checking;
-        s_snap.ota_status = "正在检测更新...";
+        s_snap.ota_status = "正在检测更新…";
         s_snap.ota_progress = 0;
     }
     if (xTaskCreatePinnedToCoreWithCaps(ota_check_worker, "ota_chk", 8192, nullptr, 4, nullptr, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
@@ -1300,6 +1336,10 @@ void CloudClient::check_ota_async()
 void CloudClient::start_ota_async(const std::string &version, const std::string &url,
                                   const std::string &sha256, size_t expected_size)
 {
+    if (!ensure_sd_ready_for_ota()) {
+        report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 xiaozhi.yqreal.top 网页烧录", OtaStage::Error);
+        return;
+    }
     if (s_ota_busy.exchange(true)) return;
     auto *job = new (std::nothrow) OtaJobArgs();
     if (!job) { s_ota_busy.store(false); return; }
