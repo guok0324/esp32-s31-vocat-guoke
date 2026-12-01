@@ -1232,7 +1232,7 @@ void start_cloud_cam_stream(int fps, int quality)
     }
     if (s_cam_task == nullptr) {
         if (xTaskCreatePinnedToCoreWithCaps(
-                cloud_cam_worker, "cloud_cam", 8 * 1024, nullptr, 4, &s_cam_task, 1, MALLOC_CAP_SPIRAM) != pdPASS) {
+                cloud_cam_worker, "cloud_cam", 8 * 1024, nullptr, 5, &s_cam_task, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
             ESP_LOGE(TAG, "Failed to spawn cloud_cam worker");
             s_cam_streaming.store(false, std::memory_order_release);
         }
