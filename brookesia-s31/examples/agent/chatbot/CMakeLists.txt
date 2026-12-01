@@ -1,0 +1,37 @@
+# The following lines of boilerplate have to be in your project's CMakeLists
+# in this exact order for cmake to work correctly
+
+# Force Ninja to use response files to completely solve the 32KB Windows command line length limit
+if("${CMAKE_GENERATOR}" MATCHES "Ninja")
+    set(CMAKE_NINJA_FORCE_RESPONSE_FILE 1 CACHE INTERNAL "")
+endif()
+
+cmake_minimum_required(VERSION 3.16)
+
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+
+# Work around esp-idf-configdep mapping CONFIG_ESP_LVGL_ADAPTER_PARTIAL_AUX_IMG_CACHE
+# to a Windows-invalid path containing the reserved device name "aux".
+# Only force this off on Windows: elsewhere it makes idf.py's default
+# `-DCONFIGDEP_ENABLE=True` permanently disagree with the forced cache value, which
+# makes idf.py re-run CMake configure on every build/flash (~24s each time).
+if(CMAKE_HOST_WIN32)
+    set(CONFIGDEP_ENABLE 0 CACHE BOOL "Disable esp-idf-configdep for Windows AUX path compatibility" FORCE)
+endif()
+
+project(example_agent_chatbot)
+
+# Temporary workaround for `espressif__mcp-c-sdk` stringop-truncation warning
+idf_build_set_property(COMPILE_OPTIONS -Wno-error=stringop-truncation APPEND)
+
+# The idle watchdog can inspect its task list while external memory is unavailable.
+# Keep the IDF allocation override scoped to task_wdt.c on this PSRAM target.
+if(CONFIG_IDF_TARGET_ESP32S31 AND CONFIG_SPIRAM_USE_MALLOC AND CONFIG_ESP_TASK_WDT_EN)
+    idf_component_get_property(esp_system_lib esp_system COMPONENT_LIB)
+    idf_component_get_property(esp_system_dir esp_system COMPONENT_DIR)
+    set_property(SOURCE "${esp_system_dir}/task_wdt/task_wdt.c"
+        TARGET_DIRECTORY ${esp_system_lib} APPEND PROPERTY COMPILE_OPTIONS
+        "-include" "${CMAKE_CURRENT_LIST_DIR}/main/private/task_wdt_internal_alloc.h")
+endif()
+
+brookesia_compile_tuning_apply_current_project()

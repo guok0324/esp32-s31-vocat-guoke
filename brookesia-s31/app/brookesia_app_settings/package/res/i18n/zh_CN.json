@@ -1,0 +1,525 @@
+{
+    "strings": {
+        "app_name": "设置",
+        "current": "当前",
+        "restart_required": "重启后生效",
+        "restart_now": "立即重启",
+        "later": "待会",
+        "close": "关闭",
+        "restart_failed": "重启失败",
+        "dark": "深色",
+        "debug": "调试",
+        "display": "显示与亮度",
+        "language": "语言",
+        "language.display.en": "English",
+        "language.display.zh_CN": "中文",
+        "language.summary.en": "English",
+        "language.summary.zh_CN": "中文",
+        "language.switch.failed": "语言切换失败",
+        "language.switch.success": "语言已切换",
+        "language.switching": "正在切换语言...",
+        "language.restart_required": "语言将在重启后生效",
+        "language.save_failed": "语言偏好保存失败",
+        "light": "浅色",
+        "more": "更多设置",
+        "my_device": "我的设备",
+        "no": "否",
+        "settings_home": "设置",
+        "sound": "声音",
+        "text.battery_prefix": "电池：",
+        "text.board_version_prefix": "硬件版本：",
+        "text.camera_prefix": "摄像头 ",
+        "text.chip_prefix": "芯片：",
+        "text.hardware.audio": "音频",
+        "text.hardware.display": "显示",
+        "text.hardware.network": "网络",
+        "text.hardware.other": "其他",
+        "text.hardware.power": "电源",
+        "text.hardware.storage": "存储",
+        "text.hardware.system": "系统",
+        "text.hardware.video": "视频",
+        "text.manufacturer_prefix": "制造商：",
+        "text.muted": "静音",
+        "text.network": "网络",
+        "text.unavailable": "不可用",
+        "text.unknown": "未知",
+        "theme.switch.failed": "主题切换失败",
+        "theme.switch.success": "主题已切换",
+        "theme.switching": "正在切换主题...",
+        "theme.restart_required": "主题将在重启后生效",
+        "theme.save_failed": "主题偏好保存失败",
+        "time_zone": "时区",
+        "time_zone.name.CET-1CEST,M3.5.0/2,M10.5.0/3": "中欧",
+        "time_zone.name.CST-8": "中国",
+        "time_zone.name.EST5EDT,M3.2.0/2,M11.1.0/2": "美国东部",
+        "time_zone.name.JST-9": "日本",
+        "time_zone.name.PST8PDT,M3.2.0/2,M11.1.0/2": "美国太平洋",
+        "time_zone.name.UTC0": "UTC",
+        "time_zone_set": "时区已更新",
+        "time_zone_set_failed": "时区更新失败",
+        "wifi": "Wi-Fi",
+        "wifi_connect": "连接 Wi-Fi",
+        "wifi_connected_detail": "已连接 - 点击断开",
+        "wifi_connect_failed": "连接失败",
+        "wifi_connecting": "正在连接...",
+        "wifi_disconnected": "已断开",
+        "wifi_no_available_networks": "暂无可用网络",
+        "wifi_no_network_selected": "未选择 Wi-Fi 网络",
+        "wifi_no_saved_networks": "暂无已保存网络",
+        "wifi_not_connected": "未连接",
+        "wifi_open_network": "开放网络",
+        "wifi_password_placeholder": "点击输入密码",
+        "wifi_password_required": "请输入网络密码",
+        "wifi_ready_to_connect": "准备连接",
+        "wifi_refresh": "刷新",
+        "wifi_saved_secured_network": "已保存的安全网络",
+        "wifi_scan": "扫描",
+        "wifi_scanning": "正在扫描...",
+        "wifi_secured_network": "安全网络",
+        "wifi_service_unavailable": "Wi-Fi 服务不可用",
+        "yes": "是",
+        "theme": "主题",
+        "gsp.back": "返回",
+        "gsp.exit": "退出",
+        "gsp.display": "显示",
+        "gsp.theme": "主题",
+        "gsp.volume": "音量",
+        "gsp.test_sound": "试听提示音",
+        "gsp.mute": "静音",
+        "gsp.cancel": "取消",
+        "gsp.done": "完成",
+        "gsp.space": "空格",
+        "gsp.delete": "删除",
+        "gsp.password_hint": "支持字母、数字和符号，密码始终隐藏。",
+        "gsp.previous": "上一页",
+        "gsp.next": "下一页",
+        "gsp.networks": " 个网络",
+        "gsp.tap_network": "选择要连接的网络",
+        "gsp.network_password": "网络密码",
+        "gsp.edit_password": "输入密码",
+        "gsp.connect": "连接",
+        "gsp.disconnect": "断开连接",
+        "gsp.forget": "忘记网络",
+        "gsp.device_name": "设备名称",
+        "gsp.groups": " 组硬件",
+        "gsp.current_time_zone": "当前时区",
+        "gsp.sntp_state": "SNTP 状态",
+        "gsp.sntp_stopped": "已停止",
+        "gsp.sntp_checking_network": "等待网络",
+        "gsp.sntp_syncing": "正在同步",
+        "gsp.sntp_synced": "已同步",
+        "gsp.common_time_zones": "常用时区",
+        "gsp.time_zone_hint": "选择时区以更新系统时间。",
+        "gsp.light_mode": "浅色模式",
+        "gsp.dark_mode": "深色模式",
+        "gsp.brightness_level": "亮度级别",
+        "gsp.screen_brightness": "屏幕亮度",
+        "gsp.wifi_on": "Wi-Fi：已开启",
+        "gsp.wifi_off": "Wi-Fi：已关闭",
+        "gsp.sound_options": "播放控制",
+        "gsp.language_option_en": "英语",
+        "gsp.language_option_zh": "简体中文",
+        "gsp.apply_after_restart": "更改将在重启后生效。",
+        "gsp.unmuted": "声音已开启",
+        "gsp.muted": "已静音",
+        "gsp.lower": "小写",
+        "gsp.letters": "字母",
+        "gsp.shift": "大写",
+        "gsp.symbols": "符号",
+        "sound.unavailable": "音频设备不可用，请重新打开此页重试。",
+        "sound.update_failed": "无法更新或保存声音设置，请重试。",
+        "sound.play_failed": "无法确认提示音是否播放，请重试。",
+        "sound.busy": "音频正在使用中，请播放结束后再试提示音。",
+        "sound.playing": "正在启动提示音...",
+        "sound.ready": "播放简短提示音，检查音量和静音效果。",
+        "sound.saving": "正在更新声音设置...",
+        "display.disabled": "硬件控制已禁用",
+        "display.unavailable": "显示服务不可用",
+        "display.no_backlight": "亮度控制不可用",
+        "wifi.unavailable_retry": "Wi-Fi 服务不可用，请重新打开此页重试。",
+        "wifi.scan_failed": "扫描失败，请点击刷新重试。",
+        "wifi.save_failed": "无法保存 Wi-Fi 设置，请重试。",
+        "wifi.toggle_failed": "无法更改 Wi-Fi 状态，请重试。",
+        "wifi.saved_failed": "无法读取已保存的网络，请再次选择网络。",
+        "wifi.start_failed": "无法发起连接，请重试。",
+        "wifi.toggle_timeout": "更改 Wi-Fi 状态超时，请重试。",
+        "wifi.not_connected": "未连接",
+        "wifi.connecting_prefix": "正在连接：",
+        "wifi.connected_prefix": "已连接：",
+        "wifi.status_unavailable": "连接状态不可用",
+        "wifi.turning_on": "正在开启 Wi-Fi...",
+        "wifi.turning_off": "正在关闭 Wi-Fi...",
+        "wifi.checking_saved": "正在检查已保存的网络...",
+        "wifi.connecting_network": "正在连接网络...",
+        "wifi.off_hint": "Wi-Fi 已关闭，开启后可搜索附近网络。",
+        "wifi.scanning_networks": "正在扫描附近网络...",
+        "wifi.empty_hint": "未发现网络，请点击刷新重试。",
+        "wifi.nearby": "附近网络",
+        "wifi.enterprise": "企业网络（暂不支持）",
+        "wifi.secured": "加密",
+        "wifi.open": "开放",
+        "wifi.saved": "已保存",
+        "wifi.forgotten": "已移除保存的网络。",
+        "wifi.forget_failed": "无法移除保存的网络，请重试。",
+        "wifi.off_short": "已关闭",
+        "wifi.signal": "信号",
+        "wifi.connected": "已连接",
+        "wifi.enterprise_error": "此设备暂不支持企业 Wi-Fi。",
+        "wifi.timeout": "连接超时，请检查网络后重试。",
+        "wifi.password_title": "Wi-Fi 密码",
+        "wifi.characters": " 个字符",
+        "wifi.observe_failed": "无法确认连接状态，请重试。",
+        "wifi.set_target_failed": "无法设置目标网络，请重试。",
+        "wifi.submit_connect_failed": "无法提交连接请求，请重试。",
+        "wifi.preference_save_failed": "无法保存 Wi-Fi 设置，请重试。",
+        "wifi.submit_target_failed": "无法提交目标网络，请重试。",
+        "wifi.enter_password": "输入密码",
+        "wifi.enter_password_to_connect": "输入密码以连接。",
+        "wifi.keyboard_unavailable": "无法打开密码键盘，请重试。",
+        "wifi.connected_network": "已连接网络",
+        "wifi.select_first": "请先选择 Wi-Fi 网络。",
+        "wifi.select_saved_to_forget": "选择一个已保存的网络，然后点击忘记。",
+        "wifi.forget_target": "忘记目标：",
+        "wifi.selected_to_forget": "已选择忘记",
+        "wifi.saved_list": "已保存",
+        "wifi.nearby_list": "附近",
+        "wifi.disconnect_failed": "已移除保存的网络，但未能请求断开连接。"
+    },
+    "updates": [
+        {
+            "path": "/settings_header/bar/title",
+            "key": "labelProps.text",
+            "value": "设置"
+        },
+        {
+            "path": "/settings_home/page/device_card/my_device/title_box/title",
+            "key": "labelProps.text",
+            "value": "我的设备"
+        },
+        {
+            "path": "/settings_home/page/main_list/wifi/title_box/title",
+            "key": "labelProps.text",
+            "value": "Wi-Fi"
+        },
+        {
+            "path": "/settings_home/page/main_list/wifi/value_box/value",
+            "key": "labelProps.text",
+            "value": "未连接"
+        },
+        {
+            "path": "/settings_home/page/main_list/sound/title_box/title",
+            "key": "labelProps.text",
+            "value": "声音"
+        },
+        {
+            "path": "/settings_home/page/main_list/sound/value_box/value",
+            "key": "labelProps.text",
+            "value": "72%"
+        },
+        {
+            "path": "/settings_home/page/main_list/display/title_box/title",
+            "key": "labelProps.text",
+            "value": "显示"
+        },
+        {
+            "path": "/settings_home/page/main_list/more/title_box/title",
+            "key": "labelProps.text",
+            "value": "更多设置"
+        },
+        {
+            "path": "/settings_home/page/main_list/more/value_box/value",
+            "key": "labelProps.text",
+            "value": "语言"
+        },
+        {
+            "path": "/my_device/page/hero/brand",
+            "key": "labelProps.text",
+            "value": "ESP-Brookesia"
+        },
+        {
+            "path": "/my_device/page/summary_card/device_label",
+            "key": "labelProps.text",
+            "value": "设备名称"
+        },
+        {
+            "path": "/my_device/page/summary_card/device_value",
+            "key": "labelProps.text",
+            "value": "Brookesia Dev Kit"
+        },
+        {
+            "path": "/wifi/page/wifi_status_card/wifi_label",
+            "key": "labelProps.text",
+            "value": "Wi-Fi"
+        },
+        {
+            "path": "/wifi/page/wifi_content/connected/text/ssid",
+            "key": "labelProps.text",
+            "value": ""
+        },
+        {
+            "path": "/wifi/page/wifi_content/connected/text/detail",
+            "key": "labelProps.text",
+            "value": "已连接 - 点击断开"
+        },
+        {
+            "path": "/wifi/page/wifi_content/saved_caption",
+            "key": "labelProps.text",
+            "value": "已保存网络"
+        },
+        {
+            "path": "/wifi/page/wifi_content/available_header/available_caption",
+            "key": "labelProps.text",
+            "value": "可用网络"
+        },
+        {
+            "path": "/wifi/page/wifi_content/saved_networks/list/empty",
+            "key": "labelProps.text",
+            "value": "暂无已保存网络"
+        },
+        {
+            "path": "/wifi/page/wifi_content/available_networks/list/empty",
+            "key": "labelProps.text",
+            "value": "暂无可用网络"
+        },
+        {
+            "path": "/wifi_connect/page/network_card/caption",
+            "key": "labelProps.text",
+            "value": "目标网络"
+        },
+        {
+            "path": "/wifi_connect/page/password_card/password_row/title",
+            "key": "labelProps.text",
+            "value": "密码"
+        },
+        {
+            "path": "/wifi_connect/page/password_card/password_row/value",
+            "key": "passwordValue",
+            "value": "点击输入密码"
+        },
+        {
+            "path": "/wifi_connect/page/status",
+            "key": "status",
+            "value": "请输入网络密码"
+        },
+        {
+            "path": "/wifi_connect/page/actions/cancel/label",
+            "key": "labelProps.text",
+            "value": "取消"
+        },
+        {
+            "path": "/wifi_connect/page/actions/connect/label",
+            "key": "labelProps.text",
+            "value": "连接"
+        },
+        {
+            "path": "/sound/page/volume_card/media_volume_row/title",
+            "key": "labelProps.text",
+            "value": "音量"
+        },
+        {
+            "path": "/sound/page/options_caption",
+            "key": "labelProps.text",
+            "value": "声音选项"
+        },
+        {
+            "path": "/sound/page/silent_card/silent_mode/text/title",
+            "key": "labelProps.text",
+            "value": "静音"
+        },
+        {
+            "path": "/sound/page/silent_card/silent_mode/text/subtitle",
+            "key": "labelProps.text",
+            "value": ""
+        },
+        {
+            "path": "/display/page/theme_modes/light_mode/label",
+            "key": "labelProps.text",
+            "value": "浅色模式"
+        },
+        {
+            "path": "/display/page/theme_modes/dark_mode/label",
+            "key": "labelProps.text",
+            "value": "深色模式"
+        },
+        {
+            "path": "/display/page/brightness_caption",
+            "key": "labelProps.text",
+            "value": "亮度级别"
+        },
+        {
+            "path": "/display/page/brightness_card/brightness_row/title",
+            "key": "labelProps.text",
+            "value": "屏幕亮度"
+        },
+        {
+            "path": "/more/page/system_caption",
+            "key": "labelProps.text",
+            "value": "系统设置"
+        },
+        {
+            "path": "/more/page/language_card/language/title_box/title",
+            "key": "labelProps.text",
+            "value": "语言"
+        },
+        {
+            "path": "/more/page/language_card/language/value_box/value",
+            "key": "labelProps.text",
+            "value": "中文"
+        },
+        {
+            "path": "/more/page/language_card/time_zone/title_box/title",
+            "key": "labelProps.text",
+            "value": "时区"
+        },
+        {
+            "path": "/more/page/language_card/time_zone/value_box/value",
+            "key": "labelProps.text",
+            "value": "不可用"
+        },
+        {
+            "path": "/language/page/system_caption",
+            "key": "labelProps.text",
+            "value": "语言"
+        },
+        {
+            "path": "/time_zone/page/status_caption",
+            "key": "labelProps.text",
+            "value": "SNTP"
+        },
+        {
+            "path": "/time_zone/page/status_card/current/title",
+            "key": "labelProps.text",
+            "value": "时区"
+        },
+        {
+            "path": "/time_zone/page/status_card/state/title_box/title",
+            "key": "labelProps.text",
+            "value": "状态"
+        },
+        {
+            "path": "/time_zone/page/options_caption",
+            "key": "labelProps.text",
+            "value": "常用时区"
+        },
+        {
+            "path": "/time_zone/page/options_card/utc/title_box/title",
+            "key": "labelProps.text",
+            "value": "UTC"
+        },
+        {
+            "path": "/time_zone/page/options_card/china/title_box/title",
+            "key": "labelProps.text",
+            "value": "中国"
+        },
+        {
+            "path": "/time_zone/page/options_card/japan/title_box/title",
+            "key": "labelProps.text",
+            "value": "日本"
+        },
+        {
+            "path": "/time_zone/page/options_card/eastern/title_box/title",
+            "key": "labelProps.text",
+            "value": "美国东部"
+        },
+        {
+            "path": "/time_zone/page/options_card/pacific/title_box/title",
+            "key": "labelProps.text",
+            "value": "美国太平洋"
+        },
+        {
+            "path": "/time_zone/page/options_card/central_europe/title_box/title",
+            "key": "labelProps.text",
+            "value": "中欧"
+        },
+        {
+            "path": "/debug/page/switch_caption",
+            "key": "labelProps.text",
+            "value": "调试功能"
+        },
+        {
+            "path": "/debug/page/switch_card/memory_debug/text/title",
+            "key": "labelProps.text",
+            "value": "内存调试"
+        },
+        {
+            "path": "/debug/page/switch_card/memory_debug/text/subtitle",
+            "key": "labelProps.text",
+            "value": "SRAM / PSRAM 浮层"
+        },
+        {
+            "path": "/debug/page/switch_card/thread_debug/text/title",
+            "key": "labelProps.text",
+            "value": "线程调试"
+        },
+        {
+            "path": "/debug/page/switch_card/thread_debug/text/subtitle",
+            "key": "labelProps.text",
+            "value": "CPU / 栈浮层"
+        },
+        {
+            "path": "/debug/page/switch_card/gui_debug/text/title",
+            "key": "labelProps.text",
+            "value": "GUI 调试"
+        },
+        {
+            "path": "/debug/page/switch_card/gui_debug/text/subtitle",
+            "key": "labelProps.text",
+            "value": "视图边界"
+        },
+        {
+            "path": "/debug/page/memory_caption",
+            "key": "labelProps.text",
+            "value": "内存阈值"
+        },
+        {
+            "path": "/debug/page/memory_card/memory_sample_interval/title",
+            "key": "labelProps.text",
+            "value": "采样间隔 ms"
+        },
+        {
+            "path": "/debug/page/memory_card/memory_internal_free/title",
+            "key": "labelProps.text",
+            "value": "SRAM 剩余 %"
+        },
+        {
+            "path": "/debug/page/memory_card/memory_internal_largest/title",
+            "key": "labelProps.text",
+            "value": "SRAM 最大块 KB"
+        },
+        {
+            "path": "/debug/page/memory_card/memory_external_free/title",
+            "key": "labelProps.text",
+            "value": "PSRAM 剩余 %"
+        },
+        {
+            "path": "/debug/page/memory_card/memory_external_largest/title",
+            "key": "labelProps.text",
+            "value": "PSRAM 最大块 KB"
+        },
+        {
+            "path": "/debug/page/thread_caption",
+            "key": "labelProps.text",
+            "value": "线程阈值"
+        },
+        {
+            "path": "/debug/page/thread_card/thread_interval/title",
+            "key": "labelProps.text",
+            "value": "分析间隔 ms"
+        },
+        {
+            "path": "/debug/page/thread_card/thread_duration/title",
+            "key": "labelProps.text",
+            "value": "采样时长 ms"
+        },
+        {
+            "path": "/debug/page/thread_card/thread_idle/title",
+            "key": "labelProps.text",
+            "value": "Idle CPU %"
+        },
+        {
+            "path": "/debug/page/thread_card/thread_stack/title",
+            "key": "labelProps.text",
+            "value": "栈 HWM 字节"
+        }
+    ]
+}

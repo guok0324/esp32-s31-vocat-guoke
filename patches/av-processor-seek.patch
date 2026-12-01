@@ -1,0 +1,103 @@
+diff --git a/managed_components/jason-mao__av_processor/include/audio_processor.h b/managed_components/jason-mao__av_processor/include/audio_processor.h
+--- a/managed_components/jason-mao__av_processor/include/audio_processor.h
++++ b/managed_components/jason-mao__av_processor/include/audio_processor.h
+@@ -705,6 +705,16 @@
+  */
+ esp_err_t audio_playback_stop(audio_play_handle_t handle);
+ 
++/**
++ * @brief  Seek the currently playing or paused audio stream to a byte position
++ */
++esp_err_t audio_playback_seek(audio_play_handle_t handle, uint64_t byte_pos);
++
++/**
++ * @brief  Query the total byte size of the active playback input stream (0 if unknown)
++ */
++uint64_t audio_playback_get_stream_size(audio_play_handle_t handle);
++
+ /**
+  * @brief  Open the audio mixer module
+  *
+diff --git a/managed_components/jason-mao__av_processor/src/audio_processor.c b/managed_components/jason-mao__av_processor/src/audio_processor.c
+--- a/managed_components/jason-mao__av_processor/src/audio_processor.c
++++ b/managed_components/jason-mao__av_processor/src/audio_processor.c
+@@ -171,6 +171,13 @@
+ 
+ static audio_manager_t  audio_manager;
+ 
++typedef struct {
++    esp_gmf_pool_handle_t      pool;
++    esp_gmf_pipeline_handle_t  pipe;
++    esp_asp_state_t            state;
++    void                      *work_task;
++} audio_simple_player_introspect_t;
++
+ static const av_processor_audio_info_t *audio_get_rec_io_info(void)
+ {
+     return &audio_manager.config.rec_io.audio_info;
+@@ -2082,6 +2089,65 @@
+     return ESP_OK;
+ }
+ 
++esp_err_t audio_playback_seek(audio_play_handle_t player, uint64_t byte_pos)
++{
++    if (!player || !player->player || player->state == AUDIO_RUN_STATE_CLOSED) {
++        ESP_LOGE(TAG, "Cannot seek player - not opened");
++        return ESP_ERR_INVALID_STATE;
++    }
++    if (player->state != AUDIO_RUN_STATE_PLAYING && player->state != AUDIO_RUN_STATE_PAUSED) {
++        ESP_LOGW(TAG, "Cannot seek player in state %d", player->state);
++        return ESP_ERR_INVALID_STATE;
++    }
++    audio_simple_player_introspect_t *sp = (audio_simple_player_introspect_t *)player->player;
++    if (!sp || !sp->pipe) {
++        return ESP_ERR_INVALID_STATE;
++    }
++    const bool was_playing = (player->state == AUDIO_RUN_STATE_PLAYING);
++    if (was_playing) {
++        esp_err_t perr = esp_audio_simple_player_pause(player->player);
++        if (perr != ESP_OK) {
++            ESP_LOGE(TAG, "Failed to pause player for seek: %d", perr);
++            return ESP_FAIL;
++        }
++        player->state = AUDIO_RUN_STATE_PAUSED;
++    }
++    esp_gmf_err_t sret = esp_gmf_pipeline_seek(sp->pipe, byte_pos);
++    if (sret != ESP_GMF_ERR_OK) {
++        ESP_LOGE(TAG, "esp_gmf_pipeline_seek(%llu) failed: %d", (unsigned long long)byte_pos, (int)sret);
++    }
++    if (was_playing) {
++        esp_err_t rerr = esp_audio_simple_player_resume(player->player);
++        if (rerr == ESP_OK) {
++            player->state = AUDIO_RUN_STATE_PLAYING;
++        } else {
++            ESP_LOGE(TAG, "Failed to resume player after seek: %d", rerr);
++            return ESP_FAIL;
++        }
++    }
++    return sret == ESP_GMF_ERR_OK ? ESP_OK : ESP_FAIL;
++}
++
++uint64_t audio_playback_get_stream_size(audio_play_handle_t player)
++{
++    if (!player || !player->player || player->state == AUDIO_RUN_STATE_CLOSED) {
++        return 0;
++    }
++    audio_simple_player_introspect_t *sp = (audio_simple_player_introspect_t *)player->player;
++    if (!sp || !sp->pipe) {
++        return 0;
++    }
++    esp_gmf_io_handle_t in_io = NULL;
++    if (esp_gmf_pipeline_get_in(sp->pipe, &in_io) != ESP_GMF_ERR_OK || !in_io) {
++        return 0;
++    }
++    uint64_t total_size = 0;
++    if (esp_gmf_io_get_size(in_io, &total_size) != ESP_GMF_ERR_OK) {
++        return 0;
++    }
++    return total_size;
++}
++
+ esp_err_t audio_recorder_open(audio_recorder_config_t *config, audio_recorder_handle_t *handle)
+ {
+     ESP_LOGI(TAG, "Opening audio recorder...");

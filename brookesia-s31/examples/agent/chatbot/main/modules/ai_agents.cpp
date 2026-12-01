@@ -1,0 +1,3056 @@
+/*
+ * SPDX-FileCopyrightText: 2025-2026 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: CC0-1.0
+ */
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "boost/format.hpp"
+#include "sdkconfig.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "brookesia/lib_utils/function_guard.hpp"
+#include "brookesia/service_manager.hpp"
+#include "brookesia/service_helper.hpp"
+#include "brookesia/mcp_utils/mcp_utils.hpp"
+#include "brookesia/hal_interface.hpp"
+#include "brookesia/service_helper/media/bt_speaker.hpp"
+#include "private/utils.hpp"
+#include "modules/display/display.hpp"
+#include "modules/camera_preview.hpp"
+#include "modules/camera_capture.hpp"
+#include "modules/hw_jpeg.hpp"
+#include "modules/media/music_session.hpp"
+#include "modules/alarm/alarm_manager.hpp"
+#include "modules/weather/weather_service.hpp"
+#include "modules/web/web_console.hpp"
+#include "ai_agents.hpp"
+
+using namespace esp_brookesia;
+
+using AgentHelper = esp_brookesia::service::helper::AgentManager;
+using CozeHelper = esp_brookesia::service::helper::Coze;
+using OpenaiHelper = esp_brookesia::service::helper::Openai;
+using XiaoZhiHelper = esp_brookesia::service::helper::XiaoZhi;
+using EmoteHelper = esp_brookesia::service::helper::ExpressionEmote;
+using AudioHelper = esp_brookesia::service::helper::Audio;
+using AudioPlaybackHelper = esp_brookesia::service::helper::AudioPlayback;
+using BtSpeakerHelper = esp_brookesia::service::helper::BtSpeaker;
+using WifiHelper = esp_brookesia::service::helper::Wifi;
+using DeviceHelper = esp_brookesia::service::helper::Device;
+using VideoHelper = esp_brookesia::service::helper::Video;
+using VideoEncoderHelper = esp_brookesia::service::helper::VideoEncoder<0>;
+using VideoDecoderHelper = esp_brookesia::service::helper::VideoDecoder<0>;
+
+#define XIAO_ZHI_AUDIO_URL_PREFIX "file://littlefs/xiaozhi/"
+
+static std::atomic<bool> s_conversation_enabled{true};
+static std::atomic<bool> s_hold_emoji_after_navigation{false};
+static std::atomic<bool> s_pending_agent_restart{false};
+static std::atomic<bool> s_agent_awake{false};
+static std::atomic<bool> s_has_agent_speech_text{false};
+static std::atomic<int64_t> s_last_start_us{0};
+static constexpr int64_t kPostStartWakeupSuppressUs = 3000000LL; // 3 s
+
+void ai_agents_set_conversation_enabled(bool enabled)
+{
+    if (!enabled) {
+        s_hold_emoji_after_navigation.store(true);
+    }
+    s_conversation_enabled.store(enabled);
+}
+
+bool ai_agents_consume_pending_restart()
+{
+    return s_pending_agent_restart.exchange(false);
+}
+
+namespace {
+
+constexpr const char *CAMERA_OPEN_TOOL_NAME = "Camera.Open";
+constexpr const char *CAMERA_CLOSE_TOOL_NAME = "Camera.Close";
+constexpr const char *CAMERA_TAKE_PHOTO_TOOL_NAME = "Camera.TakePhoto";
+constexpr const char *CAMERA_TOOL_PARAM_QUESTION = "Question";
+constexpr const char *CAMERA_DEFAULT_QUESTION = "What is in the image?";
+constexpr uint16_t CAMERA_PREVIEW_WIDTH = 640;
+constexpr uint16_t CAMERA_PREVIEW_HEIGHT = 480;
+constexpr uint8_t CAMERA_PHOTO_FPS = 15;
+constexpr uint8_t CAMERA_V4L2_BUFFER_COUNT = 2;
+constexpr uint32_t CAMERA_FETCH_TIMEOUT_MS = 5000;
+constexpr uint32_t CAMERA_EXPLAIN_TIMEOUT_MS = 15000;
+constexpr int CAMERA_SINK_INDEX = 0;
+
+using CameraDeviceInfo = DeviceHelper::CameraDeviceInfos::value_type;
+
+std::mutex camera_mutex;
+std::mutex camera_frame_mutex;
+std::condition_variable camera_frame_cv;
+std::vector<uint8_t> camera_frame_data;
+bool camera_frame_ready = false;
+bool camera_video_encoder_started = false;
+bool camera_opened_by_mcp = false;
+std::atomic_bool camera_video_decoder_started = false;
+std::atomic_bool camera_preview_enabled = false;
+std::mutex camera_preview_mutex;
+std::vector<uint8_t> camera_preview_frame;
+uint32_t camera_preview_frame_seq = 0;
+service::ServiceBinding camera_video_encoder_binding;
+
+static void show_emote_system_hint(const std::string &message)
+{
+    if (message.empty() || !EmoteHelper::is_available()) {
+        return;
+    }
+    EmoteHelper::call_function_async(
+        EmoteHelper::FunctionId::SetEventMessage,
+        BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System),
+        message
+    );
+}
+
+static std::string to_lower_ascii(const std::string &in)
+{
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c));
+    }
+    return out;
+}
+
+static std::string app_id_to_cn_hint(const std::string &raw_app_id)
+{
+    std::string key;
+    key.reserve(raw_app_id.size());
+    for (unsigned char c : raw_app_id) {
+        if (c == ' ' || c == '-' || c == '_') continue;
+        key.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c));
+    }
+    if (key == "camera" || key == "cam" || key == "相机" || key == "摄像头") return "正在打开摄像头...";
+    if (key == "music" || key == "音乐" || key == "播放器") return "打开音乐中";
+    if (key == "album" || key == "gallery" || key == "photos" || key == "相册") return "打开相册中";
+    if (key == "files" || key == "file" || key == "文件" || key == "文件管理") return "打开文件中";
+    if (key == "timer" || key == "stopwatch" || key == "计时" || key == "计时器" || key == "倒计时") return "打开计时器中";
+    if (key == "game" || key == "2048" || key == "游戏") return "打开游戏中";
+    if (key == "settings" || key == "setting" || key == "设置") return "打开设置中";
+    if (key == "wifi" || key == "wlan" || key == "网络" || key == "无线网络") return "打开WiFi中";
+    if (key == "about" || key == "硬件" || key == "关于") return "打开关于中";
+    if (key == "launcher" || key == "apps" || key == "桌面" || key == "应用") return "打开桌面中";
+    if (key == "controlcenter" || key == "cc" || key == "控制中心") return "打开控制中心中";
+    if (key == "emote" || key == "home" || key == "表情" || key == "主页") return "返回表情页";
+    if (key == "alarm" || key == "alarms" || key == "闹钟") return "打开闹钟中";
+    if (key == "weather" || key == "天气") return "打开天气中";
+    if (key == "notifications" || key == "notify" || key == "通知") return "打开通知中心";
+    if (key == "minusone" || key == "minus1" || key == "负一屏") return "打开负一屏";
+    return "打开应用中";
+}
+
+static std::string translate_agent_speaking_text(const std::string &text)
+{
+    if (text.empty()) {
+        return text;
+    }
+    const std::string low = to_lower_ascii(text);
+    const bool looks_like_mcp =
+        (!low.empty() && low[0] == '%') ||
+        (low.find("custom.") != std::string::npos) ||
+        (low.find("service.") != std::string::npos) ||
+        (low.find("camera.") != std::string::npos) ||
+        (low.find("music.") != std::string::npos) ||
+        (low.find("alarm.") != std::string::npos) ||
+        (low.find("weather.") != std::string::npos) ||
+        (low.find("app.open") != std::string::npos) ||
+        (low.find("mcp") != std::string::npos && low.size() < 64);
+
+    if (!looks_like_mcp) {
+        if (low == "cam" || low == "camera" || low == "take_photo" || low == "takephoto") {
+            return "正在打开摄像头...";
+        }
+        return text;
+    }
+
+    if (low.find("takephoto") != std::string::npos || low.find("take_photo") != std::string::npos) {
+        return "正在打开摄像头...";
+    }
+    if (low.find("camera.close") != std::string::npos) {
+        return "关闭摄像头中";
+    }
+    if (low.find("camera") != std::string::npos || low.find("cam") != std::string::npos) {
+        return "正在打开摄像头...";
+    }
+    if (low.find("alarm.set") != std::string::npos) {
+        return "正在设置闹钟...";
+    }
+    if (low.find("alarm.delete") != std::string::npos) {
+        return "正在删除闹钟...";
+    }
+    if (low.find("alarm.list") != std::string::npos) {
+        return "正在查看闹钟...";
+    }
+    if (low.find("weather.") != std::string::npos) {
+        return "正在查询天气...";
+    }
+    if (low.find("music.search") != std::string::npos) {
+        return "搜索音乐中";
+    }
+    if (low.find("music.play") != std::string::npos) {
+        return "播放音乐中";
+    }
+    if (low.find("music.control") != std::string::npos) {
+        return "控制播放中";
+    }
+    if (low.find("music.download") != std::string::npos) {
+        return "下载音乐中";
+    }
+    if (low.find("music.status") != std::string::npos || low.find("music.jobstatus") != std::string::npos) {
+        return "查询音乐状态";
+    }
+    if (low.find("app.open") != std::string::npos) {
+        return "打开应用中";
+    }
+    if (low.find("device.") != std::string::npos) {
+        return "查询设备信息中";
+    }
+    return "执行指令中";
+}
+service::ServiceBinding camera_video_decoder_binding;
+service::EventRegistry::SignalConnection camera_frame_ready_connection;
+
+static bool add_camera_mcp_tool();
+static bool add_watch_mcp_tools();
+static service::FunctionResult camera_open_callback(service::FunctionParameterMap &&params);
+static service::FunctionResult camera_close_callback(service::FunctionParameterMap &&params);
+static service::FunctionResult camera_take_photo_callback(service::FunctionParameterMap &&params);
+static bool ensure_camera_video_encoder_started(std::string &error_message);
+static bool ensure_camera_video_decoder_started(std::string &error_message);
+static void close_camera_video_pipeline();
+[[maybe_unused]] static bool fetch_camera_frame(std::vector<uint8_t> &frame_data, std::string &error_message);
+static bool get_camera_device_info(CameraDeviceInfo &device_info, std::string &error_message);
+static bool subscribe_camera_frame_event(std::string &error_message);
+static uint16_t get_camera_output_width();
+static uint16_t get_camera_output_height();
+static uint16_t get_camera_preview_width();
+static uint16_t get_camera_preview_height();
+static uint32_t get_camera_preview_x();
+static uint32_t get_camera_preview_y();
+static VideoHelper::EncoderConfig make_camera_encoder_config(const CameraDeviceInfo &device_info);
+static std::optional<VideoHelper::EncoderSinkFormat> select_camera_source_format(
+    const std::vector<VideoHelper::EncoderSinkFormat> &supported_formats
+);
+static VideoHelper::DecoderConfig make_camera_decoder_config();
+[[maybe_unused]] static void reset_camera_frame_state();
+static void on_camera_stream_frame_ready(
+    const std::string &event_name, double sink_index, const boost::json::object &sink_info,
+    const service::RawBuffer &frame
+);
+static service::FunctionResult make_camera_error_result(const std::string &error_message);
+static std::string get_camera_question(const service::FunctionParameterMap &params);
+
+} // namespace
+
+#if CONFIG_EXAMPLE_AGENTS_ENABLE_COZE
+extern const char coze_private_key_pem_start[] asm("_binary_private_key_pem_start");
+extern const char coze_private_key_pem_end[]   asm("_binary_private_key_pem_end");
+#endif // CONFIG_EXAMPLE_AGENTS_ENABLE_COZE
+
+bool AI_Agents::init(const Config &config)
+{
+    BROOKESIA_CHECK_NULL_RETURN(config.task_scheduler, false, "Task scheduler is not available");
+
+    if (is_initialized()) {
+        BROOKESIA_LOGW("AI agents are already initialized");
+        return true;
+    }
+
+    if (!AgentHelper::is_available()) {
+        BROOKESIA_LOGW("Agent manager is not available, skip initialization");
+        return false;
+    }
+
+    task_scheduler_ = config.task_scheduler;
+    emote_animation_duration_ms_ = config.emote_animation_duration_ms;
+    agent_restart_delay_s_ = config.agent_restart_delay_s;
+    coze_error_show_emote_delay_s_ = config.coze_error_show_emote_delay_s;
+
+    auto binding = service::ServiceManager::get_instance().bind(AgentHelper::get_name().data());
+    BROOKESIA_CHECK_FALSE_RETURN(binding.is_valid(), false, "Failed to bind Agent manager service");
+
+    service_bindings_.push_back(std::move(binding));
+
+#ifdef IDF_CI_BUILD
+    BROOKESIA_LOGI("CI build detected, resetting Agent manager data");
+    auto reset_data_result = AgentHelper::call_function_sync(AgentHelper::FunctionId::ResetData);
+    BROOKESIA_CHECK_FALSE_RETURN(
+        reset_data_result, false, "Failed to reset Agent manager data: %1%", reset_data_result.error()
+    );
+#endif
+
+    process_agent_general_events();
+    process_emote();
+    process_wifi_events();
+
+    BROOKESIA_LOGI("AI agents initialized successfully");
+
+    return true;
+}
+
+void AI_Agents::init_coze()
+{
+    if (!CozeHelper::is_available()) {
+        BROOKESIA_LOGW("Coze agent is not available, skip initialization");
+        return;
+    }
+
+    BROOKESIA_CHECK_FALSE_EXIT(is_initialized(), "AI agents are not initialized");
+
+#if !CONFIG_EXAMPLE_AGENTS_ENABLE_COZE
+    BROOKESIA_LOGW("Coze agent is not enabled, skip initialization");
+#else
+    BROOKESIA_LOGI("Setting Coze agent info...");
+    auto result = AgentHelper::call_function_sync(
+                      AgentHelper::FunctionId::SetAgentInfo, CozeHelper::get_name().data(), get_agent_coze_info()
+                  );
+    if (!result) {
+        BROOKESIA_LOGE("Failed to set Coze agent info: %1%", result.error());
+    } else {
+        BROOKESIA_LOGI("Set Coze agent info successfully");
+    }
+
+    // Subscribe to coze event happened event
+    auto coze_event_happened_slot = [this](const std::string & event_name, const std::string & coze_event) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), coze_event(%2%)", event_name, coze_event);
+
+        CozeHelper::CozeEvent coze_event_enum;
+        auto convert_result = BROOKESIA_DESCRIBE_STR_TO_ENUM(coze_event, coze_event_enum);
+        BROOKESIA_CHECK_FALSE_EXIT(convert_result, "Failed to convert coze event: %1%", coze_event);
+
+        switch (coze_event_enum) {
+        case CozeHelper::CozeEvent::InsufficientCreditsBalance: {
+            BROOKESIA_LOGE("Insufficient credits balance");
+            BROOKESIA_LOGW("Try to restart agent in %1% seconds...", agent_restart_delay_s_);
+
+            auto task_func = []() {
+                BROOKESIA_LOG_TRACE_GUARD();
+                BROOKESIA_LOGW("Restarting agent...");
+                AgentHelper::call_function_async(
+                    AgentHelper::FunctionId::TriggerGeneralAction,
+                    BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Start)
+                );
+            };
+            auto result = task_scheduler_->post_delayed(std::move(task_func), agent_restart_delay_s_ * 1000);
+            BROOKESIA_CHECK_FALSE_EXIT(result, "Failed to post restart agent task");
+            break;
+        }
+        default:
+            break;
+        }
+    };
+    auto coze_event_happened_connection = CozeHelper::subscribe_event(
+            CozeHelper::EventId::CozeEventHappened, coze_event_happened_slot
+                                          );
+    if (coze_event_happened_connection.connected()) {
+        service_connections_.push_back(std::move(coze_event_happened_connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent coze event happened event");
+    }
+#endif // CONFIG_EXAMPLE_AGENTS_ENABLE_COZE
+}
+
+void AI_Agents::init_openai()
+{
+    if (!OpenaiHelper::is_available()) {
+        BROOKESIA_LOGW("Openai agent is not available, skip initialization");
+        return;
+    }
+
+    BROOKESIA_CHECK_FALSE_EXIT(is_initialized(), "AI agents are not initialized");
+
+#if !CONFIG_EXAMPLE_AGENTS_ENABLE_OPENAI
+    BROOKESIA_LOGW("Openai agent is not enabled, skip initialization");
+#else
+    BROOKESIA_LOGI("Setting Openai agent info...");
+    auto result = AgentHelper::call_function_sync(
+                      AgentHelper::FunctionId::SetAgentInfo, OpenaiHelper::get_name().data(), get_agent_openai_info()
+                  );
+    if (!result) {
+        BROOKESIA_LOGE("Failed to set Openai agent info: %1%", result.error());
+    } else {
+        BROOKESIA_LOGI("Set Openai agent info successfully");
+    }
+#endif // CONFIG_EXAMPLE_AGENTS_ENABLE_OPENAI
+}
+
+void AI_Agents::init_xiaozhi()
+{
+    if (!XiaoZhiHelper::is_available()) {
+        BROOKESIA_LOGW("XiaoZhi agent is not available, skip initialization");
+        return;
+    }
+
+    BROOKESIA_CHECK_FALSE_EXIT(is_initialized(), "AI agents are not initialized");
+
+#if !CONFIG_EXAMPLE_AGENTS_ENABLE_XIAOZHI
+    BROOKESIA_LOGW("XiaoZhi agent is not enabled, skip initialization");
+#else
+
+    // Get device capabilities
+    auto get_device_capabilities_result = DeviceHelper::call_function_sync<boost::json::array>(
+            DeviceHelper::FunctionId::GetCapabilities
+                                          );
+    BROOKESIA_CHECK_FALSE_EXIT(
+        get_device_capabilities_result, "Failed to get device capabilities: %1%", get_device_capabilities_result.error()
+    );
+    BROOKESIA_LOGI("Device capabilities: %1%", get_device_capabilities_result.value());
+    DeviceHelper::Capabilities device_capabilities;
+    auto convert_result = BROOKESIA_DESCRIBE_FROM_JSON(get_device_capabilities_result.value(), device_capabilities);
+    BROOKESIA_CHECK_FALSE_EXIT(convert_result, "Failed to convert device capabilities");
+    auto has_capability = [&device_capabilities](std::string_view interface_name) {
+        for (const auto &device : device_capabilities) {
+            for (const auto &interface : device.interfaces) {
+                if (interface.type_name == interface_name) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    // Build device service tools
+    std::vector<DeviceHelper::FunctionId> device_functions{
+        DeviceHelper::FunctionId::GetCapabilities,
+        DeviceHelper::FunctionId::GetBoardInfo
+    };
+    if (has_capability(hal::power::BatteryIface::NAME)) {
+        device_functions.push_back(DeviceHelper::FunctionId::GetPowerBatteryInfo);
+        device_functions.push_back(DeviceHelper::FunctionId::GetPowerBatteryState);
+        device_functions.push_back(DeviceHelper::FunctionId::SetPowerBatteryChargingEnabled);
+    }
+    if (has_capability(hal::video::CameraIface::NAME)) {
+        device_functions.push_back(DeviceHelper::FunctionId::GetCameraDeviceInfos);
+    }
+    auto add_device_service_tools_result = XiaoZhiHelper::call_function_sync<boost::json::array>(
+            XiaoZhiHelper::FunctionId::AddMCP_ToolsWithServiceFunction,
+            std::string(DeviceHelper::get_name()),
+            BROOKESIA_DESCRIBE_TO_JSON(device_functions).as_array()
+                                           );
+    BROOKESIA_CHECK_FALSE_EXIT(
+        add_device_service_tools_result, "Failed to add device service tools: %1%",
+        add_device_service_tools_result.error()
+    );
+    BROOKESIA_LOGI("Added device service tools: %1%", add_device_service_tools_result.value());
+
+    if (!add_camera_mcp_tool()) {
+        BROOKESIA_LOGW("XiaoZhi camera MCP tool is unavailable, continue without camera");
+    }
+    if (!add_watch_mcp_tools()) {
+        BROOKESIA_LOGW("XiaoZhi watch App/Music MCP tools registration failed");
+    }
+
+    // Subscribe to activation code received event
+    auto activation_code_received_slot = [this](const std::string & event_name, const std::string & code) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), code(%2%)", event_name, code);
+
+        BROOKESIA_LOGI("[Agent] Got activation code: %1%", code);
+
+        if (EmoteHelper::is_available()) {
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), code
+            );
+        }
+
+        if (BtSpeakerHelper::is_available()) {
+            auto state_result = BtSpeakerHelper::call_function_sync<boost::json::object>(
+                                    BtSpeakerHelper::FunctionId::GetState
+                                );
+            if (!state_result) {
+                BROOKESIA_LOGW("BtSpeaker GetState failed: %1%", state_result.error());
+            } else {
+                BtSpeakerHelper::State state;
+                if (!BROOKESIA_DESCRIBE_FROM_JSON(*state_result, state)) {
+                    BROOKESIA_LOGW("Failed to parse BtSpeaker state");
+                } else if (state.is_connected) {
+                    return;
+                }
+            }
+        }
+
+        // Build URL list: activation.mp3 followed by digit files (0.mp3 - 9.mp3)
+        std::vector<std::string> urls;
+        urls.reserve(code.size() + 1);
+        BROOKESIA_LOGW("==================================================");
+        BROOKESIA_LOGW("XIAOZHI ACTIVATION CODE: %1%", code);
+        BROOKESIA_LOGW("==================================================");
+        urls.push_back(XIAO_ZHI_AUDIO_URL_PREFIX "activation.mp3");
+        for (char c : code) {
+            if (c >= '0' && c <= '9') {
+                urls.push_back(XIAO_ZHI_AUDIO_URL_PREFIX + std::string(1, c) + ".mp3");
+            }
+        }
+        AudioPlaybackHelper::call_function_async(
+            AudioPlaybackHelper::FunctionId::PlayUrls,
+            BROOKESIA_DESCRIBE_TO_JSON(urls).as_array(),
+            BROOKESIA_DESCRIBE_TO_JSON(AudioHelper::PlayUrlConfig{}).as_object()
+        );
+    };
+    auto activation_code_received_connection = XiaoZhiHelper::subscribe_event(
+                XiaoZhiHelper::EventId::ActivationCodeReceived, activation_code_received_slot
+            );
+    if (activation_code_received_connection.connected()) {
+        service_connections_.push_back(std::move(activation_code_received_connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to XiaoZhi activation code received event");
+    }
+#endif // CONFIG_EXAMPLE_AGENTS_ENABLE_XIAOZHI
+}
+
+void AI_Agents::process_agent_general_unexpected_events()
+{
+    auto general_event_happened_slot =
+    [this](const std::string & event_name, const std::string & general_event, bool is_unexpected) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD(
+            "Params: event_name(%1%), general_event(%2%), is_unexpected(%3%)", event_name, general_event,
+            BROOKESIA_DESCRIBE_TO_STR(is_unexpected)
+        );
+
+        if (!is_unexpected) {
+            return;
+        }
+
+        BROOKESIA_LOGW("Detected unexpected general event: %1%", general_event);
+
+        AgentHelper::GeneralEvent general_event_enum;
+        auto convert_result = BROOKESIA_DESCRIBE_STR_TO_ENUM(general_event, general_event_enum);
+        BROOKESIA_CHECK_FALSE_EXIT(convert_result, "Failed to convert general event: %1%", general_event);
+
+        switch (general_event_enum) {
+        case AgentHelper::GeneralEvent::Stopped: {
+            if (!is_wifi_connected()) {
+                BROOKESIA_LOGW("WiFi is not connected, skip restart agent");
+                return;
+            }
+
+            BROOKESIA_LOGW("Try to restart agent in %1% seconds...", agent_restart_delay_s_);
+
+            auto task_func = []() {
+                BROOKESIA_LOG_TRACE_GUARD();
+                if (!s_conversation_enabled.load()) {
+                    BROOKESIA_LOGW("Conversation disabled on current page, deferring agent restart until returning to Emote");
+                    s_pending_agent_restart.store(true);
+                    return;
+                }
+                BROOKESIA_LOGW("Restarting agent...");
+                auto result = AgentHelper::call_function_sync(
+                                  AgentHelper::FunctionId::TriggerGeneralAction,
+                                  BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Start)
+                              );
+                if (!result) {
+                    BROOKESIA_LOGW("Failed to restart agent: %1%", result.error());
+                    return;
+                }
+                if (!s_conversation_enabled.load()) {
+                    AgentHelper::call_function_async(
+                        AgentHelper::FunctionId::TriggerGeneralAction,
+                        BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Sleep)
+                    );
+                }
+            };
+            auto result = task_scheduler_->post_delayed(std::move(task_func), agent_restart_delay_s_ * 1000);
+            BROOKESIA_CHECK_FALSE_EXIT(result, "Failed to post restart agent task");
+            break;
+        }
+        default:
+            break;
+        }
+    };
+    auto connection = AgentHelper::subscribe_event(
+                          AgentHelper::EventId::GeneralEventHappened, general_event_happened_slot
+                      );
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent general event happened event");
+    }
+}
+
+void AI_Agents::process_agent_general_suspend_status_changed()
+{
+    auto slot = [this](const std::string & event_name, bool is_suspended) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), is_suspended(%2%)", event_name, is_suspended);
+
+        if (is_suspended) {
+            // Trigger sleep action
+            AgentHelper::call_function_async(
+                AgentHelper::FunctionId::TriggerGeneralAction,
+                BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Sleep)
+            );
+        }
+        is_suspended_ = is_suspended;
+    };
+    auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::SuspendStatusChanged, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent general suspend status changed event");
+    }
+}
+
+bool AI_Agents::start_agent()
+{
+    // Ensure target agent is activated after switching
+    auto activate_handler = [this](service::FunctionResult && result) {
+        if (!result.success) {
+            BROOKESIA_LOGE("Failed to activate agent: %1%", result.error_message);
+        }
+    };
+    auto activate_result = AgentHelper::call_function_async(
+                               AgentHelper::FunctionId::TriggerGeneralAction,
+                               BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Activate), activate_handler
+                           );
+    BROOKESIA_CHECK_FALSE_RETURN(activate_result, false, "Failed to activate agent");
+
+    auto start_handler = [this](service::FunctionResult && result) {
+        if (!result.success) {
+            BROOKESIA_LOGE("Failed to trigger general action: %1%", result.error_message);
+        }
+    };
+    auto trigger_general_action_result = AgentHelper::call_function_async(
+            AgentHelper::FunctionId::TriggerGeneralAction,
+            BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Start), start_handler
+                                         );
+    BROOKESIA_CHECK_FALSE_RETURN(trigger_general_action_result, false, "Failed to trigger general action");
+
+    return true;
+}
+
+void AI_Agents::stop_agent()
+{
+    AgentHelper::call_function_async(
+        AgentHelper::FunctionId::TriggerGeneralAction, BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Stop)
+    );
+}
+
+void AI_Agents::process_agent_general_events()
+{
+    // Process unexpected general events:
+    //   1. Stopped: Restart the agent after a delay
+    process_agent_general_unexpected_events();
+    process_agent_general_suspend_status_changed();
+    process_bt_speaker_events();
+}
+
+namespace {
+std::atomic<bool> s_bt_music_playing{false};
+std::mutex s_bt_music_mu;
+std::string s_bt_music_title;
+
+std::atomic<bool> s_local_music_playing{false};
+std::string s_local_music_title;
+std::atomic<bool> s_emote_music_banner_shown{false};
+std::atomic<bool> s_should_resume_local_music{false};
+std::string s_local_music_url;
+std::string s_paused_local_music_url;
+} // namespace
+
+bool ai_agents_is_bt_music_playing()
+{
+    return s_bt_music_playing.load(std::memory_order_acquire);
+}
+
+bool ai_agents_is_any_music_playing()
+{
+    return s_bt_music_playing.load(std::memory_order_acquire) ||
+           s_local_music_playing.load(std::memory_order_acquire);
+}
+
+void ai_agents_refresh_bt_emote_banner()
+{
+    if (!EmoteHelper::is_available()) {
+        return;
+    }
+    /* Do not overwrite or clear active XiaoZhi wake/listening/speaking prompts when music pauses on wake-up. */
+    if (s_agent_awake.load(std::memory_order_acquire)) {
+        return;
+    }
+    const bool bt_on = s_bt_music_playing.load(std::memory_order_acquire);
+    const bool local_on = s_local_music_playing.load(std::memory_order_acquire);
+    if (!bt_on && !local_on) {
+        if (s_emote_music_banner_shown.exchange(false, std::memory_order_acq_rel)) {
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::HideEventMessage);
+        }
+        return;
+    }
+    std::string msg;
+    {
+        std::lock_guard<std::mutex> lock(s_bt_music_mu);
+        if (bt_on) {
+            msg = !s_bt_music_title.empty() ? ("蓝牙音乐: " + s_bt_music_title)
+                                            : "蓝牙音乐播放中 · 点此进入";
+        } else {
+            msg = !s_local_music_title.empty() ? ("正在播放: " + s_local_music_title)
+                                               : "音乐播放中 · 点此进入";
+        }
+    }
+    s_emote_music_banner_shown.store(true, std::memory_order_release);
+    EmoteHelper::call_function_async(
+        EmoteHelper::FunctionId::SetEventMessage,
+        BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System),
+        msg
+    );
+}
+
+void ai_agents_invalidate_music_resume()
+{
+    s_should_resume_local_music.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(s_bt_music_mu);
+    s_paused_local_music_url.clear();
+}
+
+void ai_agents_set_local_music_status(bool playing, bool paused, const std::string &title, const std::string &url)
+{
+    const bool prev = s_local_music_playing.exchange(playing, std::memory_order_acq_rel);
+    bool title_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(s_bt_music_mu);
+        if (s_local_music_title != title) {
+            s_local_music_title = title;
+            title_changed = true;
+        }
+        if (!url.empty()) {
+            s_local_music_url = url;
+        } else if (!playing && !paused) {
+            s_local_music_url.clear();
+        }
+        /* Invalidate wake-up resume token if playback stopped, manually resumed, or switched tracks. */
+        if (!playing && !paused) {
+            s_should_resume_local_music.store(false, std::memory_order_release);
+            s_paused_local_music_url.clear();
+        } else if (playing) {
+            s_should_resume_local_music.store(false, std::memory_order_release);
+            s_paused_local_music_url.clear();
+        } else if (paused && !url.empty() && !s_paused_local_music_url.empty() && url != s_paused_local_music_url) {
+            s_should_resume_local_music.store(false, std::memory_order_release);
+            s_paused_local_music_url.clear();
+        }
+    }
+    if (playing != prev || (playing && title_changed)) {
+        ai_agents_refresh_bt_emote_banner();
+    }
+}
+
+void AI_Agents::process_bt_speaker_events()
+{
+    auto slot = [this](const std::string &, const std::string & general_event, bool) {
+        AgentHelper::GeneralEvent event;
+        if (!BROOKESIA_DESCRIBE_STR_TO_ENUM(general_event, event)) {
+            BROOKESIA_LOGW("Failed to parse Agent general event: %1%", general_event);
+            return;
+        }
+
+        if (event == AgentHelper::GeneralEvent::Awake) {
+            /* If local/online music is playing when XiaoZhi wakes up, record its session URL and pause cleanly. */
+            if (AudioPlaybackHelper::is_available()) {
+                auto status_res = AudioPlaybackHelper::call_function_sync<boost::json::object>(
+                    AudioPlaybackHelper::FunctionId::GetPlaybackStatus);
+                std::string active_url;
+                bool active_playing = false;
+                if (status_res && status_res->contains("state") && status_res->contains("url")) {
+                    const auto &st_str = status_res->at("state").as_string();
+                    active_playing = (st_str == "Playing" || st_str == "Starting");
+                    active_url = std::string(status_res->at("url").as_string());
+                } else {
+                    active_playing = s_local_music_playing.load(std::memory_order_acquire);
+                    std::lock_guard<std::mutex> lock(s_bt_music_mu);
+                    active_url = s_local_music_url;
+                }
+                if (active_playing && !active_url.empty()) {
+                    auto pause_local = AudioPlaybackHelper::call_function_sync(AudioPlaybackHelper::FunctionId::Pause);
+                    if (pause_local) {
+                        {
+                            std::lock_guard<std::mutex> lock(s_bt_music_mu);
+                            s_paused_local_music_url = active_url;
+                        }
+                        s_should_resume_local_music.store(true, std::memory_order_release);
+                    } else {
+                        (void)AudioPlaybackHelper::call_function_sync(AudioPlaybackHelper::FunctionId::Stop);
+                        {
+                            std::lock_guard<std::mutex> lock(s_bt_music_mu);
+                            s_paused_local_music_url.clear();
+                        }
+                        s_should_resume_local_music.store(false, std::memory_order_release);
+                    }
+                }
+            }
+            if (!BtSpeakerHelper::is_available()) {
+                return;
+            }
+            auto state_result = BtSpeakerHelper::call_function_sync<boost::json::object>(
+                                    BtSpeakerHelper::FunctionId::GetState
+                                );
+            if (!state_result) {
+                BROOKESIA_LOGW("BtSpeaker GetState failed while handling Agent Awake: %1%", state_result.error());
+                return;
+            }
+
+            BtSpeakerHelper::State state;
+            if (!BROOKESIA_DESCRIBE_FROM_JSON(*state_result, state)) {
+                BROOKESIA_LOGW("Failed to parse BtSpeaker state while handling Agent Awake");
+                return;
+            }
+            if (should_resume_bt_speaker_) {
+                if (state.is_connected && state.connection &&
+                        state.connection->connection_id == paused_bt_connection_id_.load()) {
+                    return;
+                }
+                should_resume_bt_speaker_ = false;
+                paused_bt_connection_id_ = -1;
+            }
+            if (!state.is_music_active || !state.is_connected || !state.connection) {
+                return;
+            }
+
+            auto pause_result = BtSpeakerHelper::call_function_sync(BtSpeakerHelper::FunctionId::Pause);
+            if (!pause_result) {
+                BROOKESIA_LOGW("BtSpeaker Pause failed while handling Agent Awake: %1%", pause_result.error());
+                return;
+            }
+            paused_bt_connection_id_ = state.connection->connection_id;
+            should_resume_bt_speaker_ = true;
+            return;
+        }
+
+        if (event == AgentHelper::GeneralEvent::Slept || event == AgentHelper::GeneralEvent::Stopped) {
+            if (s_should_resume_local_music.exchange(false, std::memory_order_acq_rel) &&
+                    AudioPlaybackHelper::is_available()) {
+                std::string expected_url;
+                {
+                    std::lock_guard<std::mutex> lock(s_bt_music_mu);
+                    expected_url = std::move(s_paused_local_music_url);
+                    s_paused_local_music_url.clear();
+                }
+                if (!expected_url.empty() && !s_bt_music_playing.load(std::memory_order_acquire)) {
+                    auto status_res = AudioPlaybackHelper::call_function_sync<boost::json::object>(
+                        AudioPlaybackHelper::FunctionId::GetPlaybackStatus);
+                    if (status_res && status_res->contains("state") && status_res->contains("url") &&
+                            status_res->at("state").as_string() == "Paused" &&
+                            std::string(status_res->at("url").as_string()) == expected_url) {
+                        (void)AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Resume);
+                        ai_agents_refresh_bt_emote_banner();
+                    }
+                }
+            }
+        }
+
+        if ((event == AgentHelper::GeneralEvent::Slept || event == AgentHelper::GeneralEvent::Stopped) &&
+                should_resume_bt_speaker_) {
+            if (s_local_music_playing.load(std::memory_order_acquire)) {
+                should_resume_bt_speaker_ = false;
+                paused_bt_connection_id_ = -1;
+                return;
+            }
+            auto state_result = BtSpeakerHelper::call_function_sync<boost::json::object>(
+                                    BtSpeakerHelper::FunctionId::GetState
+                                );
+            BtSpeakerHelper::State state;
+            if (!state_result || !BROOKESIA_DESCRIBE_FROM_JSON(*state_result, state) || !state.is_started ||
+                    !state.is_connected || !state.connection ||
+                    state.connection->connection_id != paused_bt_connection_id_.load()) {
+                should_resume_bt_speaker_ = false;
+                paused_bt_connection_id_ = -1;
+                return;
+            }
+            auto resume_result = BtSpeakerHelper::call_function_sync(BtSpeakerHelper::FunctionId::Resume);
+            if (!resume_result) {
+                BROOKESIA_LOGW("BtSpeaker Resume failed while handling Agent idle event: %1%", resume_result.error());
+                return;
+            }
+            should_resume_bt_speaker_ = false;
+            paused_bt_connection_id_ = -1;
+            ai_agents_refresh_bt_emote_banner();
+        }
+    };
+    auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::GeneralEventHappened, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGW("Failed to subscribe to Agent events for music playback coordination");
+    }
+    if (!BtSpeakerHelper::is_available()) {
+        return;
+    }
+
+    auto bt_state_slot = [this](const std::string &, const boost::json::object &state_json) {
+        BtSpeakerHelper::State st{};
+        if (!BROOKESIA_DESCRIBE_FROM_JSON(state_json, st)) {
+            return;
+        }
+        const bool playing = st.is_connected &&
+                             (st.is_music_active || st.playback_status == BtSpeakerHelper::PlaybackStatus::Playing);
+        const bool prev_playing = s_bt_music_playing.exchange(playing, std::memory_order_acq_rel);
+        bool title_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(s_bt_music_mu);
+            if (s_bt_music_title != st.metadata.title) {
+                s_bt_music_title = st.metadata.title;
+                title_changed = true;
+            }
+        }
+        if (playing) {
+            s_should_resume_local_music.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(s_bt_music_mu);
+                s_paused_local_music_url.clear();
+            }
+            if (!should_resume_bt_speaker_ && (!prev_playing || title_changed)) {
+                ai_agents_refresh_bt_emote_banner();
+            }
+        } else if (prev_playing && !should_resume_bt_speaker_) {
+            ai_agents_refresh_bt_emote_banner();
+        }
+    };
+    auto bt_state_conn = BtSpeakerHelper::subscribe_event(
+                             BtSpeakerHelper::EventId::StateChanged, bt_state_slot
+                         );
+    if (bt_state_conn.connected()) {
+        service_connections_.push_back(std::move(bt_state_conn));
+    }
+
+    auto connection_state_slot = [this](
+                                     const std::string &, const std::string & state,
+                                     const boost::json::object &
+    ) {
+        BtSpeakerHelper::ConnectionState connection_state;
+        if (BROOKESIA_DESCRIBE_STR_TO_ENUM(state, connection_state) &&
+                connection_state == BtSpeakerHelper::ConnectionState::Disconnected) {
+            should_resume_bt_speaker_ = false;
+            paused_bt_connection_id_ = -1;
+            if (s_bt_music_playing.exchange(false, std::memory_order_acq_rel)) {
+                ai_agents_refresh_bt_emote_banner();
+            }
+        }
+    };
+    auto bt_connection = BtSpeakerHelper::subscribe_event(
+                             BtSpeakerHelper::EventId::ConnectionStateChanged, connection_state_slot
+                         );
+    if (bt_connection.connected()) {
+        service_connections_.push_back(std::move(bt_connection));
+    } else {
+        BROOKESIA_LOGW("Failed to subscribe to BtSpeaker connection events");
+    }
+}
+
+void AI_Agents::process_emote_when_general_action_triggered()
+{
+    auto slot = [this](const std::string & event_name, const std::string & general_action) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), general_action(%2%)", event_name, general_action);
+
+        AgentHelper::GeneralAction general_action_enum;
+        auto convert_result = BROOKESIA_DESCRIBE_STR_TO_ENUM(general_action, general_action_enum);
+        BROOKESIA_CHECK_FALSE_EXIT(convert_result, "Failed to convert general action: %1%", general_action);
+
+        switch (general_action_enum) {
+        case AgentHelper::GeneralAction::TimeSync:
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "winking");
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "同步时间中"
+            );
+            break;
+        case AgentHelper::GeneralAction::Activate:
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "winking");
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "激活小智中"
+            );
+            break;
+        case AgentHelper::GeneralAction::Start:
+            s_last_start_us.store(esp_timer_get_time());
+            s_agent_awake.store(false, std::memory_order_release);
+            s_has_agent_speech_text.store(false, std::memory_order_release);
+            is_listening_ = false;
+            is_speaking_ = false;
+            is_sleeping_ = false;
+            is_suspended_ = false;
+            is_stopped_ = false;
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "启动小智中"
+            );
+            break;
+        case AgentHelper::GeneralAction::Sleep: {
+            is_sleeping_ = true;
+            is_listening_ = false;
+            is_speaking_ = false;
+            s_agent_awake.store(false, std::memory_order_release);
+            s_has_agent_speech_text.store(false, std::memory_order_release);
+            // A navigation-induced Sleep can arrive after a short swipe has bounced back.
+            if (!s_hold_emoji_after_navigation.load()) {
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "sleepy");
+            }
+            if (!is_suspended()) {
+                if (ai_agents_is_any_music_playing()) {
+                    ai_agents_refresh_bt_emote_banner();
+                } else {
+                    EmoteHelper::call_function_async(
+                        EmoteHelper::FunctionId::SetEventMessage,
+                        BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Idle)
+                    );
+                }
+            }
+            break;
+        }
+        case AgentHelper::GeneralAction::WakeUp:
+            /* Only the emote page is allowed to talk to the agent. Push the agent back
+             * to sleep instead of suspending it: suspend destroys and resume rebuilds
+             * the audio pipeline, which is slow and churns PSRAM. */
+            if (!s_conversation_enabled.load()) {
+                BROOKESIA_LOGW("Ignoring wake-up: conversation disabled on this page");
+                AgentHelper::call_function_async(
+                    AgentHelper::FunctionId::TriggerGeneralAction,
+                    BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Sleep)
+                );
+                break;
+            }
+            /* Ignore spurious AFE detection right after boot, or shortly after an auto-restart. */
+            {
+                const int64_t now_us = esp_timer_get_time();
+                const int64_t last_start_us = s_last_start_us.load();
+                if ((now_us < 10000000LL) ||
+                    ((last_start_us > 0) && ((now_us - last_start_us) < kPostStartWakeupSuppressUs))) {
+                    BROOKESIA_LOGW("Ignoring wake-up during boot/restart window");
+                    AgentHelper::call_function_async(
+                        AgentHelper::FunctionId::TriggerGeneralAction,
+                        BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Sleep)
+                    );
+                    break;
+                }
+            }
+            s_hold_emoji_after_navigation.store(false);
+            s_agent_awake.store(true, std::memory_order_release);
+            s_has_agent_speech_text.store(false, std::memory_order_release);
+            s_emote_music_banner_shown.store(false, std::memory_order_release);
+            is_sleeping_ = false;
+            is_speaking_ = false;
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "唤醒中"
+            );
+            break;
+        case AgentHelper::GeneralAction::Stop:
+            is_stopped_ = true;
+            is_listening_ = false;
+            is_speaking_ = false;
+            s_agent_awake.store(false, std::memory_order_release);
+            s_has_agent_speech_text.store(false, std::memory_order_release);
+            /* Never call HideEmoji here: hiding the eye animation leaves the Emote screen
+               blank with only the clock when WiFi reconnects or the agent restarts. */
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+            if (ai_agents_is_any_music_playing()) {
+                ai_agents_refresh_bt_emote_banner();
+            } else {
+                EmoteHelper::call_function_async(
+                    EmoteHelper::FunctionId::SetEventMessage,
+                    BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Idle)
+                );
+            }
+            break;
+        default:
+            break;
+        }
+    };
+    auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::GeneralActionTriggered, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent general action triggered event");
+    }
+}
+
+void AI_Agents::process_emote_when_general_event_happened()
+{
+    auto slot = [this](const std::string & event_name, const std::string & general_event, bool is_unexpected) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD(
+            "Params: event_name(%1%), general_event(%2%), is_unexpected(%3%)", event_name, general_event,
+            BROOKESIA_DESCRIBE_TO_STR(is_unexpected)
+        );
+
+        AgentHelper::GeneralEvent general_event_enum;
+        auto convert_result = BROOKESIA_DESCRIBE_STR_TO_ENUM(general_event, general_event_enum);
+        BROOKESIA_CHECK_FALSE_EXIT(convert_result, "Failed to convert general event: %1%", general_event);
+
+        switch (general_event_enum) {
+        case AgentHelper::GeneralEvent::TimeSynced: {
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "时间已同步"
+            );
+            break;
+        }
+        case AgentHelper::GeneralEvent::Activated: {
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "小智已激活"
+            );
+            break;
+        }
+        case AgentHelper::GeneralEvent::Started: {
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "小智已就绪"
+            );
+            break;
+        }
+        case AgentHelper::GeneralEvent::Awake: {
+            is_sleeping_ = false;
+            is_listening_ = true;
+            is_speaking_ = false;
+            s_agent_awake.store(true, std::memory_order_release);
+            s_has_agent_speech_text.store(false, std::memory_order_release);
+            s_emote_music_banner_shown.store(false, std::memory_order_release);
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "我在听"
+            );
+            break;
+        }
+        case AgentHelper::GeneralEvent::Slept: {
+            is_sleeping_ = true;
+            is_listening_ = false;
+            is_speaking_ = false;
+            s_agent_awake.store(false, std::memory_order_release);
+            s_has_agent_speech_text.store(false, std::memory_order_release);
+            if (!s_hold_emoji_after_navigation.load()) {
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "sleepy");
+            }
+            if (!is_suspended()) {
+                if (ai_agents_is_any_music_playing()) {
+                    ai_agents_refresh_bt_emote_banner();
+                } else {
+                    EmoteHelper::call_function_async(
+                        EmoteHelper::FunctionId::SetEventMessage,
+                        BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Idle)
+                    );
+                }
+            }
+            break;
+        }
+        case AgentHelper::GeneralEvent::Stopped: {
+            is_stopped_ = true;
+            is_listening_ = false;
+            is_speaking_ = false;
+            s_agent_awake.store(false, std::memory_order_release);
+            s_has_agent_speech_text.store(false, std::memory_order_release);
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+            if (ai_agents_is_any_music_playing()) {
+                ai_agents_refresh_bt_emote_banner();
+            } else {
+                EmoteHelper::call_function_async(
+                    EmoteHelper::FunctionId::SetEventMessage, BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Idle)
+                );
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    };
+    auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::GeneralEventHappened, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent general event happened event");
+    }
+}
+
+void AI_Agents::process_emote_when_suspend_status_changed()
+{
+    auto slot = [this](const std::string & event_name, bool is_suspended) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), is_suspended(%2%)", event_name, is_suspended);
+
+        BROOKESIA_LOGI("Suspend status changed to %1%", BROOKESIA_DESCRIBE_TO_STR(is_suspended));
+
+        if (is_suspended) {
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "小智已暂停"
+            );
+        } else {
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Idle)
+            );
+        }
+    };
+    auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::SuspendStatusChanged, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent suspend status changed event");
+    }
+}
+
+void AI_Agents::process_emote_when_speaking_status_changed()
+{
+    auto slot = [this](const std::string & event_name, bool is_speaking) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        auto speaking_status = BROOKESIA_DESCRIBE_TO_STR(is_speaking);
+        BROOKESIA_LOGD(
+            "Params: event_name(%1%), is_speaking(%2%)", event_name, speaking_status
+        );
+
+        BROOKESIA_LOGI("Speaking status changed to %1%", speaking_status);
+
+        if (is_inactive()) {
+            BROOKESIA_LOGD("Agent is inactive, skip");
+            return;
+        }
+
+        if (is_speaking) {
+            is_speaking_ = true;
+            is_listening_ = false;
+            if (!s_has_agent_speech_text.load(std::memory_order_acquire)) {
+                EmoteHelper::call_function_async(
+                    EmoteHelper::FunctionId::SetEventMessage,
+                    BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Speak)
+                );
+            }
+        } else {
+            is_speaking_ = false;
+            s_has_agent_speech_text.store(false, std::memory_order_release);
+            if (s_agent_awake.load(std::memory_order_acquire) && !is_inactive()) {
+                is_listening_ = true;
+                EmoteHelper::call_function_async(
+                    EmoteHelper::FunctionId::SetEventMessage,
+                    BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "我在听"
+                );
+            } else if (!is_listening()) {
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::HideEventMessage);
+            }
+        }
+    };
+    auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::SpeakingStatusChanged, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent speaking status changed event");
+    }
+}
+
+void AI_Agents::process_emote_when_listening_status_changed()
+{
+    auto slot = [this](const std::string & event_name, bool is_listening) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        auto listening_status = BROOKESIA_DESCRIBE_TO_STR(is_listening);
+        BROOKESIA_LOGD(
+            "Params: event_name(%1%), is_listening(%2%)", event_name, listening_status
+        );
+
+        BROOKESIA_LOGI("Listening status changed to %1%", listening_status);
+
+        if (is_inactive()) {
+            BROOKESIA_LOGD("Agent is inactive, skip");
+            return;
+        }
+
+        if (is_listening) {
+            is_listening_ = true;
+            s_has_agent_speech_text.store(false, std::memory_order_release);
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "我在听"
+            );
+        } else {
+            is_listening_ = false;
+            if (!is_speaking() && !s_agent_awake.load(std::memory_order_acquire)) {
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::HideEventMessage);
+            }
+        }
+    };
+    auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::ListeningStatusChanged, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent listening status changed event");
+    }
+}
+
+void AI_Agents::process_emote_when_agent_speaking_text_got()
+{
+    auto slot = [this](const std::string & event_name, const std::string & text) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), text(%2%)", event_name, text);
+
+        BROOKESIA_LOGI("Got agent speaking text: %1%", text);
+
+        if (is_inactive()) {
+            BROOKESIA_LOGD("Agent is inactive, skip");
+            return;
+        }
+
+        s_has_agent_speech_text.store(true, std::memory_order_release);
+        const std::string display_text = translate_agent_speaking_text(text);
+        EmoteHelper::call_function_async(
+            EmoteHelper::FunctionId::SetEventMessage,
+            BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Speak), display_text
+        );
+    };
+    auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::AgentSpeakingTextGot, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent agent speaking text got event");
+    }
+}
+
+void AI_Agents::process_emote_when_user_speaking_text_got()
+{
+    auto slot = [this](const std::string & event_name, const std::string & text) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), text(%2%)", event_name, text);
+
+        BROOKESIA_LOGI("Got user speaking text: %1%", text);
+
+        if (is_inactive()) {
+            BROOKESIA_LOGD("Agent is inactive, skip");
+            return;
+        }
+
+        EmoteHelper::call_function_async(
+            EmoteHelper::FunctionId::SetEventMessage,
+            BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::User), text
+        );
+    };
+    auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::UserSpeakingTextGot, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent user speaking text got event");
+    }
+}
+
+void AI_Agents::process_emote_when_coze_event_happened()
+{
+    if (!CozeHelper::is_available()) {
+        return;
+    }
+
+    auto slot = [this](const std::string & event_name, const std::string & coze_event) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), coze_event(%2%)", event_name, coze_event);
+
+        CozeHelper::CozeEvent coze_event_enum;
+        auto convert_result = BROOKESIA_DESCRIBE_STR_TO_ENUM(coze_event, coze_event_enum);
+        BROOKESIA_CHECK_FALSE_EXIT(convert_result, "Failed to convert coze event: %1%", coze_event);
+
+        switch (coze_event_enum) {
+        case CozeHelper::CozeEvent::InsufficientCreditsBalance: {
+            auto task_func = [this]() {
+                BROOKESIA_LOG_TRACE_GUARD();
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "sad");
+                EmoteHelper::call_function_async(
+                    EmoteHelper::FunctionId::SetEventMessage,
+                    BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System),
+                    (boost::format(
+                         "[Agent] Insufficient credits balance, please top up balance, will restart in %1% seconds..."
+                     ) % (agent_restart_delay_s_ - coze_error_show_emote_delay_s_)).str()
+                );
+            };
+            auto result = task_scheduler_->post_delayed(
+                              std::move(task_func), coze_error_show_emote_delay_s_ * 1000
+                          );
+            BROOKESIA_CHECK_FALSE_EXIT(result, "Failed to post restart agent task");
+            break;
+        }
+        default:
+            break;
+        }
+    };
+    auto connection = CozeHelper::subscribe_event(CozeHelper::EventId::CozeEventHappened, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent coze event happened event");
+    }
+}
+
+void AI_Agents::process_emote_when_power_battery_state_changed()
+{
+    auto slot = [this](const std::string & event_name, const boost::json::object & state) {
+        BROOKESIA_LOG_TRACE_GUARD();
+        BROOKESIA_LOGD("Params: event_name(%1%), state(%2%)", event_name, state);
+
+        if (!is_inactive()) {
+            BROOKESIA_LOGD("Agent is inactive, skip");
+        }
+
+        hal::power::BatteryIface::State battery_state;
+        auto parse_result = BROOKESIA_DESCRIBE_FROM_JSON(state, battery_state);
+        BROOKESIA_CHECK_FALSE_EXIT(parse_result, "Failed to parse power battery state");
+
+        std::string battery_message = "";
+        if ((battery_state.charge_state == hal::power::BatteryIface::ChargeState::Unknown) ||
+                (battery_state.charge_state == hal::power::BatteryIface::ChargeState::NotCharging)) {
+            battery_message = "0,";
+        } else {
+            battery_message = "1,";
+        }
+        battery_message += std::to_string(battery_state.percentage.value_or(0));
+        BROOKESIA_LOGD("Battery message: %1%", battery_message);
+
+        EmoteHelper::call_function_async(
+            EmoteHelper::FunctionId::SetEventMessage, BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Battery),
+            battery_message
+        );
+    };
+    auto connection = DeviceHelper::subscribe_event(DeviceHelper::EventId::PowerBatteryStateChanged, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent power battery state changed event");
+    }
+}
+
+void AI_Agents::process_emote_when_emote_got()
+{
+    auto slot = [this](const std::string & event_name, std::string emote) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), emote(%2%)", event_name, emote);
+
+        BROOKESIA_LOGI("Got emote: %1%", emote);
+
+        if (is_inactive()) {
+            BROOKESIA_LOGD("Agent is sleeping or suspended or stopped, skip");
+            return;
+        }
+
+        // There is no "cool" emote in the emote.json file, so we need to replace it with "winking"
+        if (emote == "cool") {
+            emote = "winking";
+        }
+
+        EmoteHelper::call_function_async(
+            EmoteHelper::FunctionId::InsertAnimation, emote, emote_animation_duration_ms_
+        );
+    };
+    auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::EmoteGot, slot);
+    if (connection.connected()) {
+        service_connections_.push_back(std::move(connection));
+    } else {
+        BROOKESIA_LOGE("Failed to subscribe to Agent emote got event");
+    }
+}
+
+void AI_Agents::process_emote()
+{
+    if (!EmoteHelper::is_available()) {
+        BROOKESIA_LOGW("Emote service is not available, skip");
+        return;
+    }
+
+    process_emote_when_general_action_triggered();
+    process_emote_when_general_event_happened();
+    process_emote_when_suspend_status_changed();
+    process_emote_when_speaking_status_changed();
+    process_emote_when_listening_status_changed();
+    process_emote_when_agent_speaking_text_got();
+    process_emote_when_user_speaking_text_got();
+    process_emote_when_emote_got();
+    process_emote_when_power_battery_state_changed();
+    process_emote_when_coze_event_happened();
+}
+
+void AI_Agents::process_wifi_events()
+{
+    auto general_action_triggered_slot =
+    [this](const std::string & event_name, const std::string & general_action) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), general_action(%2%)", event_name, general_action);
+
+        WifiHelper::GeneralAction general_action_enum;
+        auto convert_result = BROOKESIA_DESCRIBE_STR_TO_ENUM(general_action, general_action_enum);
+        BROOKESIA_CHECK_FALSE_EXIT(convert_result, "Failed to convert general action: %1%", general_action);
+
+        std::string emote_message = "";
+        lib_utils::TaskScheduler::OnceTask task_func;
+
+        switch (general_action_enum) {
+        case WifiHelper::GeneralAction::Start:
+            if (!ai_agents_is_any_music_playing()) {
+                emote_message = "检测WiFi中";
+            }
+            break;
+        case WifiHelper::GeneralAction::Connect:
+            task_func = [this]() {
+                BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+
+                auto get_ap_result = WifiHelper::call_function_sync<boost::json::object>(
+                                         WifiHelper::FunctionId::GetConnectAp
+                                     );
+                BROOKESIA_CHECK_FALSE_EXIT(get_ap_result, "Failed to get connect AP");
+
+                WifiHelper::ConnectApInfo connect_ap_info;
+                auto parse_result = BROOKESIA_DESCRIBE_FROM_JSON(get_ap_result.value(), connect_ap_info);
+                BROOKESIA_CHECK_FALSE_EXIT(parse_result, "Failed to parse connect AP info");
+
+                if (connect_ap_info.ssid.empty()) {
+                    return;
+                }
+                auto emote_message = "正在连接" + connect_ap_info.ssid;
+                auto set_emote_result = EmoteHelper::call_function_async(
+                                            EmoteHelper::FunctionId::SetEventMessage,
+                                            BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), emote_message
+                                        );
+                BROOKESIA_CHECK_FALSE_EXIT(set_emote_result, "Failed to set event message");
+            };
+            break;
+        case WifiHelper::GeneralAction::Disconnect:
+            if (!ai_agents_is_any_music_playing()) {
+                emote_message = "正在断开WiFi";
+            }
+            break;
+        case WifiHelper::GeneralAction::Stop:
+            if (!ai_agents_is_any_music_playing()) {
+                emote_message = "WiFi已关闭";
+            }
+            break;
+        default:
+            break;
+        }
+
+        if (!emote_message.empty()) {
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), emote_message
+            );
+        }
+        if (task_func) {
+            auto result = task_scheduler_->post(std::move(task_func));
+            BROOKESIA_CHECK_FALSE_EXIT(result, "Failed to post task function");
+        }
+    };
+    auto general_action_triggered_connection = WifiHelper::subscribe_event(
+                WifiHelper::EventId::GeneralActionTriggered, general_action_triggered_slot
+            );
+    BROOKESIA_CHECK_FALSE_EXIT(
+        general_action_triggered_connection.connected(), "Failed to subscribe to Agent WiFi general action triggered event"
+    );
+    service_connections_.push_back(std::move(general_action_triggered_connection));
+
+    auto general_event_happened_slot =
+    [this](const std::string & event_name, const std::string & wifi_event, bool is_unexpected) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD(
+            "Params: event_name(%1%), wifi_event(%2%), is_unexpected(%3%)", event_name, wifi_event, is_unexpected
+        );
+
+        WifiHelper::GeneralEvent wifi_event_enum;
+        auto convert_result = BROOKESIA_DESCRIBE_STR_TO_ENUM(wifi_event, wifi_event_enum);
+        BROOKESIA_CHECK_FALSE_EXIT(convert_result, "Failed to convert wifi event: %1%", wifi_event);
+
+        std::string emote_message = "";
+        lib_utils::TaskScheduler::OnceTask task_func;
+
+        switch (wifi_event_enum) {
+        case WifiHelper::GeneralEvent::Connected: {
+            emote_message = "WiFi已连接";
+            is_wifi_connected_ = true;
+            task_func = [this]() {
+                BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+                web::WebConsole::get_instance().start();
+                BROOKESIA_CHECK_FALSE_EXIT(start_agent(), "Failed to start agent");
+            };
+            break;
+        }
+        case WifiHelper::GeneralEvent::Disconnected: {
+            if (!ai_agents_is_any_music_playing()) {
+                emote_message = is_unexpected ? "检测WiFi中" : "WiFi已断开";
+            }
+            is_wifi_connected_ = false;
+            task_func = [this]() {
+                BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+                web::WebConsole::get_instance().stop();
+                stop_agent();
+            };
+            break;
+        }
+        default:
+            break;
+        }
+
+        if (!emote_message.empty()) {
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), emote_message
+            );
+        }
+        if (task_func) {
+            auto result = task_scheduler_->post(std::move(task_func));
+            BROOKESIA_CHECK_FALSE_EXIT(result, "Failed to post task function");
+        }
+    };
+    auto general_event_happened_connection = WifiHelper::subscribe_event(
+                WifiHelper::EventId::GeneralEventHappened, general_event_happened_slot
+            );
+    BROOKESIA_CHECK_FALSE_EXIT(
+        general_event_happened_connection.connected(), "Failed to subscribe to Agent WiFi general event happened event"
+    );
+    service_connections_.push_back(std::move(general_event_happened_connection));
+
+    auto scan_state_changed_slot = [this](const std::string &, bool is_running) {
+        if (is_running && !is_wifi_connected_ && !ai_agents_is_any_music_playing() && EmoteHelper::is_available()) {
+            EmoteHelper::call_function_async(
+                EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System),
+                std::string("检测WiFi中")
+            );
+        }
+    };
+    auto scan_state_conn = WifiHelper::subscribe_event(
+        WifiHelper::EventId::ScanStateChanged, scan_state_changed_slot);
+    if (scan_state_conn.connected()) {
+        service_connections_.push_back(std::move(scan_state_conn));
+    }
+
+    auto soft_ap_event_happened_slot =
+    [this](const std::string & event_name, const std::string & soft_ap_event) {
+        BROOKESIA_LOG_TRACE_GUARD();
+
+        BROOKESIA_LOGD("Params: event_name(%1%), soft_ap_event(%2%)", event_name, soft_ap_event);
+
+        WifiHelper::SoftApEvent soft_ap_event_enum;
+        auto convert_result = BROOKESIA_DESCRIBE_STR_TO_ENUM(soft_ap_event, soft_ap_event_enum);
+        BROOKESIA_CHECK_FALSE_EXIT(convert_result, "Failed to convert soft AP event: %1%", soft_ap_event);
+
+        switch (soft_ap_event_enum) {
+        case WifiHelper::SoftApEvent::Started: {
+            auto task_func = [this]() {
+                BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+                auto get_soft_ap_params_result = WifiHelper::call_function_sync<boost::json::object>(
+                                                     WifiHelper::FunctionId::GetSoftApParams
+                                                 );
+                BROOKESIA_CHECK_FALSE_EXIT(get_soft_ap_params_result, "Failed to get soft AP params");
+
+                WifiHelper::SoftApParams soft_ap_params;
+                auto parse_result = BROOKESIA_DESCRIBE_FROM_JSON(get_soft_ap_params_result.value(), soft_ap_params);
+                BROOKESIA_CHECK_FALSE_EXIT(parse_result, "Failed to parse soft AP params");
+
+                auto emote_message = (boost::format("[WiFi] SoftAP started. Please scan the QR code or connect to %1%(PWD:%2%)") %
+                                      soft_ap_params.ssid % soft_ap_params.password).str();
+                auto set_emote_result = EmoteHelper::call_function_async(
+                                            EmoteHelper::FunctionId::SetEventMessage,
+                                            BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), emote_message
+                                        );
+                BROOKESIA_CHECK_FALSE_EXIT(set_emote_result, "Failed to set event message");
+
+                std::string qr_string = "WIFI:T:nopass;S:" + soft_ap_params.ssid + ";P:" + soft_ap_params.password + ";;";
+                auto set_qr_result = EmoteHelper::call_function_async(
+                                         EmoteHelper::FunctionId::SetQrcode, qr_string
+                                     );
+                BROOKESIA_CHECK_FALSE_EXIT(set_qr_result, "Failed to set QR code");
+            };
+            auto result = task_scheduler_->post(std::move(task_func));
+            BROOKESIA_CHECK_FALSE_EXIT(result, "Failed to post task function");
+            break;
+        }
+        default:
+            break;
+        }
+    };
+    auto soft_ap_event_happened_connection = WifiHelper::subscribe_event(
+                WifiHelper::EventId::SoftApEventHappened, soft_ap_event_happened_slot
+            );
+    BROOKESIA_CHECK_FALSE_EXIT(
+        soft_ap_event_happened_connection.connected(), "Failed to subscribe to Agent WiFi soft AP event happened event"
+    );
+    service_connections_.push_back(std::move(soft_ap_event_happened_connection));
+}
+
+boost::json::object AI_Agents::get_agent_coze_info()
+{
+#if CONFIG_EXAMPLE_AGENTS_ENABLE_COZE
+    CozeHelper::Info coze_info {
+        .authorization = {
+            .session_name = "",
+            .device_id = "",
+            .custom_consumer = "",
+            .app_id = CONFIG_EXAMPLE_AGENTS_COZE_APP_ID,
+            .user_id = "",
+            .public_key = CONFIG_EXAMPLE_AGENTS_COZE_PUBLIC_KEY,
+            .private_key = std::string(
+                coze_private_key_pem_start, coze_private_key_pem_end - coze_private_key_pem_start
+            ) + "\0",
+        },
+        .robots = {
+#if CONFIG_EXAMPLE_AGENTS_COZE_BOT1_ENABLE
+            {
+                .name = CONFIG_EXAMPLE_AGENTS_COZE_BOT1_NAME,
+                .bot_id = CONFIG_EXAMPLE_AGENTS_COZE_BOT1_ID,
+                .voice_id = CONFIG_EXAMPLE_AGENTS_COZE_BOT1_VOICE_ID,
+                .description = CONFIG_EXAMPLE_AGENTS_COZE_BOT1_DESCRIPTION,
+            },
+#endif // CONFIG_EXAMPLE_AGENTS_COZE_BOT1_ENABLE
+#if CONFIG_EXAMPLE_AGENTS_COZE_BOT2_ENABLE
+            {
+                .name = CONFIG_EXAMPLE_AGENTS_COZE_BOT2_NAME,
+                .bot_id = CONFIG_EXAMPLE_AGENTS_COZE_BOT2_ID,
+                .voice_id = CONFIG_EXAMPLE_AGENTS_COZE_BOT2_VOICE_ID,
+                .description = CONFIG_EXAMPLE_AGENTS_COZE_BOT2_DESCRIPTION,
+            },
+#endif // CONFIG_EXAMPLE_AGENTS_COZE_BOT2_ENABLE
+        },
+    };
+    return BROOKESIA_DESCRIBE_TO_JSON(coze_info).as_object();
+#else
+    return boost::json::object {};
+#endif // CONFIG_EXAMPLE_AGENTS_ENABLE_COZE
+}
+
+boost::json::object AI_Agents::get_agent_openai_info()
+{
+#if CONFIG_EXAMPLE_AGENTS_ENABLE_OPENAI
+    OpenaiHelper::Info openai_info {
+        .model = CONFIG_EXAMPLE_AGENTS_OPENAI_MODEL,
+        .api_key = CONFIG_EXAMPLE_AGENTS_OPENAI_API_KEY,
+        .voice = CONFIG_EXAMPLE_AGENTS_OPENAI_VOICE,
+    };
+    return BROOKESIA_DESCRIBE_TO_JSON(openai_info).as_object();
+#else
+    return boost::json::object {};
+#endif // CONFIG_EXAMPLE_AGENTS_ENABLE_OPENAI
+}
+
+namespace {
+
+static bool add_camera_mcp_tool()
+{
+    if (!VideoEncoderHelper::is_available()) {
+        BROOKESIA_LOGW("Video encoder service is not available");
+        return false;
+    }
+
+    std::string error_message;
+    CameraDeviceInfo device_info;
+    if (!get_camera_device_info(device_info, error_message)) {
+        BROOKESIA_LOGW("Camera device is not available: %1%", error_message);
+        return false;
+    }
+    if (!VideoDecoderHelper::is_available()) {
+        BROOKESIA_LOGW("Video decoder service is not available, camera preview will be disabled");
+    }
+
+    mcp_utils::CustomTool camera_open_tool = {
+        .schema = {
+            .name = CAMERA_OPEN_TOOL_NAME,
+            .description = "Open the board camera and show camera preview when display preview is available.",
+            .require_scheduler = false,
+        },
+        .callback = camera_open_callback,
+    };
+    mcp_utils::CustomTool camera_close_tool = {
+        .schema = {
+            .name = CAMERA_CLOSE_TOOL_NAME,
+            .description = "Close the board camera and return to the emote display.",
+            .require_scheduler = false,
+        },
+        .callback = camera_close_callback,
+    };
+    mcp_utils::CustomTool camera_take_photo_tool = {
+        .schema = {
+            .name = CAMERA_TAKE_PHOTO_TOOL_NAME,
+            .description = "Take a photo with the board camera and answer the question about it.",
+            .parameters = {
+                {
+                    .name = CAMERA_TOOL_PARAM_QUESTION,
+                    .description = "Question text.",
+                    .type = service::FunctionValueType::String,
+                    .default_value = service::FunctionValue(std::string(CAMERA_DEFAULT_QUESTION)),
+                },
+            },
+            .require_scheduler = false,
+        },
+        .callback = camera_take_photo_callback,
+    };
+    std::vector<mcp_utils::CustomTool> camera_tools;
+    camera_tools.push_back(std::move(camera_open_tool));
+    camera_tools.push_back(std::move(camera_close_tool));
+    camera_tools.push_back(std::move(camera_take_photo_tool));
+
+    auto result = XiaoZhiHelper::call_function_sync<boost::json::array>(
+                      XiaoZhiHelper::FunctionId::AddMCP_ToolsWithCustomFunction,
+                      BROOKESIA_DESCRIBE_TO_JSON(camera_tools).as_array()
+                  );
+    if (!result) {
+        BROOKESIA_LOGE("Failed to add camera MCP tool: %1%", result.error());
+        return false;
+    }
+
+    BROOKESIA_LOGI("Added XiaoZhi camera MCP tools: %1%", result.value());
+    BROOKESIA_LOGI(
+        "Camera MCP uses device info: id(%1%), name(%2%), path(%3%)",
+        device_info.id, device_info.name, device_info.device_path
+    );
+    return true;
+}
+
+static bool wait_for_camera_ui_ready(uint32_t min_new_frames, uint32_t timeout_ms, std::string &error_message)
+{
+    const uint32_t base_frames = camera_capture::frame_count();
+    const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
+    bool saw_first_frame = false;
+    int64_t first_frame_us = 0;
+
+    while (esp_timer_get_time() < deadline_us) {
+        const uint32_t cur_frames = camera_capture::frame_count();
+        const uint32_t delta = (cur_frames >= base_frames) ? (cur_frames - base_frames) : cur_frames;
+        if (camera_capture::is_running() && cur_frames > 0 && delta >= 1 && !saw_first_frame) {
+            saw_first_frame = true;
+            first_frame_us = esp_timer_get_time();
+        }
+        if (camera_capture::is_running() && delta >= min_new_frames &&
+                (!saw_first_frame || (esp_timer_get_time() - first_frame_us) >= 350000LL)) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+
+    if (camera_capture::is_running() && camera_capture::frame_count() > 0) {
+        return true;
+    }
+    error_message = "Camera preview did not become ready in time";
+    return false;
+}
+
+static bool capture_jpeg_from_camera_ui(std::vector<uint8_t> &frame_data, std::string &error_message)
+{
+    uint16_t *rgb_buf = nullptr;
+    int w = 0;
+    int h = 0;
+    if (!camera_capture::capture_hd_snapshot(&rgb_buf, &w, &h, 1200) || rgb_buf == nullptr) {
+        rgb_buf = static_cast<uint16_t *>(heap_caps_aligned_alloc(
+            camera_capture::kFrameAlign, camera_capture::kFrameBytes, MALLOC_CAP_SPIRAM));
+        if (rgb_buf == nullptr) {
+            error_message = "Out of PSRAM for camera snapshot";
+            return false;
+        }
+        if (!camera_capture::get_frame(rgb_buf, camera_capture::kOutWidth)) {
+            heap_caps_free(rgb_buf);
+            error_message = "Failed to grab camera frame";
+            return false;
+        }
+        w = camera_capture::kOutWidth;
+        h = camera_capture::kOutHeight;
+    }
+
+    uint8_t *jpg = nullptr;
+    size_t jpg_size = 0;
+    const bool encoded = hw_jpeg::encode_rgb565(rgb_buf, w, h, 78, &jpg, &jpg_size) &&
+                         jpg != nullptr && jpg_size > 0;
+    heap_caps_free(rgb_buf);
+    if (!encoded) {
+        if (jpg != nullptr) {
+            heap_caps_free(jpg);
+        }
+        error_message = "Hardware JPEG encoding failed";
+        return false;
+    }
+
+    frame_data.assign(jpg, jpg + jpg_size);
+    heap_caps_free(jpg);
+    BROOKESIA_LOGI("Captured MCP photo from Camera UI: %1%x%2%, %3% bytes", w, h, frame_data.size());
+    return true;
+}
+
+static service::FunctionResult camera_open_callback(service::FunctionParameterMap &&params)
+{
+    BROOKESIA_LOG_TRACE_GUARD();
+
+    (void)params;
+    std::lock_guard<std::mutex> lock(camera_mutex);
+
+    show_emote_system_hint("正在打开摄像头...");
+    close_camera_video_pipeline();
+
+    std::string active_app;
+    std::string error_message;
+    if (!Display::get_instance().open_app("camera", active_app, error_message, true)) {
+        BROOKESIA_LOGE("Failed to open Camera screen: %1%", error_message);
+        return make_camera_error_result(error_message);
+    }
+
+    if (!wait_for_camera_ui_ready(1, 2500, error_message)) {
+        BROOKESIA_LOGW("Camera UI preview not ready yet: %1%", error_message);
+    }
+
+    camera_opened_by_mcp = true;
+    return service::FunctionResult {
+        .success = true,
+        .data = service::FunctionValue(std::string("Camera opened")),
+    };
+}
+
+static service::FunctionResult camera_close_callback(service::FunctionParameterMap &&params)
+{
+    BROOKESIA_LOG_TRACE_GUARD();
+
+    (void)params;
+    std::lock_guard<std::mutex> lock(camera_mutex);
+
+    show_emote_system_hint("关闭相机中");
+    camera_opened_by_mcp = false;
+    close_camera_video_pipeline();
+
+    std::string active_app;
+    std::string error_message;
+    if (!Display::get_instance().open_app("emote", active_app, error_message, true)) {
+        BROOKESIA_LOGW("Failed to return Display to Emote screen: %1%", error_message);
+        (void)Display::get_instance().show_emote();
+    }
+
+    return service::FunctionResult {
+        .success = true,
+        .data = service::FunctionValue(std::string("Camera closed")),
+    };
+}
+
+static service::FunctionResult camera_take_photo_callback(service::FunctionParameterMap &&params)
+{
+    BROOKESIA_LOG_TRACE_GUARD();
+
+    std::unique_lock<std::mutex> lock(camera_mutex);
+    auto question = get_camera_question(params);
+
+    show_emote_system_hint("正在打开摄像头...");
+    close_camera_video_pipeline();
+
+    std::string active_app;
+    std::string error_message;
+    if (!Display::get_instance().open_app("camera", active_app, error_message, true)) {
+        error_message = "Camera capture failed: " + error_message;
+        BROOKESIA_LOGE("%1%", error_message);
+        return make_camera_error_result(error_message);
+    }
+
+    auto return_to_emote = []() {
+        camera_opened_by_mcp = false;
+        std::string active;
+        std::string err;
+        if (!Display::get_instance().open_app("emote", active, err, true)) {
+            BROOKESIA_LOGW("Failed to return Display to Emote after photo: %1%", err);
+            (void)Display::get_instance().show_emote();
+        }
+    };
+    lib_utils::FunctionGuard return_emote_guard(return_to_emote);
+
+    if (!wait_for_camera_ui_ready(6, 4000, error_message)) {
+        error_message = "Camera capture failed: " + error_message;
+        BROOKESIA_LOGE("%1%", error_message);
+        return make_camera_error_result(error_message);
+    }
+
+    /* Let the user visibly see the live camera preview on screen before capturing & analyzing. */
+    vTaskDelay(pdMS_TO_TICKS(1200));
+    Display::get_instance().show_camera_status("正在分析画面...", 0);
+    vTaskDelay(pdMS_TO_TICKS(220));
+
+    std::vector<uint8_t> frame_data;
+    if (!capture_jpeg_from_camera_ui(frame_data, error_message)) {
+        error_message = "Camera capture failed: " + error_message;
+        BROOKESIA_LOGE("%1%", error_message);
+        return make_camera_error_result(error_message);
+    }
+
+    /* Return to Emote page right after taking the photo and release camera ownership
+       before waiting on cloud vision recognition. */
+    return_to_emote();
+    return_emote_guard.release();
+    lock.unlock();
+
+    show_emote_system_hint("正在分析画面...");
+
+    auto explain_result = XiaoZhiHelper::call_function_sync<std::string>(
+                              XiaoZhiHelper::FunctionId::ExplainImage,
+                              service::RawBuffer(frame_data.data(), frame_data.size()),
+                              question,
+                              service::helper::Timeout(CAMERA_EXPLAIN_TIMEOUT_MS)
+                          );
+    if (!explain_result) {
+        error_message = "Vision recognition failed: " + explain_result.error();
+        BROOKESIA_LOGE("%1%", error_message);
+        show_emote_system_hint("识图失败");
+        return make_camera_error_result(error_message);
+    }
+    return service::FunctionResult {
+        .success = true,
+        .data = service::FunctionValue(std::move(explain_result.value())),
+    };
+}
+
+static bool ensure_camera_video_encoder_started(std::string &error_message)
+{
+    if (camera_video_encoder_started) {
+        return true;
+    }
+
+    if (!camera_capture::release_stopped_session()) {
+        error_message = "Camera is busy with preview or frame conversion";
+        return false;
+    }
+
+    if (!VideoEncoderHelper::is_available()) {
+        error_message = "Video encoder service is not available";
+        return false;
+    }
+
+
+    CameraDeviceInfo device_info;
+    if (!get_camera_device_info(device_info, error_message)) {
+        return false;
+    }
+    const auto &device_path = device_info.device_path;
+
+
+    if (!camera_video_encoder_binding.is_valid()) {
+        auto binding = service::ServiceManager::get_instance().bind(VideoEncoderHelper::get_name().data());
+        if (!binding.is_valid()) {
+            error_message = "Bind video encoder service failed";
+            return false;
+        }
+        camera_video_encoder_binding = std::move(binding);
+    }
+
+
+    if (!subscribe_camera_frame_event(error_message)) {
+        return false;
+    }
+
+
+    auto encoder_config = make_camera_encoder_config(device_info);
+    auto open_result = VideoEncoderHelper::call_function_sync(
+                           VideoEncoderHelper::FunctionId::Open,
+                           BROOKESIA_DESCRIBE_TO_JSON(encoder_config).as_object()
+                       );
+    if (!open_result) {
+        error_message = "Open camera video encoder failed: " + open_result.error();
+        return false;
+    }
+
+
+    auto start_result = VideoEncoderHelper::call_function_sync(VideoEncoderHelper::FunctionId::Start);
+    if (!start_result) {
+        auto close_result = VideoEncoderHelper::call_function_sync(VideoEncoderHelper::FunctionId::Close);
+        if (!close_result) {
+            BROOKESIA_LOGE("Failed to close camera video encoder after start failure: %1%", close_result.error());
+        }
+        error_message = "Start camera video encoder failed: " + start_result.error();
+        return false;
+    }
+
+
+    camera_video_encoder_started = true;
+    BROOKESIA_LOGI(
+        "Camera video encoder started: device(%1%), preview(%2%x%3%)",
+        device_path,
+        get_camera_preview_width(),
+        get_camera_preview_height()
+    );
+
+    return true;
+}
+
+static bool ensure_camera_video_decoder_started(std::string &error_message)
+{
+    if (camera_video_decoder_started.load()) {
+        return true;
+    }
+
+    if (!VideoDecoderHelper::is_available()) {
+        error_message = "Video decoder service is not available";
+        return false;
+    }
+    if (Display::get_instance().output_name().empty()) {
+        error_message = "Display output is not initialized";
+        return false;
+    }
+    if ((Display::get_instance().width() == 0) || (Display::get_instance().height() == 0)) {
+        error_message = "Display output size is invalid";
+        return false;
+    }
+
+    if (!camera_video_decoder_binding.is_valid()) {
+        auto binding = service::ServiceManager::get_instance().bind(VideoDecoderHelper::get_name().data());
+        if (!binding.is_valid()) {
+            error_message = "Bind video decoder service failed";
+            return false;
+        }
+        camera_video_decoder_binding = std::move(binding);
+    }
+
+    auto decoder_config = make_camera_decoder_config();
+    auto open_result = VideoDecoderHelper::call_function_sync(
+                           VideoDecoderHelper::FunctionId::Open,
+                           BROOKESIA_DESCRIBE_TO_JSON(decoder_config).as_object()
+                       );
+    if (!open_result) {
+        error_message = "Open camera video decoder failed: " + open_result.error();
+        return false;
+    }
+
+    auto start_result = VideoDecoderHelper::call_function_sync(VideoDecoderHelper::FunctionId::Start);
+    if (!start_result) {
+        auto close_result = VideoDecoderHelper::call_function_sync(VideoDecoderHelper::FunctionId::Close);
+        if (!close_result) {
+            BROOKESIA_LOGE("Failed to close camera video decoder after start failure: %1%", close_result.error());
+        }
+        error_message = "Start camera video decoder failed: " + start_result.error();
+        return false;
+    }
+
+    camera_video_decoder_started.store(true);
+    BROOKESIA_LOGI(
+        "Camera video decoder preview started: output(%1%, %2%x%3%), preview(%4%x%5% at %6%,%7%)",
+        Display::get_instance().output_name(),
+        Display::get_instance().width(),
+        Display::get_instance().height(),
+        get_camera_preview_width(),
+        get_camera_preview_height(),
+        get_camera_preview_x(),
+        get_camera_preview_y()
+    );
+
+    return true;
+}
+
+static void close_camera_video_pipeline()
+{
+    if (camera_video_decoder_started.exchange(false)) {
+        auto close_result = VideoDecoderHelper::call_function_sync(VideoDecoderHelper::FunctionId::Close);
+        if (!close_result) {
+            BROOKESIA_LOGW("Failed to close camera video decoder: %1%", close_result.error());
+        }
+    }
+
+    if (camera_video_encoder_started) {
+        auto close_result = VideoEncoderHelper::call_function_sync(VideoEncoderHelper::FunctionId::Close);
+        if (!close_result) {
+            BROOKESIA_LOGW("Failed to close camera video encoder: %1%", close_result.error());
+        }
+        camera_video_encoder_started = false;
+    }
+}
+
+static bool fetch_camera_frame(std::vector<uint8_t> &frame_data, std::string &error_message)
+{
+    std::unique_lock<std::mutex> lock(camera_frame_mutex);
+    auto got_frame = camera_frame_cv.wait_for(lock, std::chrono::milliseconds(CAMERA_FETCH_TIMEOUT_MS), []() {
+        return camera_frame_ready;
+    });
+    if (!got_frame) {
+        error_message = "Wait camera stream frame timed out";
+        return false;
+    }
+    if (camera_frame_data.empty()) {
+        error_message = "Camera frame is empty";
+        return false;
+    }
+
+    frame_data = std::move(camera_frame_data);
+    camera_frame_ready = false;
+
+    return true;
+}
+
+static bool get_camera_device_info(CameraDeviceInfo &device_info, std::string &error_message)
+{
+    auto result = DeviceHelper::call_function_sync<boost::json::array>(DeviceHelper::FunctionId::GetCameraDeviceInfos);
+    if (!result) {
+        error_message = "Get camera device infos failed: " + result.error();
+        return false;
+    }
+
+    DeviceHelper::CameraDeviceInfos device_infos;
+    if (!BROOKESIA_DESCRIBE_FROM_JSON(result.value(), device_infos)) {
+        error_message = "Failed to parse camera device infos";
+        return false;
+    }
+
+    for (const auto &info : device_infos) {
+        if (!info.device_path.empty()) {
+            device_info = info;
+            return true;
+        }
+    }
+
+    if (device_infos.empty()) {
+        error_message = "Camera device info is not available";
+    } else {
+        error_message = "Camera device info list does not contain a valid path";
+    }
+    return false;
+}
+
+static bool subscribe_camera_frame_event(std::string &error_message)
+{
+    if (camera_frame_ready_connection.connected()) {
+        return true;
+    }
+
+    auto connection = VideoEncoderHelper::subscribe_event(
+                          VideoEncoderHelper::EventId::StreamSinkFrameReady, on_camera_stream_frame_ready
+                      );
+    if (!connection.connected()) {
+        error_message = "Subscribe camera frame event failed";
+        return false;
+    }
+
+    camera_frame_ready_connection = std::move(connection);
+
+    return true;
+}
+
+static uint16_t get_camera_output_width()
+{
+    return static_cast<uint16_t>(Display::get_instance().width());
+}
+
+static uint16_t get_camera_output_height()
+{
+    return static_cast<uint16_t>(Display::get_instance().height());
+}
+
+static uint16_t get_camera_preview_width()
+{
+    return CAMERA_PREVIEW_WIDTH;
+}
+
+static uint16_t get_camera_preview_height()
+{
+    return CAMERA_PREVIEW_HEIGHT;
+}
+
+static uint32_t get_camera_preview_x()
+{
+    const auto output_width = get_camera_output_width();
+    const auto preview_width = get_camera_preview_width();
+    if (output_width < preview_width) {
+        return 0;
+    }
+
+    return (output_width - preview_width) / 2;
+}
+
+static uint32_t get_camera_preview_y()
+{
+    const auto output_height = get_camera_output_height();
+    const auto preview_height = get_camera_preview_height();
+    if (output_height < preview_height) {
+        return 0;
+    }
+
+    return (output_height - preview_height) / 2;
+}
+
+static std::optional<VideoHelper::EncoderSinkFormat> select_camera_source_format(
+    const std::vector<VideoHelper::EncoderSinkFormat> &supported_formats
+)
+{
+    // Prefer raw source formats the capture pipeline can convert/encode efficiently.
+    // The order reflects common DVP/MIPI sensor outputs (e.g. OV3660 emits YUYV).
+    static constexpr VideoHelper::EncoderSinkFormat preferred[] = {
+        VideoHelper::EncoderSinkFormat::YUV422,
+        VideoHelper::EncoderSinkFormat::RGB565,
+        VideoHelper::EncoderSinkFormat::O_UYY_E_VYY,
+        VideoHelper::EncoderSinkFormat::YUV420,
+    };
+
+    for (auto format : preferred) {
+        if (std::find(supported_formats.begin(), supported_formats.end(), format) != supported_formats.end()) {
+            return format;
+        }
+    }
+
+    return std::nullopt;
+}
+
+static VideoHelper::EncoderConfig make_camera_encoder_config(const CameraDeviceInfo &device_info)
+{
+    const auto preview_width = get_camera_preview_width();
+    const auto preview_height = get_camera_preview_height();
+
+    auto source = VideoHelper::EncoderSourceConfig{
+        .device_path = device_info.device_path,
+        .fixed_width = preview_width,
+        .fixed_height = preview_height,
+        .v4l2_buffer_count = CAMERA_V4L2_BUFFER_COUNT,
+    };
+
+    // Pick a fixed source format from the formats the camera actually reports. When the
+    // list is empty (older HAL or enumeration failed), leave it unset and let the capture
+    // pipeline auto-negotiate.
+    auto selected_format = select_camera_source_format(device_info.supported_formats);
+    if (selected_format.has_value()) {
+        source.fixed_format = selected_format.value();
+    }
+
+    /* Use the sensor's native preview size for the MJPEG sink: the capture pipeline then
+     * only has to run the PPA on 640x480, which the DVP port can sustain. */
+    const auto sink_format = VideoHelper::EncoderSinkFormat::MJPEG;
+    const uint16_t sink_width = get_camera_output_width();
+    const uint16_t sink_height = get_camera_output_height();
+    (void)preview_width;
+    (void)preview_height;
+
+    return VideoHelper::EncoderConfig{
+        .sinks = std::vector<VideoHelper::EncoderSinkInfo>({
+            {
+                .format = sink_format,
+                .width = sink_width,
+                .height = sink_height,
+                .fps = CAMERA_PHOTO_FPS,
+            },
+        }),
+        .enable_stream_mode = true,
+        .source = source,
+    };
+}
+
+static VideoHelper::DecoderConfig make_camera_decoder_config()
+{
+    return VideoHelper::DecoderConfig{
+        .width = get_camera_preview_width(),
+        .height = get_camera_preview_height(),
+        .source_format = VideoHelper::DecoderSourceFormat::MJPEG,
+        .enable_stream_mode = true,
+        .enable_hw_acceleration = true,
+        .display = VideoHelper::DecoderDisplayConfig{
+            .output_name = "",
+            .source_name = std::string(VideoHelper::DISPLAY_SOURCE_NAME),
+            .source_role = std::string(VideoHelper::DISPLAY_SOURCE_ROLE),
+            .x = get_camera_preview_x(),
+            .y = get_camera_preview_y(),
+            .draw_timeout_ms = 1000,
+            .publish_sink_event = false,
+        },
+    };
+}
+
+static void reset_camera_frame_state()
+{
+    std::lock_guard<std::mutex> lock(camera_frame_mutex);
+    camera_frame_data.clear();
+    camera_frame_ready = false;
+}
+
+static void on_camera_stream_frame_ready(
+    const std::string &event_name, double sink_index, const boost::json::object &sink_info,
+    const service::RawBuffer &frame
+)
+{
+    BROOKESIA_LOG_TRACE_GUARD();
+
+    (void)event_name;
+    {
+        static std::atomic_int dbg_frames{0};
+        int n = dbg_frames.fetch_add(1);
+        if (n < 6) {
+            BROOKESIA_LOGI("frame event: sink_index=%1%, size=%2%, info=%3%",
+                           sink_index, frame.data_size, boost::json::serialize(sink_info));
+        }
+    }
+    (void)sink_info;
+    if (static_cast<int>(sink_index) != CAMERA_SINK_INDEX) {
+        return;
+    }
+
+    if (camera_preview_enabled.load() && (frame.data_ptr != nullptr) && (frame.data_size > 0)) {
+        std::lock_guard<std::mutex> preview_lock(camera_preview_mutex);
+        if (camera_preview_frame_seq == 0) {
+            BROOKESIA_LOGI("camera preview first frame: %1% bytes, sink_info: %2%",
+                           frame.data_size, boost::json::serialize(sink_info));
+        }
+        camera_preview_frame.assign(frame.data_ptr, frame.data_ptr + frame.data_size);
+        camera_preview_frame_seq++;
+    }
+
+    bool notify_frame = false;
+    if ((frame.data_ptr != nullptr) && (frame.data_size > 0)) {
+        std::lock_guard<std::mutex> lock(camera_frame_mutex);
+        if (camera_frame_data.empty()) {
+            camera_frame_data.assign(frame.data_ptr, frame.data_ptr + frame.data_size);
+            camera_frame_ready = true;
+            notify_frame = true;
+        }
+    }
+    if (notify_frame) {
+        camera_frame_cv.notify_all();
+    }
+
+    if (camera_video_decoder_started.load() && (frame.data_ptr != nullptr) && (frame.data_size > 0)) {
+        auto feed_result = VideoDecoderHelper::call_function_sync(VideoDecoderHelper::FunctionId::FeedFrame, frame);
+        if (!feed_result) {
+            BROOKESIA_LOGW("Failed to feed camera frame to video decoder: %1%", feed_result.error());
+        }
+    }
+}
+
+static service::FunctionResult make_camera_error_result(const std::string &error_message)
+{
+    return service::FunctionResult {
+        .success = false,
+        .error_message = error_message,
+    };
+}
+
+static std::string get_camera_question(const service::FunctionParameterMap &params)
+{
+    auto question_it = params.find(CAMERA_TOOL_PARAM_QUESTION);
+    if (question_it == params.end()) {
+        return CAMERA_DEFAULT_QUESTION;
+    }
+
+    auto question = std::get_if<std::string>(&question_it->second);
+    if ((question == nullptr) || question->empty()) {
+        return CAMERA_DEFAULT_QUESTION;
+    }
+
+    return *question;
+}
+
+static std::string get_string_param(const service::FunctionParameterMap &params, const char *name,
+                                    const std::string &fallback = "")
+{
+    auto it = params.find(name);
+    if (it == params.end()) {
+        return fallback;
+    }
+    if (const auto *s = std::get_if<std::string>(&it->second)) {
+        return *s;
+    }
+    return fallback;
+}
+
+static double get_number_param(const service::FunctionParameterMap &params, const char *name, double fallback = 0.0)
+{
+    auto it = params.find(name);
+    if (it == params.end()) {
+        return fallback;
+    }
+    if (const auto *d = std::get_if<double>(&it->second)) {
+        return *d;
+    }
+    return fallback;
+}
+
+static boost::json::object track_to_json(const media::TrackItem &t)
+{
+    return boost::json::object{
+        {"track_id", t.track_id},
+        {"title", t.title},
+        {"artist", t.artist},
+        {"source", media::music_source_name(t.source)},
+        {"downloaded", t.downloaded},
+    };
+}
+
+static boost::json::object snapshot_to_json(const media::MusicSnapshot &s)
+{
+    const char *dl_state = "idle";
+    switch (s.download.state) {
+    case media::DownloadState::Downloading: dl_state = "downloading"; break;
+    case media::DownloadState::Paused: dl_state = "paused"; break;
+    case media::DownloadState::Done: dl_state = "done"; break;
+    case media::DownloadState::Error: dl_state = "error"; break;
+    default: break;
+    }
+    return boost::json::object{
+        {"source", media::music_source_name(s.source)},
+        {"state", media::play_status_name(s.state)},
+        {"track_id", s.track_id},
+        {"title", s.title},
+        {"artist", s.artist},
+        {"elapsed_ms", static_cast<int64_t>(s.elapsed_ms)},
+        {"duration_ms", static_cast<int64_t>(s.duration_ms)},
+        {"buffering", s.buffering},
+        {"buffer_percent", s.buffer_percent},
+        {"buffer_bytes", static_cast<int64_t>(s.buffer_bytes)},
+        {"buffer_capacity", static_cast<int64_t>(s.buffer_capacity)},
+        {"volume", s.volume},
+        {"bt_connected", s.bt_connected},
+        {"can_pause", s.can_pause},
+        {"can_resume", s.can_resume},
+        {"can_download", s.can_download},
+        {"download_state", dl_state},
+        {"download_percent", s.download.percent},
+    };
+}
+
+static service::FunctionResult app_open_callback(service::FunctionParameterMap &&params)
+{
+    const std::string app_id = get_string_param(params, "app_id");
+    show_emote_system_hint(app_id_to_cn_hint(app_id));
+    std::string active_app;
+    std::string error;
+    if (!Display::get_instance().open_app(app_id, active_app, error, true)) {
+        return service::FunctionResult{
+            .success = false,
+            .error_message = error,
+        };
+    }
+    boost::json::object resp{
+        {"ok", true},
+        {"app_id", active_app},
+        {"current_app", active_app},
+    };
+    return service::FunctionResult{
+        .success = true,
+        .data = service::FunctionValue(boost::json::serialize(resp)),
+    };
+}
+
+static service::FunctionResult music_search_callback(service::FunctionParameterMap &&params)
+{
+    const std::string query = get_string_param(params, "query");
+    const std::string source = get_string_param(params, "source", "auto");
+    show_emote_system_hint("搜索音乐中");
+    const auto sr = media::MusicSession::get_instance().search_sync(query, source);
+    boost::json::array cands;
+    for (const auto &c : sr.candidates) {
+        cands.push_back(track_to_json(c));
+    }
+    boost::json::object resp{
+        {"ok", sr.ok},
+        {"request_id", static_cast<int64_t>(sr.request_id)},
+        {"candidates", std::move(cands)},
+        {"error", sr.error},
+    };
+    return service::FunctionResult{
+        .success = sr.ok,
+        .error_message = sr.ok ? std::string{} : sr.error,
+        .data = service::FunctionValue(boost::json::serialize(resp)),
+    };
+}
+
+static service::FunctionResult music_play_callback(service::FunctionParameterMap &&params)
+{
+    const std::string track_id = get_string_param(params, "track_id");
+    const std::string query = get_string_param(params, "query");
+    const std::string source = get_string_param(params, "source", "auto");
+    show_emote_system_hint("播放音乐中");
+
+    media::PlayCommandResult res{};
+    if (!track_id.empty()) {
+        res = media::MusicSession::get_instance().play_track_id(track_id, true);
+    } else if (!query.empty()) {
+        res = media::MusicSession::get_instance().play_query(query, source, true);
+    } else {
+        res = media::MusicSession::get_instance().control("play");
+    }
+
+    boost::json::object resp{
+        {"ok", res.ok},
+        {"status", res.status},
+        {"source", media::music_source_name(res.snapshot.source)},
+        {"state", media::play_status_name(res.snapshot.state)},
+        {"track_id", !res.track.track_id.empty() ? res.track.track_id : res.snapshot.track_id},
+        {"title", !res.track.title.empty() ? res.track.title : res.snapshot.title},
+        {"artist", !res.track.artist.empty() ? res.track.artist : res.snapshot.artist},
+        {"error", res.error},
+    };
+    if (!res.candidates.empty()) {
+        boost::json::array cands;
+        for (const auto &c : res.candidates) {
+            cands.push_back(track_to_json(c));
+        }
+        resp["candidates"] = std::move(cands);
+    }
+    return service::FunctionResult{
+        .success = res.ok,
+        .error_message = res.ok ? std::string{} : res.error,
+        .data = service::FunctionValue(boost::json::serialize(resp)),
+    };
+}
+
+static service::FunctionResult music_control_callback(service::FunctionParameterMap &&params)
+{
+    const std::string action = get_string_param(params, "action");
+    const std::string low_act = to_lower_ascii(action);
+    if (low_act == "pause") show_emote_system_hint("已暂停播放");
+    else if (low_act == "resume" || low_act == "play") show_emote_system_hint("继续播放中");
+    else if (low_act == "stop") show_emote_system_hint("已停止播放");
+    else if (low_act == "next") show_emote_system_hint("切换下一首");
+    else if (low_act == "prev" || low_act == "previous") show_emote_system_hint("切换上一首");
+    else show_emote_system_hint("控制播放中");
+
+    const auto res = media::MusicSession::get_instance().control(action);
+    boost::json::object resp = snapshot_to_json(res.snapshot);
+    resp["ok"] = res.ok;
+    resp["action"] = action;
+    resp["status"] = res.status;
+    if (!res.error.empty()) {
+        resp["error"] = res.error;
+    }
+    return service::FunctionResult{
+        .success = res.ok,
+        .error_message = res.ok ? std::string{} : res.error,
+        .data = service::FunctionValue(boost::json::serialize(resp)),
+    };
+}
+
+static service::FunctionResult music_status_callback(service::FunctionParameterMap &&params)
+{
+    (void)params;
+    const auto snap = media::MusicSession::get_instance().snapshot(true);
+    return service::FunctionResult{
+        .success = true,
+        .data = service::FunctionValue(boost::json::serialize(snapshot_to_json(snap))),
+    };
+}
+
+static service::FunctionResult music_download_callback(service::FunctionParameterMap &&params)
+{
+    const std::string track_id = get_string_param(params, "track_id");
+    show_emote_system_hint("下载音乐中");
+    const auto job = media::MusicSession::get_instance().download_track(track_id);
+    boost::json::object resp{
+        {"ok", job.ok},
+        {"request_id", static_cast<int64_t>(job.request_id)},
+        {"status", job.status},
+        {"track_id", job.track_id},
+        {"title", job.title},
+        {"path", job.path},
+        {"percent", job.percent},
+        {"speed_kbps", job.speed_kbps},
+        {"message", job.message},
+    };
+    return service::FunctionResult{
+        .success = job.ok,
+        .error_message = job.ok ? std::string{} : job.message,
+        .data = service::FunctionValue(boost::json::serialize(resp)),
+    };
+}
+
+static service::FunctionResult music_job_status_callback(service::FunctionParameterMap &&params)
+{
+    const double req = get_number_param(params, "request_id", 0.0);
+    const uint32_t req_id = req > 0.0 ? static_cast<uint32_t>(req) : 0U;
+    const auto job = media::MusicSession::get_instance().job_status(req_id);
+    boost::json::object resp{
+        {"ok", job.ok},
+        {"request_id", static_cast<int64_t>(job.request_id)},
+        {"status", job.status},
+        {"track_id", job.track_id},
+        {"title", job.title},
+        {"path", job.path},
+        {"percent", job.percent},
+        {"speed_kbps", job.speed_kbps},
+        {"message", job.message},
+    };
+    return service::FunctionResult{
+        .success = job.ok,
+        .error_message = job.ok ? std::string{} : job.message,
+        .data = service::FunctionValue(boost::json::serialize(resp)),
+    };
+}
+
+static service::FunctionResult alarm_set_callback(service::FunctionParameterMap &&params)
+{
+    const int hour = std::clamp(static_cast<int>(get_number_param(params, "hour", 8.0)), 0, 23);
+    const int minute = std::clamp(static_cast<int>(get_number_param(params, "minute", 0.0)), 0, 59);
+    const std::string repeat = to_lower_ascii(get_string_param(params, "repeat", "once"));
+    const std::string label = get_string_param(params, "label", "闹钟");
+    show_emote_system_hint("正在设置闹钟...");
+
+    watch_alarm::AlarmItem item{};
+    item.hour = static_cast<uint8_t>(hour);
+    item.minute = static_cast<uint8_t>(minute);
+    item.enabled = true;
+    item.label = label.empty() ? "闹钟" : label;
+    if (repeat == "daily" || repeat == "everyday" || repeat == "每天") {
+        item.repeat_mask = 0x7F;
+    } else if (repeat == "weekday" || repeat == "weekdays" || repeat == "工作日") {
+        item.repeat_mask = 0x3E;
+    } else if (repeat == "weekend" || repeat == "weekends" || repeat == "周末") {
+        item.repeat_mask = 0x41;
+    } else {
+        item.repeat_mask = 0x00;
+    }
+
+    const uint8_t id = watch_alarm::AlarmManager::get_instance().upsert_alarm(item);
+    if (id == 0) {
+        return service::FunctionResult{
+            .success = false,
+            .error_message = "闹钟数量已达上限(最多6个)，请先删除旧闹钟",
+        };
+    }
+    boost::json::object resp{
+        {"ok", true},
+        {"id", static_cast<int64_t>(id)},
+        {"hour", hour},
+        {"minute", minute},
+        {"repeat", watch_alarm::format_repeat_mask(item.repeat_mask)},
+        {"label", item.label},
+    };
+    return service::FunctionResult{
+        .success = true,
+        .data = service::FunctionValue(boost::json::serialize(resp)),
+    };
+}
+
+static service::FunctionResult alarm_list_callback(service::FunctionParameterMap &&params)
+{
+    (void)params;
+    show_emote_system_hint("正在查看闹钟...");
+    const auto alarms = watch_alarm::AlarmManager::get_instance().list_alarms();
+    boost::json::array arr;
+    for (const auto &a : alarms) {
+        arr.push_back(boost::json::object{
+            {"id", static_cast<int64_t>(a.id)},
+            {"hour", static_cast<int64_t>(a.hour)},
+            {"minute", static_cast<int64_t>(a.minute)},
+            {"repeat", watch_alarm::format_repeat_mask(a.repeat_mask)},
+            {"enabled", a.enabled},
+            {"label", a.label},
+        });
+    }
+    boost::json::object resp{{"ok", true}, {"alarms", std::move(arr)}};
+    return service::FunctionResult{
+        .success = true,
+        .data = service::FunctionValue(boost::json::serialize(resp)),
+    };
+}
+
+static service::FunctionResult alarm_delete_callback(service::FunctionParameterMap &&params)
+{
+    const uint8_t id = static_cast<uint8_t>(std::max(0, static_cast<int>(get_number_param(params, "id", 0.0))));
+    show_emote_system_hint("正在删除闹钟...");
+    const bool ok = watch_alarm::AlarmManager::get_instance().remove_alarm(id);
+    boost::json::object resp{{"ok", ok}, {"id", static_cast<int64_t>(id)}};
+    return service::FunctionResult{
+        .success = ok,
+        .error_message = ok ? std::string{} : "未找到指定ID的闹钟",
+        .data = service::FunctionValue(boost::json::serialize(resp)),
+    };
+}
+
+static service::FunctionResult weather_query_callback(service::FunctionParameterMap &&params)
+{
+    (void)params;
+    show_emote_system_hint("正在查询天气...");
+    auto &ws = watch_weather::WeatherService::get_instance();
+    auto snap = ws.snapshot();
+    if (!snap.valid) {
+        ws.fetch_now_sync();
+        snap = ws.snapshot();
+    }
+    boost::json::object resp{
+        {"ok", snap.valid},
+        {"city", snap.city_name},
+        {"temperature", snap.temp},
+        {"min_temp", snap.min_temp},
+        {"max_temp", snap.max_temp},
+        {"skycon", snap.skycon_cn},
+        {"humidity_pct", snap.humidity_pct},
+        {"aqi", snap.aqi_chn},
+        {"aqi_desc", snap.aqi_desc},
+        {"wind", snap.wind_dir_cn + std::to_string(snap.wind_level) + "级"},
+        {"ultraviolet", snap.uv_desc},
+        {"dressing", snap.dressing.desc},
+        {"error", snap.error},
+    };
+    return service::FunctionResult{
+        .success = snap.valid,
+        .error_message = snap.valid ? std::string{} : snap.error,
+        .data = service::FunctionValue(boost::json::serialize(resp)),
+    };
+}
+
+static bool add_watch_mcp_tools()
+{
+    static std::atomic<bool> s_registered{false};
+    if (s_registered.exchange(true, std::memory_order_acq_rel)) {
+        return true;
+    }
+
+    std::vector<mcp_utils::CustomTool> tools;
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "App.Open",
+            .description = "Open a watch app screen. Allowed app_id: emote, launcher, control_center, notifications, minus_one, alarm, weather, music, album, camera, files, timer, game, settings, wifi, about.",
+            .parameters = {
+                {
+                    .name = "app_id",
+                    .description = "Target app identifier.",
+                    .type = service::FunctionValueType::String,
+                },
+            },
+            .require_scheduler = false,
+        },
+        .callback = app_open_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "Music.Search",
+            .description = "Search songs in local SD card or online music catalog and return candidate track_ids.",
+            .parameters = {
+                {
+                    .name = "query",
+                    .description = "Song title or keyword to search.",
+                    .type = service::FunctionValueType::String,
+                },
+                {
+                    .name = "source",
+                    .description = "Search source: local, online, or auto.",
+                    .type = service::FunctionValueType::String,
+                    .default_value = service::FunctionValue(std::string("auto")),
+                },
+            },
+            .require_scheduler = false,
+        },
+        .callback = music_search_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "Music.Play",
+            .description = "Play a song by validated track_id or search query, and open the music player screen.",
+            .parameters = {
+                {
+                    .name = "track_id",
+                    .description = "Track ID returned by Music.Search (optional if query is given).",
+                    .type = service::FunctionValueType::String,
+                    .default_value = service::FunctionValue(std::string("")),
+                },
+                {
+                    .name = "query",
+                    .description = "Song title or keyword to search and play (optional if track_id is given).",
+                    .type = service::FunctionValueType::String,
+                    .default_value = service::FunctionValue(std::string("")),
+                },
+                {
+                    .name = "source",
+                    .description = "Preferred source when searching by query: local, online, or auto.",
+                    .type = service::FunctionValueType::String,
+                    .default_value = service::FunctionValue(std::string("auto")),
+                },
+            },
+            .require_scheduler = false,
+        },
+        .callback = music_play_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "Music.Control",
+            .description = "Control current music playback (watch or Bluetooth): pause, resume, stop, next, previous.",
+            .parameters = {
+                {
+                    .name = "action",
+                    .description = "Control action: pause, resume, stop, next, or previous.",
+                    .type = service::FunctionValueType::String,
+                },
+            },
+            .require_scheduler = false,
+        },
+        .callback = music_control_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "Music.Status",
+            .description = "Get current music playback source, state, title, progress, buffering percent, and download status.",
+            .require_scheduler = false,
+        },
+        .callback = music_status_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "Music.Download",
+            .description = "Download an online track to SD card by validated track_id (or the active/last online song if omitted).",
+            .parameters = {
+                {
+                    .name = "track_id",
+                    .description = "Track ID from Music.Search (empty for current online song).",
+                    .type = service::FunctionValueType::String,
+                    .default_value = service::FunctionValue(std::string("")),
+                },
+            },
+            .require_scheduler = false,
+        },
+        .callback = music_download_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "Music.JobStatus",
+            .description = "Query background music download job status by request_id (0 for current job).",
+            .parameters = {
+                {
+                    .name = "request_id",
+                    .description = "Download request ID returned by Music.Download.",
+                    .type = service::FunctionValueType::Number,
+                    .default_value = service::FunctionValue(0.0),
+                },
+            },
+            .require_scheduler = false,
+        },
+        .callback = music_job_status_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "Alarm.Set",
+            .description = "Create a watch alarm (0-23 hour, 0-59 minute, repeat: once/daily/weekday/weekend, optional label).",
+            .parameters = {
+                {.name = "hour", .description = "Hour in 24h format (0-23).", .type = service::FunctionValueType::Number},
+                {.name = "minute", .description = "Minute (0-59).", .type = service::FunctionValueType::Number},
+                {.name = "repeat", .description = "Repeat mode: once, daily, weekday, or weekend.", .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string("once"))},
+                {.name = "label", .description = "Short alarm label.", .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string("闹钟"))},
+            },
+            .require_scheduler = false,
+        },
+        .callback = alarm_set_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "Alarm.List",
+            .description = "List all configured watch alarms with their id, time, repeat schedule, and enabled status.",
+            .require_scheduler = false,
+        },
+        .callback = alarm_list_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "Alarm.Delete",
+            .description = "Delete a watch alarm by its numeric id.",
+            .parameters = {
+                {.name = "id", .description = "Alarm ID returned by Alarm.List or Alarm.Set.", .type = service::FunctionValueType::Number},
+            },
+            .require_scheduler = false,
+        },
+        .callback = alarm_delete_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
+            .name = "Weather.Query",
+            .description = "Query live Caiyun weather for the watch's currently selected city (temperature, skycon, min/max, AQI, wind, humidity, UV, dressing).",
+            .require_scheduler = false,
+        },
+        .callback = weather_query_callback,
+    });
+
+    auto result = XiaoZhiHelper::call_function_sync<boost::json::array>(
+        XiaoZhiHelper::FunctionId::AddMCP_ToolsWithCustomFunction,
+        BROOKESIA_DESCRIBE_TO_JSON(tools).as_array());
+    if (!result) {
+        s_registered.store(false, std::memory_order_release);
+        BROOKESIA_LOGE("Failed to add watch App/Music MCP tools: %1%", result.error());
+        return false;
+    }
+    BROOKESIA_LOGI("Added XiaoZhi watch MCP tools: %1%", result.value());
+    return true;
+}
+} // namespace
+
+namespace camera_preview {
+
+bool begin(std::string &error_message)
+{
+    std::lock_guard<std::mutex> lock(camera_mutex);
+
+    /* The encoder produces the MJPEG frames; the decoder service is also started because
+     * its sink is what pulls frames through the pipeline. The preview page decodes the
+     * JPEG itself, so the decoder's own output is ignored. */
+    camera_preview_enabled.store(true);
+
+    if (!ensure_camera_video_encoder_started(error_message)) {
+        camera_preview_enabled.store(false);
+        BROOKESIA_LOGE("Failed to open camera video encoder: %1%", error_message);
+        return false;
+    }
+    if (!ensure_camera_video_decoder_started(error_message)) {
+        BROOKESIA_LOGW("Failed to start camera video decoder sink: %1%", error_message);
+    }
+
+    camera_frame_ready_connection.disconnect();
+    if (!subscribe_camera_frame_event(error_message)) {
+        camera_preview_enabled.store(false);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> preview_lock(camera_preview_mutex);
+        camera_preview_frame.clear();
+        camera_preview_frame_seq = 0;
+    }
+
+    BROOKESIA_LOGI("Camera preview started (MJPEG frames to UI)");
+    return true;
+}
+
+void end()
+{
+    std::lock_guard<std::mutex> lock(camera_mutex);
+
+    camera_preview_enabled.store(false);
+    {
+        std::lock_guard<std::mutex> preview_lock(camera_preview_mutex);
+        camera_preview_frame.clear();
+        camera_preview_frame_seq = 0;
+    }
+
+    close_camera_video_pipeline();
+    camera_opened_by_mcp = false;
+    BROOKESIA_LOGI("Camera preview stopped");
+}
+
+bool is_running()
+{
+    return camera_preview_enabled.load() && camera_video_encoder_started;
+}
+
+bool read_frame(uint8_t *dst, size_t capacity, size_t &size)
+{
+    if ((dst == nullptr) || !camera_preview_enabled.load()) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(camera_preview_mutex);
+    if (camera_preview_frame.empty() || (camera_preview_frame.size() > capacity)) {
+        return false;
+    }
+
+    size = camera_preview_frame.size();
+    memcpy(dst, camera_preview_frame.data(), size);
+    return true;
+}
+
+} // namespace camera_preview

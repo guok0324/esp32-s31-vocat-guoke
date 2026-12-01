@@ -1,0 +1,1132 @@
+#pragma once
+
+namespace web {
+
+inline constexpr const char kWebConsoleHtml[] = R"HTML(<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小智手表 S31 总控中心</title>
+<style>
+:root{
+  --bg:#090d16;--bg2:#101829;--card:rgba(20,29,48,.78);--card-hi:rgba(30,44,72,.86);
+  --border:rgba(130,170,255,.16);--text:#eef4ff;--sub:#90a4c8;
+  --accent:#38bdf8;--accent2:#818cf8;--green:#34d399;--amber:#fbbf24;--red:#f87171;
+  --radius:16px;--shadow:0 12px 32px rgba(0,0,0,.38);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  background:radial-gradient(1200px 600px at 10% -10%,rgba(56,189,248,.16),transparent 60%),
+             radial-gradient(900px 500px at 95% 0%,rgba(129,140,248,.18),transparent 55%),
+             linear-gradient(180deg,var(--bg),#060910);
+  color:var(--text);min-height:100vh;padding:18px 16px 42px;line-height:1.5;
+}
+.wrap{max-width:1120px;margin:0 auto}
+header{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;
+  padding:16px 20px;border-radius:20px;background:var(--card);border:1px solid var(--border);
+  backdrop-filter:blur(14px);box-shadow:var(--shadow);margin-bottom:18px;
+}
+.brand{display:flex;align-items:center;gap:12px}
+.orb{
+  width:42px;height:42px;border-radius:14px;
+  background:linear-gradient(135deg,var(--accent),var(--accent2));
+  display:grid;place-items:center;font-weight:800;font-size:18px;color:#050b16;
+  box-shadow:0 6px 20px rgba(56,189,248,.35);
+}
+.brand h1{font-size:18px;font-weight:700;letter-spacing:.3px}
+.brand p{font-size:12px;color:var(--sub)}
+.hdr-badges{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.pill{
+  display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;
+  background:rgba(148,163,184,.12);border:1px solid var(--border);font-size:12px;color:var(--text);
+}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green)}
+.dot.warn{background:var(--amber);box-shadow:0 0 8px var(--amber)}
+.dot.off{background:var(--red);box-shadow:none}
+nav.tabs{
+  display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px;
+}
+.tab{
+  padding:10px 18px;border-radius:12px;border:1px solid var(--border);background:var(--card);
+  color:var(--sub);cursor:pointer;font-size:14px;font-weight:600;transition:.18s;
+}
+.tab:hover{color:var(--text);background:var(--card-hi)}
+.tab.active{
+  color:#04111d;border-color:transparent;
+  background:linear-gradient(135deg,var(--accent),#60a5fa);
+  box-shadow:0 6px 20px rgba(56,189,248,.28);
+}
+.pane{display:none}
+.pane.active{display:block;animation:fade .18s ease}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.grid{display:grid;gap:14px}
+.g4{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.g2{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+.card{
+  background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+  padding:18px;backdrop-filter:blur(12px);box-shadow:var(--shadow);
+}
+.card h2{font-size:15px;font-weight:700;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.card h3{font-size:13px;color:var(--sub);font-weight:600;margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px}
+.big{font-size:26px;font-weight:800;letter-spacing:-.3px}
+.sub{font-size:12px;color:var(--sub);margin-top:4px}
+.bar{height:7px;border-radius:999px;background:rgba(148,163,184,.16);overflow:hidden;margin-top:10px}
+.bar>i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .3s}
+.bar.green>i{background:linear-gradient(90deg,#10b981,#34d399)}
+.bar.amber>i{background:linear-gradient(90deg,#f59e0b,#fbbf24)}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row.between{justify-content:space-between}
+.mt{margin-top:14px}
+.btn{
+  padding:9px 15px;border-radius:11px;border:1px solid var(--border);
+  background:rgba(56,189,248,.14);color:var(--text);font-size:13px;font-weight:600;
+  cursor:pointer;transition:.16s;display:inline-flex;align-items:center;gap:6px;
+}
+.btn:hover{background:rgba(56,189,248,.26);border-color:rgba(56,189,248,.45)}
+.btn.primary{background:linear-gradient(135deg,var(--accent),#60a5fa);color:#04111d;border-color:transparent}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.green{background:rgba(52,211,153,.16);border-color:rgba(52,211,153,.35);color:#6ee7b7}
+.btn.danger{background:rgba(248,113,113,.15);border-color:rgba(248,113,113,.38);color:#fca5a5}
+.btn.ghost{background:rgba(148,163,184,.1);color:var(--text)}
+.btn.sm{padding:6px 11px;font-size:12px;border-radius:9px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.app-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:9px}
+.app-btn{
+  padding:11px 8px;border-radius:12px;border:1px solid var(--border);background:rgba(15,23,42,.65);
+  color:var(--text);cursor:pointer;font-size:13px;font-weight:600;text-align:center;transition:.16s;
+}
+.app-btn:hover{background:rgba(56,189,248,.18);border-color:rgba(56,189,248,.45);transform:translateY(-1px)}
+.slider-row{display:flex;align-items:center;gap:12px;margin:10px 0}
+.slider-row label{min-width:74px;font-size:13px;color:var(--sub)}
+.slider-row input[type=range]{flex:1;accent-color:var(--accent);height:6px}
+.slider-row span{min-width:44px;text-align:right;font-weight:700;font-size:13px}
+input[type=text],input[type=password],input[type=number],select{
+  background:rgba(8,13,24,.82);border:1px solid var(--border);border-radius:10px;
+  color:var(--text);padding:9px 12px;font-size:13px;outline:none;width:100%;
+}
+input:focus,select:focus{border-color:var(--accent)}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:12px;color:var(--sub);margin-bottom:5px}
+.cam-box{
+  position:relative;width:100%;max-width:440px;aspect-ratio:1/1;margin:0 auto;
+  border-radius:20px;overflow:hidden;background:#03060c;border:1px solid var(--border);
+  display:grid;place-items:center;
+}
+.cam-box img{width:100%;height:100%;object-fit:contain;display:none}
+.cam-box .ph{color:var(--sub);font-size:13px;text-align:center;padding:20px}
+.list{display:flex;flex-direction:column;gap:8px;max-height:420px;overflow:auto;padding-right:4px}
+.item{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:10px 12px;border-radius:12px;background:rgba(10,16,29,.72);border:1px solid var(--border);
+}
+.item .meta{min-width:0;flex:1}
+.item .name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item .desc{font-size:11px;color:var(--sub)}
+.dropzone{
+  border:2px dashed rgba(56,189,248,.38);border-radius:14px;padding:22px 16px;text-align:center;
+  background:rgba(56,189,248,.05);cursor:pointer;transition:.18s;
+}
+.dropzone.drag{background:rgba(56,189,248,.16);border-color:var(--accent)}
+.toast{
+  position:fixed;right:18px;bottom:18px;z-index:99;padding:11px 16px;border-radius:12px;
+  background:rgba(15,23,42,.95);border:1px solid rgba(56,189,248,.45);color:var(--text);
+  font-size:13px;box-shadow:var(--shadow);opacity:0;transform:translateY(12px);
+  transition:.2s;pointer-events:none;max-width:340px;
+}
+.toast.show{opacity:1;transform:none}
+.modal{
+  position:fixed;inset:0;z-index:90;background:rgba(3,6,14,.82);backdrop-filter:blur(8px);
+  display:none;align-items:center;justify-content:center;padding:16px;
+}
+.modal.open{display:flex}
+.modal-card{
+  width:100%;max-width:640px;background:#0e1627;border:1px solid var(--border);
+  border-radius:18px;padding:18px;box-shadow:var(--shadow);
+}
+.modal-body{margin-top:12px;text-align:center}
+.modal-body img,.modal-body video{max-width:100%;max-height:60vh;border-radius:12px;background:#000}
+.modal-body audio{width:100%;margin:12px 0}
+@media(max-width:640px){.g2{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="orb">S31</div>
+      <div>
+        <h1>小智手表总控中心</h1>
+        <p id="hdrSub">正在连接设备...</p>
+      </div>
+    </div>
+    <div class="hdr-badges">
+      <span class="pill"><i class="dot" id="dotNet"></i><span id="bIp">--</span></span>
+      <span class="pill" id="bWeather">天气 --</span>
+      <span class="pill" id="bPhy">PHY --</span>
+      <span class="pill" id="bScreen">页面: --</span>
+      <button class="btn sm ghost" onclick="refreshAll()">刷新</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="dash">总览与总控</button>
+    <button class="tab" data-tab="weather">天气与提醒</button>
+    <button class="tab" data-tab="cam">实时相机</button>
+    <button class="tab" data-tab="music">音乐遥控</button>
+    <button class="tab" data-tab="files">文件与媒体中心</button>
+    <button class="tab" data-tab="cfg">参数设置</button>
+  </nav>
+
+  <!-- TAB 1: DASHBOARD -->
+  <section id="pane-dash" class="pane active">
+    <div class="grid g4">
+      <div class="card">
+        <h3>电池状态</h3>
+        <div class="big" id="vBatt">--%</div>
+        <div class="sub" id="vBattSub">-- mV · -- mA</div>
+        <div class="bar green"><i id="barBatt" style="width:0%"></i></div>
+      </div>
+      <div class="card">
+        <h3>Wi-Fi 网络</h3>
+        <div class="big" id="vRssi">-- dBm</div>
+        <div class="sub" id="vWifiSub">SSID: --</div>
+      </div>
+      <div class="card">
+        <h3>SD 卡存储</h3>
+        <div class="big" id="vSd">--</div>
+        <div class="sub" id="vSdSub">--</div>
+        <div class="bar amber"><i id="barSd" style="width:0%"></i></div>
+      </div>
+      <div class="card">
+        <h3>系统内存</h3>
+        <div class="big" id="vMem">--</div>
+        <div class="sub" id="vMemSub">SRAM -- KB · 运行 --</div>
+        <div class="bar"><i id="barMem" style="width:0%"></i></div>
+      </div>
+    </div>
+
+    <div class="grid g2 mt">
+      <div class="card">
+        <h2>硬件控制</h2>
+        <div class="slider-row">
+          <label>系统音量</label>
+          <input type="range" id="slVol" min="0" max="100" value="70" oninput="q('lbVol').textContent=this.value+'%'" onchange="sendCtrl({action:'set_volume',value:+this.value})">
+          <span id="lbVol">70%</span>
+        </div>
+        <div class="slider-row">
+          <label>屏幕亮度</label>
+          <input type="range" id="slBri" min="10" max="100" value="80" oninput="q('lbBri').textContent=this.value+'%'" onchange="sendCtrl({action:'set_brightness',value:+this.value})">
+          <span id="lbBri">80%</span>
+        </div>
+        <div class="row mt">
+          <button class="btn" id="btnMute" onclick="sendCtrl({action:'toggle_mute'})">静音切换</button>
+          <button class="btn primary" onclick="savePhoto()">一键拍照存SD卡</button>
+          <button class="btn green" onclick="switchTab('cam')">进入实时相机</button>
+          <button class="btn danger" onclick="rebootDev()">重启手表</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>手表页面遥控</h2>
+        <div class="app-grid">
+          <button class="app-btn" onclick="openApp('emote')">表情主页</button>
+          <button class="app-btn" onclick="openApp('control_center')">控制中心</button>
+          <button class="app-btn" onclick="openApp('notifications')">通知中心</button>
+          <button class="app-btn" onclick="openApp('minus_one')">负一屏</button>
+          <button class="app-btn" onclick="openApp('alarm')">闹钟</button>
+          <button class="app-btn" onclick="openApp('weather')">天气</button>
+          <button class="app-btn" onclick="openApp('music')">音乐</button>
+          <button class="app-btn" onclick="openApp('camera')">相机</button>
+          <button class="app-btn" onclick="openApp('album')">相册</button>
+          <button class="app-btn" onclick="openApp('files')">文件</button>
+          <button class="app-btn" onclick="openApp('timer')">计时器</button>
+          <button class="app-btn" onclick="openApp('game')">2048</button>
+          <button class="app-btn" onclick="openApp('launcher')">应用桌面</button>
+          <button class="app-btn" onclick="openApp('settings')">设置</button>
+          <button class="app-btn" onclick="openApp('wifi')">Wi-Fi</button>
+          <button class="app-btn" onclick="openApp('about')">硬件关于</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid g2 mt">
+      <div class="card">
+        <h2>推送通知到手表 <span class="sub" id="nCount">0 条</span></h2>
+        <div class="field">
+          <label>通知标题</label>
+          <input type="text" id="nTitle" placeholder="例如：会议提醒">
+        </div>
+        <div class="field">
+          <label>通知正文</label>
+          <input type="text" id="nBody" placeholder="例如：15:30 实验室讨论会" onkeydown="if(event.key==='Enter')pushNotify()">
+        </div>
+        <div class="row">
+          <button class="btn primary" onclick="pushNotify()">立即推送</button>
+          <button class="btn ghost sm" onclick="clearNotify()">清空手表通知</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>手表闹钟管理 <span class="sub" id="aCount">0 个</span></h2>
+        <div class="row">
+          <input type="number" id="aHour" min="0" max="23" value="8" style="width:72px">
+          <span>:</span>
+          <input type="number" id="aMin" min="0" max="59" value="0" style="width:72px">
+          <input type="text" id="aLabel" placeholder="标签（如 起床）" style="flex:1">
+          <button class="btn primary sm" onclick="addAlarm()">添加</button>
+        </div>
+        <div class="list mt" id="alarmList" style="max-height:170px"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: WEATHER, ALARMS & NOTIFICATIONS VISUALIZATION -->
+  <section id="pane-weather" class="pane">
+    <div class="grid g2">
+      <div class="card" style="background:linear-gradient(155deg,rgba(45,112,208,.48),rgba(20,38,70,.85))">
+        <h2>彩云天气实况 <span class="row"><span class="pill" id="wCityBadge">--</span><button class="btn sm primary" onclick="refreshWeather(true)">立即刷新</button></span></h2>
+        <div class="row between" style="align-items:flex-end">
+          <div>
+            <div class="big" style="font-size:42px;line-height:1.1" id="wTemp">--°C</div>
+            <div class="sub" style="font-size:14px;color:#dbeeff" id="wDesc">正在获取彩云天气...</div>
+          </div>
+          <div style="text-align:right">
+            <div class="pill" id="wAqi">AQI --</div>
+            <div class="sub mt" id="wMeta">湿度 -- · 风力 -- · 紫外线 --</div>
+          </div>
+        </div>
+        <div class="grid g4 mt" id="wLifeGrid" style="grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px"></div>
+        <h3 class="mt">逐小时预报</h3>
+        <div id="wHourly" style="display:flex;gap:8px;overflow-x:auto;padding-bottom:6px"></div>
+        <h3 class="mt">未来逐天预报</h3>
+        <div class="list" id="wDaily" style="max-height:180px"></div>
+      </div>
+
+      <div class="card">
+        <h2>城市管理与切换 <span class="sub">同步至手表天气页</span></h2>
+        <div class="list" id="wCityList" style="max-height:210px"></div>
+        <h3 class="mt">添加新城市（名称 + 经度 + 纬度）</h3>
+        <div class="row">
+          <input type="text" id="wNewName" placeholder="城市名，如 长沙" style="flex:1;min-width:90px">
+          <input type="number" step="0.0001" id="wNewLon" placeholder="经度 112.94" style="width:110px">
+          <input type="number" step="0.0001" id="wNewLat" placeholder="纬度 28.23" style="width:110px">
+          <button class="btn primary sm" onclick="addCity()">添加并切换</button>
+        </div>
+        <h3 class="mt">快捷预设城市</h3>
+        <div class="row">
+          <button class="btn sm ghost" onclick="addPresetCity('北京',116.4074,39.9042)">北京</button>
+          <button class="btn sm ghost" onclick="addPresetCity('上海',121.4737,31.2304)">上海</button>
+          <button class="btn sm ghost" onclick="addPresetCity('广州',113.2644,23.1291)">广州</button>
+          <button class="btn sm ghost" onclick="addPresetCity('深圳',114.0579,22.5431)">深圳</button>
+          <button class="btn sm ghost" onclick="addPresetCity('杭州',120.1551,30.2741)">杭州</button>
+          <button class="btn sm ghost" onclick="addPresetCity('成都',104.0668,30.5728)">成都</button>
+          <button class="btn sm ghost" onclick="addPresetCity('武汉',114.3054,30.5931)">武汉</button>
+          <button class="btn sm ghost" onclick="addPresetCity('长沙',112.9388,28.2282)">长沙</button>
+        </div>
+        <div class="sub mt" id="wKeyTip" style="display:none">
+          尚未配置彩云天气 Key，
+          <a href="#" onclick="switchTab('cfg');return false" style="color:var(--accent)">点此前往「参数配置」申请并填写 →</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid g2 mt">
+      <div class="card">
+        <h2>手表通知中心实时列表 <span class="row"><span class="sub" id="nListCount">0 条</span><button class="btn sm ghost" onclick="loadNotifications()">刷新</button><button class="btn sm danger" onclick="clearNotify()">全部清空</button></span></h2>
+        <div class="list" id="notifyList" style="max-height:220px"></div>
+      </div>
+
+      <div class="card">
+        <h2>闹钟可视化管理 <span class="pill" id="aRingBadge" style="display:none;background:rgba(248,113,113,.25);border-color:var(--red)">正在响铃</span></h2>
+        <div class="row" id="aRingCtrls" style="display:none;margin-bottom:10px">
+          <button class="btn primary sm" onclick="alarmAction('snooze')">远程稍后 5 分钟</button>
+          <button class="btn danger sm" onclick="alarmAction('dismiss')">远程关闭响铃</button>
+        </div>
+        <div class="row">
+          <input type="number" id="aHour2" min="0" max="23" value="8" style="width:68px">
+          <span>:</span>
+          <input type="number" id="aMin2" min="0" max="59" value="0" style="width:68px">
+          <select id="aRep2" style="width:94px">
+            <option value="0">仅一次</option>
+            <option value="127">每天</option>
+            <option value="62">工作日</option>
+            <option value="65">周末</option>
+          </select>
+          <input type="text" id="aLabel2" placeholder="备注标签" style="flex:1;min-width:80px">
+          <button class="btn primary sm" onclick="addAlarmFull()">保存</button>
+        </div>
+        <div class="list mt" id="alarmList2" style="max-height:190px"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: CAMERA -->
+  <section id="pane-cam" class="pane">
+    <div class="grid g2">
+      <div class="card">
+        <h2>实时画面 <span class="pill" id="camState">未推流</span></h2>
+        <div class="cam-box">
+          <img id="camImg" alt="Live Camera">
+          <div class="ph" id="camPh">点击下方「开启实时画面」查看 ESP32-S31 摄像头（Port 81 MJPEG），或点击「抓拍单帧」获取高清快照</div>
+        </div>
+        <div class="row mt" style="justify-content:center">
+          <button class="btn primary" id="btnStream" onclick="toggleStream()">开启实时画面</button>
+          <button class="btn" onclick="grabSnap()">抓拍单帧</button>
+          <button class="btn green" onclick="savePhoto()">拍照存SD卡</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>相机实时参数</h2>
+        <div class="field">
+          <label>局域网相机推流权限</label>
+          <div class="row">
+            <button class="btn green sm" onclick="setCamShare(true)">允许共享</button>
+            <button class="btn danger sm" onclick="setCamShare(false)">关闭共享</button>
+            <span class="sub" id="camShareHint">--</span>
+          </div>
+        </div>
+        <div class="field">
+          <label>画面方向</label>
+          <select id="camOri" onchange="applyCamCfg()">
+            <option value="0">0 - 原图</option>
+            <option value="1">1 - 左右翻转</option>
+            <option value="2">2 - 上下翻转</option>
+            <option value="3">3 - 旋转180°</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>视野裁剪模式</label>
+          <select id="camFs" onchange="applyCamCfg()">
+            <option value="0">原生广角 1.0x</option>
+            <option value="1">全屏满圆裁剪</option>
+          </select>
+        </div>
+        <div class="slider-row">
+          <label>JPEG 画质</label>
+          <input type="range" id="camQ" min="35" max="92" value="65" oninput="q('lbCamQ').textContent=this.value" onchange="applyCamCfg()">
+          <span id="lbCamQ">65</span>
+        </div>
+        <div class="slider-row">
+          <label>推流帧率</label>
+          <input type="range" id="camFps" min="2" max="25" value="15" oninput="q('lbCamFps').textContent=this.value+' fps'" onchange="applyCamCfg()">
+          <span id="lbCamFps">15 fps</span>
+        </div>
+        <div class="sub mt">提示：切换离开本页签会自动释放 Port 81 推流占用，避免影响手表本地相机和 Wi-Fi 带宽。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: MUSIC -->
+  <section id="pane-music" class="pane">
+    <div class="grid g2">
+      <div class="card">
+        <h2>正在播放 <span class="pill" id="mSource">空闲</span></h2>
+        <div class="big" id="mTitle" style="font-size:21px">未在播放</div>
+        <div class="sub" id="mArtist">--</div>
+        <div class="sub mt" id="mBuf">--</div>
+        <div class="row mt">
+          <button class="btn ghost" onclick="musicCtrl('prev')">上一曲</button>
+          <button class="btn primary" onclick="musicCtrl('toggle')">播放 / 暂停</button>
+          <button class="btn ghost" onclick="musicCtrl('next')">下一曲</button>
+          <button class="btn danger" onclick="musicCtrl('stop')">停止</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>搜歌 / 点歌</h2>
+        <div class="row">
+          <input type="text" id="mQuery" placeholder="输入歌名或歌手，例如 晴天" style="flex:1" onkeydown="if(event.key==='Enter')searchMusic()">
+          <select id="mSrc" style="width:105px">
+            <option value="auto">智能</option>
+            <option value="online">在线</option>
+            <option value="local">本地SD</option>
+          </select>
+          <button class="btn primary" onclick="searchMusic()">搜索</button>
+        </div>
+        <div class="list mt" id="mResults">
+          <div class="sub">输入关键词搜索本地 SD 卡歌曲或在线曲库，支持一键在手表播放或下载到 SD 卡。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card mt">
+      <h2>SD 卡本地歌单 <span class="row"><span class="sub" id="mSdCount">加载中...</span><button class="btn sm ghost" onclick="loadSdTracks(true)">刷新歌单</button></span></h2>
+      <div class="list" id="mSdList">
+        <div class="sub">正在读取 SD 卡歌曲...</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: FILES & MEDIA -->
+  <section id="pane-files" class="pane">
+    <div class="card">
+      <h2>文件与媒体中心 <span class="sub" id="fPathLabel">/sdcard</span></h2>
+      <div class="row">
+        <button class="btn sm ghost" onclick="loadDir('/sdcard')">根目录</button>
+        <button class="btn sm ghost" onclick="loadDir('/sdcard/music')">音乐 /music</button>
+        <button class="btn sm ghost" onclick="loadDir('/sdcard/photos')">相册 /photos</button>
+        <button class="btn sm ghost" onclick="loadDir('/sdcard/records')">录像 /records</button>
+        <button class="btn sm" onclick="mkFolder()">+ 新建文件夹</button>
+        <button class="btn sm ghost" onclick="loadDir(curDir)">刷新列表</button>
+      </div>
+
+      <div class="dropzone mt" id="dropzone" onclick="q('fileInput').click()">
+        <input type="file" id="fileInput" multiple style="display:none" onchange="uploadFiles(this.files)">
+        <div style="font-weight:700;font-size:14px">点击选择或拖拽任意文件到此处上传至 <span id="upDirText">/sdcard</span></div>
+        <div class="sub">支持音频 (MP3/WAV/FLAC/AAC/OGG)、图片 (JPG/PNG)、视频 (MP4/MJPEG) 及任意文档 · 流式分块写入 SD 卡</div>
+        <div class="bar mt" id="upBarWrap" style="display:none"><i id="upBar" style="width:0%"></i></div>
+        <div class="sub" id="upStatus"></div>
+      </div>
+
+      <div class="list mt" id="fileList"></div>
+    </div>
+  </section>
+
+  <!-- TAB 5: CONFIG -->
+  <section id="pane-cfg" class="pane">
+    <div class="card" style="max-width:680px;margin-bottom:16px">
+      <h2>手表界面主题（三套旗舰 RGB565 风格 · 实时生效 &amp; 掉电保存）</h2>
+      <div class="row" style="gap:10px;flex-wrap:wrap">
+        <button class="btn ghost" id="btnTheme0" onclick="setWatchTheme(0)" style="flex:1;min-width:170px;justify-content:flex-start;gap:10px">
+          <span style="width:16px;height:16px;border-radius:50%;background:#39BEF7;border:2px solid #181C21;display:inline-block"></span>
+          <span>A · 玄黑精密表盘</span>
+        </button>
+        <button class="btn ghost" id="btnTheme1" onclick="setWatchTheme(1)" style="flex:1;min-width:170px;justify-content:flex-start;gap:10px">
+          <span style="width:16px;height:16px;border-radius:50%;background:#4AD2C6;border:2px solid #FF8A5A;display:inline-block"></span>
+          <span>B · 星夜萌宠拟物</span>
+        </button>
+        <button class="btn ghost" id="btnTheme2" onclick="setWatchTheme(2)" style="flex:1;min-width:170px;justify-content:flex-start;gap:10px">
+          <span style="width:16px;height:16px;border-radius:50%;background:#FF5500;border:2px solid #181818;display:inline-block"></span>
+          <span>C · 瑞士极简几何</span>
+        </button>
+      </div>
+      <div class="sub mt" id="cfgThemeHint">当前主题：加载中...</div>
+    </div>
+
+    <div class="card" style="max-width:680px">
+      <h2>在线音乐与系统参数（掉电保存，实时生效）</h2>
+      <div class="field">
+        <label>在线音乐 API 地址 (URL)</label>
+        <input type="text" id="cfgApiUrl" placeholder="https://jkapi.com/api/music">
+      </div>
+      <div class="field">
+        <label>音源平台参数 (plat)</label>
+        <select id="cfgPlat">
+          <option value="wy">wy (网易云)</option>
+          <option value="qq">qq (QQ音乐)</option>
+          <option value="kg">kg (酷狗)</option>
+          <option value="kw">kw (酷我)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>在线音乐 API Key（留空表示不修改当前 Key，存 NVS 刷机不丢失）</label>
+        <input type="password" id="cfgApiKey" placeholder="输入音乐 API Key 后点击保存">
+        <div class="sub" id="cfgKeyHint">当前状态：--</div>
+      </div>
+      <div class="field">
+        <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span>彩云天气 API Token（v2.6，留空表示不修改，存 NVS 刷机不丢失）</span>
+          <a class="btn sm ghost" href="https://platform.caiyunapp.com/" target="_blank" rel="noopener" style="text-decoration:none">获取免费彩云 Key ↗</a>
+        </label>
+        <input type="password" id="cfgCaiyunTok" placeholder="粘贴在彩云开放平台申请的 API Token">
+        <div class="sub" id="cfgCaiyunHint">当前状态：--</div>
+        <div class="sub" style="margin-top:6px;padding:8px 10px;border-radius:8px;background:rgba(56,189,248,.08);border:1px solid rgba(56,189,248,.2);line-height:1.6">
+          <strong>彩云天气 Key 获取步骤（个人开发者免费）：</strong><br>
+          1. 点击右上角「获取免费彩云 Key ↗」进入 <code>platform.caiyunapp.com</code> 注册/登录；<br>
+          2. 在控制台创建新应用，复制生成的 <code>API Token</code>（支持 v2.6 实况/逐小时/逐天/生活指数）；<br>
+          3. 粘贴到上方输入框并点击「保存全部参数」，自动写入芯片 NVS（<strong>后续烧录固件无需重填</strong>）并立即刷新手表天气。
+        </div>
+      </div>
+      <div class="row mt">
+        <button class="btn primary" onclick="saveConfig(false,false)">保存全部参数</button>
+        <button class="btn ghost" onclick="saveConfig(true,false)">清除音乐 Key</button>
+        <button class="btn ghost" onclick="saveConfig(false,true)">清除彩云 Token</button>
+      </div>
+    </div>
+
+    <div class="card mt" style="max-width:680px">
+      <h2>硬件状态 · E 批 BMI270 实测结论</h2>
+      <div class="sub">已完成 3 次冷启动 × 10 次只读检测（GPIO10=高断相机供电，I²C0 0x68 读 CHIP_ID 0x00）：30/30 次无应答（NACK），已锁定 <strong>camera-only</strong> 模式（日常固件不再操作 GPIO10，保护摄像头稳定）。</div>
+      <div class="row mt">
+        <button class="btn ghost sm" onclick="probeBmi270()">查看策略详情</button>
+        <span class="sub" id="bmiOut">策略：camera-only</span>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="toast" id="toast"></div>
+<div class="modal" id="modal" onclick="if(event.target===this)closeModal()">
+  <div class="modal-card">
+    <div class="row between">
+      <strong id="modalTitle">预览</strong>
+      <button class="btn sm ghost" onclick="closeModal()">关闭</button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+
+<script>
+const q=id=>document.getElementById(id);
+let curDir='/sdcard', streaming=false, toastTimer=null;
+function toast(msg){
+  const el=q('toast'); el.textContent=msg; el.classList.add('show');
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>el.classList.remove('show'),2600);
+}
+async function api(url,opt){
+  const r=await fetch(url,opt);
+  const txt=await r.text();
+  let j=null; try{j=JSON.parse(txt);}catch{}
+  if(!r.ok) throw new Error((j&&j.error)||txt||('HTTP '+r.status));
+  return j||{ok:true};
+}
+function fmtSize(n){
+  if(n>=1048576) return (n/1048576).toFixed(2)+' MB';
+  if(n>=1024) return (n/1024).toFixed(1)+' KB';
+  return n+' B';
+}
+function fmtUp(s){
+  const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sc=s%60;
+  return `${h}h ${m}m ${sc}s`;
+}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+function switchTab(name){
+  document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
+  document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('active',p.id==='pane-'+name));
+  if(name!=='cam' && streaming) stopStream();
+  if(name==='weather') { loadWeather(); loadNotifications(); loadAlarms(); }
+  if(name==='files') loadDir(curDir);
+  if(name==='music') { refreshMusic(); loadSdTracks(false); }
+  if(name==='cfg') loadConfig();
+}
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
+
+async function refreshStatus(){
+  try{
+    const s=await api('/api/status');
+    q('dotNet').className='dot';
+    q('bIp').textContent=s.ip||'--';
+    if(q('bWeather')) q('bWeather').textContent=(s.weather&&s.weather.valid)?`${s.weather.city} ${s.weather.temp}°C ${s.weather.skycon_cn}`:'天气 --';
+    q('bPhy').textContent=s.wifi_phy||'Wi-Fi';
+    q('bScreen').textContent='页面: '+(s.screen||'--');
+    q('hdrSub').textContent=`SSID: ${s.ssid||'--'} · 运行 ${fmtUp(s.uptime_s||0)}`;
+    if(s.battery && s.battery.valid){
+      q('vBatt').textContent=s.battery.percent+'%'+(s.battery.charging?' ⚡':'');
+      q('vBattSub').textContent=`${s.battery.voltage_mv} mV · ${s.battery.current_ma} mA`;
+      q('barBatt').style.width=Math.max(0,Math.min(100,s.battery.percent))+'%';
+    } else {
+      q('vBatt').textContent='--'; q('vBattSub').textContent='未检测到电量计';
+    }
+    q('vRssi').textContent=(s.rssi??'--')+' dBm';
+    q('vWifiSub').textContent=`SSID: ${s.ssid||'--'} · ${s.wifi_phy||''}`;
+    if(s.sd && s.sd.mounted){
+      const used=Math.max(0,s.sd.total_mb-s.sd.free_mb);
+      const pct=s.sd.total_mb>0?Math.round(used*100/s.sd.total_mb):0;
+      q('vSd').textContent=s.sd.free_mb.toFixed(1)+' MB 可用';
+      q('vSdSub').textContent=`总容量 ${s.sd.total_mb.toFixed(1)} MB (已用 ${pct}%)`;
+      q('barSd').style.width=pct+'%';
+    } else {
+      q('vSd').textContent='未挂载'; q('vSdSub').textContent='请插入 FAT32 microSD 卡';
+    }
+    const pf=(s.psram_free_kb||0)/1024, pt=(s.psram_total_kb||1)/1024;
+    q('vMem').textContent=pf.toFixed(1)+' MB';
+    q('vMemSub').textContent=`内部 SRAM ${s.sram_free_kb||0} KB · PSRAM 总 ${pt.toFixed(0)} MB`;
+    q('barMem').style.width=Math.round(((pt-pf)/pt)*100)+'%';
+    if(document.activeElement!==q('slVol') && s.volume>=0){ q('slVol').value=s.volume; q('lbVol').textContent=s.volume+'%'; }
+    if(q('btnMute')){ q('btnMute').textContent=s.muted?'已静音 (点击恢复)':'静音'; q('btnMute').className=s.muted?'btn danger':'btn ghost'; }
+    if(q('nCount')) q('nCount').textContent=(s.notify_count||0)+' 条';
+    if(q('aCount')) q('aCount').textContent=(s.alarm_count||0)+' 个';
+    if(document.activeElement!==q('slBri') && s.brightness>=0){ q('slBri').value=s.brightness; q('lbBri').textContent=s.brightness+'%'; }
+    q('camShareHint').textContent=s.web_stream_enabled?'当前状态：已允许共享':'当前状态：已禁止共享';
+    const fpsTxt=(s.stream_fps&&s.stream_fps>0)?` · ${s.stream_fps.toFixed(1)} fps`:'';
+    q('camState').textContent=s.stream_active?('推流中'+fpsTxt):(s.camera_leases?'相机占用':'空闲');
+  }catch(e){
+    q('dotNet').className='dot off';
+  }
+}
+
+async function sendCtrl(payload){
+  try{
+    const r=await api('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    toast(r.message||'已执行');
+    setTimeout(refreshStatus,250);
+  }catch(e){toast('操作失败: '+e.message);}
+}
+function openApp(app){ sendCtrl({action:'open_app',app}); }
+async function savePhoto(){
+  toast('正在拍摄高清照片并保存到 SD 卡...');
+  await sendCtrl({action:'camera_save_photo'});
+}
+function rebootDev(){
+  if(!confirm('确定要远程重启手表吗？')) return;
+  sendCtrl({action:'reboot'});
+}
+
+function startStream(){
+  const img=q('camImg');
+  img.src=`http://${location.hostname}:81/stream?t=${Date.now()}`;
+  img.style.display='block';
+  q('camPh').style.display='none';
+  streaming=true;
+  q('btnStream').textContent='停止实时画面';
+  q('camState').textContent='连接推流中...';
+  img.onload=()=>{ q('camState').textContent='实时推流中'; };
+  img.onerror=()=>{ if(streaming){ toast('推流连接失败或已被禁止共享'); stopStream(); } };
+}
+function stopStream(){
+  const img=q('camImg');
+  img.onerror=null; img.onload=null; img.src=''; img.style.display='none';
+  q('camPh').style.display='block';
+  streaming=false;
+  q('btnStream').textContent='开启实时画面';
+  q('camState').textContent='未推流';
+}
+function toggleStream(){ streaming?stopStream():startStream(); }
+function grabSnap(){
+  if(streaming) stopStream();
+  const img=q('camImg');
+  q('camPh').style.display='none';
+  img.style.display='block';
+  q('camState').textContent='抓拍中...';
+  img.onload=()=>{ q('camState').textContent='单帧快照'; toast('抓拍完成'); };
+  img.onerror=()=>{ toast('抓拍失败'); q('camState').textContent='失败'; };
+  img.src=`/api/camera/snapshot?hd=0&t=${Date.now()}`;
+}
+async function setCamShare(en){
+  if(!en && streaming) stopStream();
+  await sendCtrl({action:'camera_stream_enable',enabled:en});
+  loadConfig();
+}
+async function applyCamCfg(){
+  const body={
+    cam_orientation:+q('camOri').value,
+    cam_fullscreen:q('camFs').value==='1',
+    cam_quality:+q('camQ').value,
+    cam_stream_fps:+q('camFps').value
+  };
+  try{
+    await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    toast('相机参数已保存并实时生效');
+  }catch(e){toast('保存失败: '+e.message);}
+}
+
+async function refreshMusic(){
+  try{
+    const m=await api('/api/music/status');
+    q('mTitle').textContent=m.title||'未在播放';
+    q('mArtist').textContent=(m.artist||'')+(m.status?' · '+m.status:'');
+    q('mSource').textContent=m.source||'idle';
+    q('mBuf').textContent=m.http_active?`网络缓冲: ${fmtSize(m.http_filled)} / ${fmtSize(m.http_cap)} (${m.http_kbps} kbps)`:`本地曲目数: ${m.local_count||0}`;
+  }catch{}
+}
+async function musicCtrl(cmd){
+  try{
+    await api('/api/music/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:cmd})});
+    toast('指令已发送: '+cmd);
+    setTimeout(refreshMusic,300);
+  }catch(e){toast('控制失败: '+e.message);}
+}
+async function searchMusic(){
+  const query=q('mQuery').value.trim(), source=q('mSrc').value;
+  if(!query){toast('请输入关键词');return;}
+  q('mResults').innerHTML='<div class="sub">正在搜索...</div>';
+  try{
+    const r=await api('/api/music/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,source})});
+    if(!r.candidates || !r.candidates.length){
+      q('mResults').innerHTML=`<div class="sub">${esc(r.error||'未找到匹配歌曲')}</div>`;
+      return;
+    }
+    q('mResults').innerHTML=r.candidates.map(c=>`
+      <div class="item">
+        <div class="meta">
+          <div class="name">${esc(c.title)}</div>
+          <div class="desc">${esc(c.artist||'')} · ${esc(c.source_label||c.source)}</div>
+        </div>
+        <div class="row">
+          <button class="btn sm primary" onclick="playTrack('${esc(c.track_id)}')">播放</button>
+          ${c.source==='online'?`<button class="btn sm green" onclick="dlTrack('${esc(c.track_id)}')">下载</button>`:''}
+        </div>
+      </div>`).join('');
+  }catch(e){ q('mResults').innerHTML=`<div class="sub">搜索失败: ${esc(e.message)}</div>`; }
+}
+async function playTrack(track_id){
+  try{
+    await api('/api/music/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({track_id,open_ui:false})});
+    toast('已开始在手表播放');
+    setTimeout(refreshMusic,400);
+  }catch(e){toast('播放失败: '+e.message);}
+}
+async function dlTrack(track_id){
+  try{
+    await api('/api/music/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({track_id})});
+    toast('已加入 SD 卡后台下载队列');
+  }catch(e){toast('下载失败: '+e.message);}
+}
+async function loadSdTracks(force){
+  q('mSdCount').textContent='扫描中...';
+  try{
+    const r=await api('/api/music/tracks'+(force?'?refresh=1':''));
+    const list=r.sd_tracks||[];
+    q('mSdCount').textContent=`共 ${list.length} 首 SD 歌曲`;
+    if(!list.length){
+      q('mSdList').innerHTML='<div class="sub">SD 卡 /sdcard/music 暂无音频文件，可在「文件与媒体中心」上传 MP3/WAV/FLAC。</div>';
+      return;
+    }
+    q('mSdList').innerHTML=list.map((c,i)=>`
+      <div class="item">
+        <div class="meta">
+          <div class="name">${i+1}. 🎵 ${esc(c.title)}</div>
+          <div class="desc">${esc(c.source_label||'SD音乐')}</div>
+        </div>
+        <button class="btn sm primary" onclick="playTrack('${esc(c.track_id)}')">播放</button>
+      </div>`).join('');
+  }catch(e){
+    q('mSdCount').textContent='读取失败';
+    q('mSdList').innerHTML=`<div class="sub">加载 SD 歌单失败: ${esc(e.message)}</div>`;
+  }
+}
+async function probeBmi270(){
+  try{
+    const r=await api('/api/diag/bmi270');
+    q('bmiOut').textContent=`策略=${r.policy} · ${r.reason||''}`;
+  }catch(e){ q('bmiOut').textContent='查询失败: '+e.message; }
+}
+
+async function loadDir(dir){
+  curDir=dir||'/sdcard';
+  q('fPathLabel').textContent=curDir;
+  q('upDirText').textContent=curDir;
+  q('fileList').innerHTML='<div class="sub">加载中...</div>';
+  try{
+    const r=await api('/api/files/list?dir='+encodeURIComponent(curDir));
+    let html='';
+    if(curDir!=='/sdcard'){
+      const parent=curDir.replace(/\/[^\/]+$/,'')||'/sdcard';
+      html+=`<div class="item"><div class="meta"><div class="name">📁 .. (返回上级)</div></div><button class="btn sm ghost" onclick="loadDir('${esc(parent)}')">进入</button></div>`;
+    }
+    if(!r.entries || !r.entries.length){
+      html+='<div class="sub" style="padding:12px">当前目录为空</div>';
+    } else {
+      for(const it of r.entries){
+        const full=(curDir==='/'?'':curDir)+'/'+it.name;
+        if(it.is_dir){
+          html+=`<div class="item">
+            <div class="meta"><div class="name">📁 ${esc(it.name)}</div><div class="desc">文件夹</div></div>
+            <div class="row">
+              <button class="btn sm" onclick="loadDir('${esc(full)}')">打开</button>
+              <button class="btn sm danger" onclick="delPath('${esc(full)}')">删除</button>
+            </div></div>`;
+        } else {
+          const ext=(it.name.split('.').pop()||'').toLowerCase();
+          const isAud=['mp3','wav','flac','aac','ogg','m4a'].includes(ext);
+          const isImg=['jpg','jpeg','png','bmp','webp'].includes(ext);
+          const isVid=['mp4','webm','mjpg','mjpeg'].includes(ext);
+          const icon=isAud?'🎵':isImg?'🖼️':isVid?'🎬':'📄';
+          const rawUrl='/api/files/raw?path='+encodeURIComponent(full);
+          html+=`<div class="item">
+            <div class="meta"><div class="name">${icon} ${esc(it.name)}</div><div class="desc">${fmtSize(it.size||0)}</div></div>
+            <div class="row">
+              ${(isAud||isImg||isVid)?`<button class="btn sm" onclick="previewFile('${esc(full)}','${esc(it.name)}','${isAud?'aud':isImg?'img':'vid'}')">预览</button>`:''}
+              <a class="btn sm ghost" style="text-decoration:none" href="${rawUrl}&download=1">下载</a>
+              <button class="btn sm danger" onclick="delPath('${esc(full)}')">删除</button>
+            </div></div>`;
+        }
+      }
+    }
+    q('fileList').innerHTML=html;
+  }catch(e){ q('fileList').innerHTML=`<div class="sub">读取失败: ${esc(e.message)}</div>`; }
+}
+function previewFile(path,name,kind){
+  const url='/api/files/raw?path='+encodeURIComponent(path);
+  q('modalTitle').textContent=name;
+  if(kind==='img') q('modalBody').innerHTML=`<img src="${url}">`;
+  else if(kind==='aud') q('modalBody').innerHTML=`<audio controls autoplay src="${url}"></audio>`;
+  else {
+    const isMp4=name.toLowerCase().endsWith('.mp4')||name.toLowerCase().endsWith('.webm');
+    q('modalBody').innerHTML=isMp4
+      ? `<video controls autoplay src="${url}"></video>`
+      : `<div class="sub">手表录像为原生 MJPEG 流格式，可直接下载用 VLC / PotPlayer 播放。</div><div class="mt"><a class="btn primary" style="text-decoration:none" href="${url}&download=1">下载视频文件</a></div>`;
+  }
+  q('modal').classList.add('open');
+}
+function closeModal(){ q('modalBody').innerHTML=''; q('modal').classList.remove('open'); }
+async function mkFolder(){
+  const name=prompt('输入新文件夹名称（仅限当前目录）：');
+  if(!name||!name.trim()) return;
+  try{
+    await api('/api/files/mkdir',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dir:curDir,name:name.trim()})});
+    toast('文件夹已创建'); loadDir(curDir);
+  }catch(e){toast('创建失败: '+e.message);}
+}
+async function delPath(path){
+  if(!confirm('确定要删除 '+path+' 吗？')) return;
+  try{
+    await api('/api/files/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path})});
+    toast('已删除'); loadDir(curDir);
+  }catch(e){toast('删除失败: '+e.message);}
+}
+async function uploadFiles(fileList){
+  if(!fileList||!fileList.length) return;
+  const files=Array.from(fileList);
+  q('upBarWrap').style.display='block';
+  for(let i=0;i<files.length;i++){
+    const f=files[i];
+    q('upStatus').textContent=`正在上传 (${i+1}/${files.length}): ${f.name} (${fmtSize(f.size)})...`;
+    q('upBar').style.width='0%';
+    await new Promise((res,rej)=>{
+      const xhr=new XMLHttpRequest();
+      xhr.open('POST',`/api/files/upload?dir=${encodeURIComponent(curDir)}&name=${encodeURIComponent(f.name)}`);
+      xhr.upload.onprogress=e=>{
+        if(e.lengthComputable) q('upBar').style.width=Math.round(e.loaded*100/e.total)+'%';
+      };
+      xhr.onload=()=>{
+        if(xhr.status>=200 && xhr.status<300) res();
+        else rej(new Error(xhr.responseText||('HTTP '+xhr.status)));
+      };
+      xhr.onerror=()=>rej(new Error('网络中断'));
+      xhr.send(f);
+    }).catch(e=>{ toast('上传失败: '+e.message); });
+  }
+  q('fileInput').value='';
+  q('upStatus').textContent='上传完成';
+  toast('文件已写入 SD 卡');
+  loadDir(curDir);
+  refreshStatus();
+}
+const dz=q('dropzone');
+dz.addEventListener('dragover',e=>{e.preventDefault();dz.classList.add('drag');});
+dz.addEventListener('dragleave',()=>dz.classList.remove('drag'));
+dz.addEventListener('drop',e=>{e.preventDefault();dz.classList.remove('drag');uploadFiles(e.dataTransfer.files);});
+
+const THEME_NAMES=['A · 玄黑精密表盘','B · 星夜萌宠拟物','C · 瑞士极简几何'];
+function renderThemeBtns(idx){
+  const cur=Math.max(0,Math.min(2,Number(idx)||0));
+  for(let i=0;i<3;i++){
+    const b=q('btnTheme'+i);
+    if(b) b.className=(i===cur)?'btn primary':'btn ghost';
+  }
+  if(q('cfgThemeHint')) q('cfgThemeHint').textContent='当前主题：'+THEME_NAMES[cur]+'（手表设置 → 主题风格 也可随时切换）';
+}
+async function setWatchTheme(idx){
+  try{
+    await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ui_theme:idx})});
+    renderThemeBtns(idx);
+    toast('手表已切换至 '+THEME_NAMES[idx]);
+  }catch(e){toast('切换主题失败: '+e.message);}
+}
+async function loadConfig(){
+  try{
+    const c=await api('/api/config');
+    renderThemeBtns(c.ui_theme??0);
+    q('cfgApiUrl').value=c.music_api_url||'';
+    q('cfgPlat').value=c.music_platform||'wy';
+    q('cfgApiKey').value='';
+    q('cfgKeyHint').textContent=c.has_music_api_key
+      ? '当前状态：已配置（保存在芯片 NVS，后续刷机升级无需重填）'
+      : '当前状态：未配置音乐 API Key（在线搜歌需填写，本地 SD 卡音乐免 Key）';
+    if(q('cfgCaiyunTok')) q('cfgCaiyunTok').value='';
+    if(q('cfgCaiyunHint')) q('cfgCaiyunHint').textContent=c.has_caiyun_token
+      ? '当前状态：已配置（保存在芯片 NVS，后续刷机升级无需重填）'
+      : '当前状态：未配置彩云 Token — 请点击上方链接申请后粘贴保存';
+    q('camOri').value=String(c.cam_orientation??1);
+    q('camFs').value=c.cam_fullscreen?'1':'0';
+    q('camQ').value=c.cam_quality??72; q('lbCamQ').textContent=q('camQ').value;
+    q('camFps').value=c.cam_stream_fps??8; q('lbCamFps').textContent=q('camFps').value+' fps';
+  }catch{}
+}
+async function saveConfig(clearKey, clearCaiyun){
+  const body={
+    music_api_url:q('cfgApiUrl').value.trim(),
+    music_platform:q('cfgPlat').value,
+    cam_orientation:+q('camOri').value,
+    cam_fullscreen:q('camFs').value==='1',
+    cam_quality:+q('camQ').value,
+    cam_stream_fps:+q('camFps').value
+  };
+  const k=q('cfgApiKey').value.trim();
+  if(clearKey) body.clear_music_api_key=true;
+  else if(k) body.music_api_key=k;
+  const ct=q('cfgCaiyunTok')?q('cfgCaiyunTok').value.trim():'';
+  if(clearCaiyun) body.clear_caiyun_token=true;
+  else if(ct) body.caiyun_token=ct;
+  try{
+    await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    toast('参数已保存至 NVS 并实时生效');
+    loadConfig();
+  }catch(e){toast('保存失败: '+e.message);}
+}
+
+async function loadWeather(){
+  try{
+    const w=await api('/api/weather');
+    q('wCityBadge').textContent=w.city||'--';
+    if(w.valid){
+      if(q('wKeyTip')) q('wKeyTip').style.display='none';
+      q('wTemp').textContent=`${w.temp}°C`;
+      q('wDesc').textContent=`${w.skycon_cn||''}  ${w.min_temp}° ~ ${w.max_temp}°C  ·  体感 ${w.apparent_temp}°C`;
+      q('wAqi').textContent=`AQI ${w.aqi} ${w.aqi_desc||''}`;
+      q('wMeta').textContent=`湿度 ${w.humidity_pct}% · ${w.wind_dir||''}${w.wind_level}级 · 紫外线 ${w.uv_index} ${w.uv_desc||''}`;
+    } else {
+      if(q('wKeyTip')) q('wKeyTip').style.display=(w.error&&w.error.includes('Key'))?'block':'none';
+      q('wTemp').textContent='--°C';
+      q('wDesc').textContent=w.error||'尚未拉取，请点击「立即刷新」';
+      q('wAqi').textContent='AQI --';
+      q('wMeta').textContent='--';
+    }
+    const li=w.life_index||{};
+    q('wLifeGrid').innerHTML=[
+      ['穿衣指数',li.dressing||'--'],['舒适度',li.comfort||'--'],
+      ['感冒风险',li.cold_risk||'--'],['洗车指数',li.car_washing||'--']
+    ].map(([k,v])=>`<div class="item" style="flex-direction:column;align-items:flex-start;padding:8px 10px"><div class="desc">${k}</div><div class="name">${esc(v)}</div></div>`).join('');
+    q('wHourly').innerHTML=(w.hourly||[]).slice(0,12).map(h=>`
+      <div class="item" style="min-width:74px;flex-direction:column;gap:4px;padding:8px">
+        <div class="desc">${esc(h.hhmm)}</div>
+        <div class="name">${h.temp}°C</div>
+        <div class="desc">${esc(h.skycon_cn||'')}</div>
+      </div>`).join('')||'<div class="sub">暂无逐小时数据</div>';
+    q('wDaily').innerHTML=(w.daily||[]).map(d=>`
+      <div class="item">
+        <div class="meta"><div class="name">${esc(d.label)} · ${esc(d.skycon_cn||'')}</div></div>
+        <div style="font-weight:700">${d.min}° ~ ${d.max}°C</div>
+      </div>`).join('')||'<div class="sub">暂无逐天数据</div>';
+    q('wCityList').innerHTML=(w.cities||[]).map(c=>`
+      <div class="item">
+        <div class="meta">
+          <div class="name">${esc(c.name)} ${c.index===w.active_city_index?'<span class="pill" style="padding:2px 8px">当前</span>':''}</div>
+          <div class="desc">${c.lon.toFixed(4)}, ${c.lat.toFixed(4)}${c.has_cache?` · ${c.temp}°C (${c.min}~${c.max}°C)`:''}</div>
+        </div>
+        <div class="row">
+          <button class="btn sm ${c.index===w.active_city_index?'green':'primary'}" onclick="selectCity(${c.index})">${c.index===w.active_city_index?'刷新':'切换'}</button>
+          <button class="btn sm danger" onclick="delCity(${c.index})">删除</button>
+        </div>
+      </div>`).join('');
+  }catch(e){ toast('读取天气失败: '+e.message); }
+}
+async function refreshWeather(force){
+  toast('正在向彩云天气请求最新数据...');
+  try{
+    const r=await api('/api/weather',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'refresh'})});
+    toast(r.message||'已刷新'); loadWeather(); refreshStatus();
+  }catch(e){ toast('刷新失败: '+e.message); }
+}
+async function selectCity(index){
+  toast('正在切换城市并拉取天气...');
+  try{
+    const r=await api('/api/weather',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'select_city',index})});
+    toast(r.message||'已切换'); loadWeather(); refreshStatus();
+  }catch(e){ toast('切换失败: '+e.message); }
+}
+async function addCity(){
+  const name=q('wNewName').value.trim(), lon=parseFloat(q('wNewLon').value), lat=parseFloat(q('wNewLat').value);
+  if(!name||isNaN(lon)||isNaN(lat)){toast('请填全城市名与经纬度');return;}
+  try{
+    await api('/api/weather',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add_city',name,lon,lat,select:true})});
+    q('wNewName').value=''; toast('城市已添加并切换'); setTimeout(loadWeather,1200);
+  }catch(e){ toast('添加失败: '+e.message); }
+}
+async function addPresetCity(name,lon,lat){
+  try{
+    await api('/api/weather',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add_city',name,lon,lat,select:true})});
+    toast(`已切换至 ${name}`); setTimeout(loadWeather,1200);
+  }catch(e){ toast('操作失败: '+e.message); }
+}
+async function delCity(index){
+  try{
+    await api('/api/weather',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delete_city',index})});
+    toast('已删除城市'); loadWeather();
+  }catch(e){ toast('删除失败: '+e.message); }
+}
+async function loadNotifications(){
+  try{
+    const r=await api('/api/notify');
+    const list=r.notifications||[];
+    if(q('nListCount')) q('nListCount').textContent=`${list.length} 条`;
+    if(q('notifyList')) q('notifyList').innerHTML=list.length?list.map(n=>`
+      <div class="item">
+        <div class="meta">
+          <div class="name">[${esc(n.source||'系统')}] ${esc(n.title)}</div>
+          <div class="desc">${esc(n.body||'')}</div>
+        </div>
+        <button class="btn sm ghost" onclick="dismissNotify(${n.id})">关闭</button>
+      </div>`).join(''):'<div class="sub">当前手表通知中心为空</div>';
+  }catch{}
+}
+async function dismissNotify(id){
+  try{ await api('/api/notify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'dismiss',id})}); loadNotifications(); refreshStatus(); }
+  catch(e){toast('失败: '+e.message);}
+}
+async function alarmAction(action){
+  try{ await api('/api/alarms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})}); toast('已发送指令'); loadAlarms(); refreshStatus(); }
+  catch(e){toast('失败: '+e.message);}
+}
+async function addAlarmFull(){
+  const hour=Math.max(0,Math.min(23,+q('aHour2').value||0)), minute=Math.max(0,Math.min(59,+q('aMin2').value||0));
+  const repeat_mask=+q('aRep2').value||0, label=q('aLabel2').value.trim()||'闹钟';
+  try{
+    await api('/api/alarms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'upsert',hour,minute,repeat_mask,label,enabled:true})});
+    q('aLabel2').value=''; toast('闹钟已保存'); loadAlarms(); refreshStatus();
+  }catch(e){toast('保存失败: '+e.message);}
+}
+async function pushNotify(){
+  const title=q('nTitle').value.trim()||'局域网提醒', body=q('nBody').value.trim();
+  if(!body && !q('nTitle').value.trim()){toast('请输入标题或正文');return;}
+  try{
+    await api('/api/notify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title,body,source:'Web总控'})});
+    q('nBody').value=''; toast('已推送到手表通知中心'); loadNotifications(); refreshStatus();
+  }catch(e){toast('推送失败: '+e.message);}
+}
+async function clearNotify(){
+  try{ await api('/api/notify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'clear'})}); toast('已清空手表通知'); loadNotifications(); refreshStatus(); }
+  catch(e){toast('失败: '+e.message);}
+}
+async function loadAlarms(){
+  try{
+    const r=await api('/api/alarms');
+    const list=r.alarms||[];
+    if(q('aRingBadge')) q('aRingBadge').style.display=r.ringing?'inline-flex':'none';
+    if(q('aRingCtrls')) q('aRingCtrls').style.display=r.ringing?'flex':'none';
+    const html=list.length?list.map(a=>`
+      <div class="item">
+        <div class="meta">
+          <div class="name">${String(a.hour).padStart(2,'0')}:${String(a.minute).padStart(2,'0')} · ${esc(a.label||'闹钟')}</div>
+          <div class="desc">${esc(a.repeat_text||'单次')} · ${a.enabled?'已开启':'已关闭'}</div>
+        </div>
+        <div class="row">
+          <button class="btn sm ${a.enabled?'green':'ghost'}" onclick="toggleAlarm(${a.id},${!a.enabled})">${a.enabled?'关闭':'开启'}</button>
+          <button class="btn sm danger" onclick="delAlarm(${a.id})">删除</button>
+        </div>
+      </div>`).join(''):'<div class="sub">暂无闹钟</div>';
+    if(q('alarmList')) q('alarmList').innerHTML=html;
+    if(q('alarmList2')) q('alarmList2').innerHTML=html;
+  }catch{}
+}
+async function addAlarm(){
+  const hour=Math.max(0,Math.min(23,+q('aHour').value||0)), minute=Math.max(0,Math.min(59,+q('aMin').value||0));
+  const label=q('aLabel').value.trim()||'闹钟';
+  try{
+    await api('/api/alarms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'upsert',hour,minute,label,enabled:true,repeat_mask:0})});
+    q('aLabel').value=''; toast('闹钟已保存'); loadAlarms(); refreshStatus();
+  }catch(e){toast('添加失败: '+e.message);}
+}
+async function toggleAlarm(id,enabled){
+  try{ await api('/api/alarms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'toggle',id,enabled})}); loadAlarms(); }
+  catch(e){toast('操作失败: '+e.message);}
+}
+async function delAlarm(id){
+  try{ await api('/api/alarms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delete',id})}); toast('闹钟已删除'); loadAlarms(); refreshStatus(); }
+  catch(e){toast('删除失败: '+e.message);}
+}
+function refreshAll(){ refreshStatus(); refreshMusic(); loadSdTracks(false); loadConfig(); loadAlarms(); loadWeather(); loadNotifications(); }
+refreshAll();
+setInterval(refreshStatus, 4000);
+</script>
+</body>
+</html>
+)HTML";
+
+} // namespace web

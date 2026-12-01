@@ -1,0 +1,90 @@
+diff --git a/managed_components/espressif__esp_codec_dev/device/es8389/es8389.c b/managed_components/espressif__esp_codec_dev/device/es8389/es8389.c
+--- a/managed_components/espressif__esp_codec_dev/device/es8389/es8389.c
++++ b/managed_components/espressif__esp_codec_dev/device/es8389/es8389.c
+@@ -160,7 +160,10 @@
+ {
+     int regval = 0;
+ 
+-    es8389_read_reg(codec, reg_addr, &regval);
++    int ret = es8389_read_reg(codec, reg_addr, &regval);
++    if (ret != ESP_CODEC_DEV_OK) {
++        return ret;
++    }
+     regval &= ~mask;
+     regval |= (val & mask);
+     return es8389_write_reg(codec, reg_addr, regval);
+@@ -332,7 +335,7 @@
+         }
+     }
+ 
+-    return ESP_CODEC_DEV_NOT_FOUND;
++    return -1;
+ }
+ 
+ static int es8389_suspend(audio_codec_es8389_t *codec)
+@@ -446,11 +449,20 @@
+     }
+ }
+ 
+-static int es8389_config_sample(audio_codec_es8389_t *codec, int sample_rate, int bits)
+-{
+-    int ret = ESP_CODEC_DEV_OK;
+-
+-    int mclk_fre = sample_rate * bits * (codec->no_dac_ref ? 2 : 4);
++static int es8389_config_sample(audio_codec_es8389_t *codec, const esp_codec_dev_sample_info_t *fs)
++{
++    int ret = ESP_CODEC_DEV_OK;
++    int sample_rate = fs->sample_rate;
++    int slots = codec->no_dac_ref ? 2 : 4;
++#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
++    // The reference is packed into RX data and does not add physical BCLK slots.
++    if (fs->channel != 2 || fs->bits_per_sample != 32) {
++        ESP_LOGE(TAG, "VoCat expects two 32-bit I2S slots");
++        return ESP_CODEC_DEV_NOT_SUPPORT;
++    }
++    slots = 2;
++#endif
++    int mclk_fre = sample_rate * fs->bits_per_sample * slots;
+     int rate = mclk_fre / sample_rate;
+ 
+     int coeff = get_coeff(mclk_fre, rate);
+@@ -480,6 +492,18 @@
+         ret |= es8389_write_reg(codec, 0x16, coeff_div[coeff].Reg0x16);
+         ret |= es8389_write_reg(codec, 0x18, coeff_div[coeff].Reg0x18);
+         ret |= es8389_write_reg(codec, 0x19, coeff_div[coeff].Reg0x19);
++#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
++        int reg05, reg06, reg07;
++        ret |= es8389_read_reg(codec, 0x05, &reg05);
++        ret |= es8389_read_reg(codec, 0x06, &reg06);
++        ret |= es8389_read_reg(codec, 0x07, &reg07);
++        if (ret || reg05 != coeff_div[coeff].Reg0x05 || reg06 != coeff_div[coeff].Reg0x06 ||
++                reg07 != coeff_div[coeff].Reg0x07) {
++            ESP_LOGE(TAG, "Clock register verification failed");
++            return ESP_CODEC_DEV_WRITE_FAIL;
++        }
++        ESP_LOGI(TAG, "BCLK target %d Hz, verified clock registers %02x/%02x/%02x", mclk_fre, reg05, reg06, reg07);
++#endif
+     }
+ 
+     return ret == 0 ? ESP_CODEC_DEV_OK : ESP_CODEC_DEV_WRITE_FAIL;
+@@ -651,12 +675,14 @@
+     }
+ 
+     if (!codec->use_mclk) {
+-        es8389_config_sample(codec, fs->sample_rate,fs->bits_per_sample);
+-    }
+-
+-    es8389_set_bits_per_sample(codec, fs->bits_per_sample);
+-    es8389_config_fmt(codec, ES_I2S_NORMAL);
+-    return ESP_CODEC_DEV_OK;
++        int ret = es8389_config_sample(codec, fs);
++        if (ret != ESP_CODEC_DEV_OK) {
++            return ret;
++        }
++    }
++
++    int ret = es8389_set_bits_per_sample(codec, fs->bits_per_sample);
++    return ret == ESP_CODEC_DEV_OK ? es8389_config_fmt(codec, ES_I2S_NORMAL) : ret;
+ }
+ 
+ static int es8389_enable(const audio_codec_if_t *h, bool enable)

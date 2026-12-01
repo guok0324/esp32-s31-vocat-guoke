@@ -1,0 +1,51 @@
+#pragma once
+
+#include <functional>
+#include <string>
+
+namespace watch_config {
+
+struct Config {
+    std::string music_api_url = "https://jkapi.com/api/music";
+    std::string music_api_key;      // Empty => fall back to compile-time WATCH_MUSIC_API_KEY
+    std::string music_platform = "wy";
+    std::string caiyun_api_token;   // Empty => fall back to compile-time WATCH_CAIYUN_API_TOKEN
+    int cam_quality = 65;           // 35..92
+    int cam_stream_fps = 15;        // 2..25
+    int cam_orientation = 1;        // 0=none, 1=mirror_x, 2=mirror_y, 3=180
+    bool cam_fullscreen = false;
+    bool web_stream_enabled = true; // Controls LAN Port 81 /stream availability
+    int ui_theme = 0;               // 0=Obsidian, 1=Nocturne, 2=Swiss
+};
+
+/** Load persisted config from NVS (safe to call from internal-SRAM task at startup). */
+void init();
+
+/** Get a thread-safe snapshot of the current runtime configuration. */
+Config get();
+
+/** Returns runtime music_api_key if non-empty, otherwise compile-time WATCH_MUSIC_API_KEY. */
+std::string effective_music_api_key();
+
+/** True if either runtime or compile-time music API key is configured. */
+bool has_music_api_key();
+
+/** Returns true if a runtime NVS override key is set (as opposed to compile-time default). */
+bool has_custom_music_api_key();
+
+/** Returns runtime caiyun_api_token if non-empty, otherwise compile-time WATCH_CAIYUN_API_TOKEN. */
+std::string effective_caiyun_token();
+bool has_caiyun_token();
+bool has_custom_caiyun_token();
+
+/**
+ * @brief Atomically mutate the runtime config, clamp valid ranges, apply live
+ *        camera settings, and persist to NVS via the internal-RAM BackendWorker
+ *        (safe to invoke from PSRAM-stack HTTP tasks!).
+ */
+bool update_and_save(const std::function<void(Config &)> &mutator);
+
+/** Run a flash/NVS closure on an internal-SRAM stack (safe to call from PSRAM-stack tasks). */
+bool run_on_internal_stack(const std::function<bool()> &fn);
+
+} // namespace watch_config

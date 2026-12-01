@@ -1,0 +1,5 @@
+board: esp32_s31_vocat
+chip: esp32s31
+version: 1.0.0
+description: "ESP32-S31 Vocat AI development board (360x360 round LCD, ES8389, SC101IOT)"
+manufacturer: "ESPRESSIF"

@@ -1,0 +1,258 @@
+diff --git a/managed_components/espressif__gmf_io/esp_gmf_io_http.c b/managed_components/espressif__gmf_io/esp_gmf_io_http.c
+index 973cea6..23f3336 100644
+--- a/managed_components/espressif__gmf_io/esp_gmf_io_http.c
++++ b/managed_components/espressif__gmf_io/esp_gmf_io_http.c
+@@ -127,12 +127,15 @@ static esp_gmf_err_t _http_open(esp_gmf_io_handle_t self)
+     http_io_cfg_t *http_io_cfg = (http_io_cfg_t *)OBJ_GET_CFG(http);
+     ESP_LOGI(TAG, "HTTP Open, URI = %s", uri);
+     if (http->client == NULL) {
++        size_t rx_buf_size = http_io_cfg->io_cfg.buffer_cfg.io_size > 0
++                                 ? http_io_cfg->io_cfg.buffer_cfg.io_size
++                                 : HTTP_STREAM_BUFFER_SIZE;
+         esp_http_client_config_t http_cfg = {
+             .url = uri,
+             .event_handler = _http_event_handle,
+             .user_data = self,
+             .timeout_ms = 30 * 1000,
+-            .buffer_size = HTTP_STREAM_BUFFER_SIZE,
++            .buffer_size = (int)rx_buf_size,
+             .buffer_size_tx = 1024,
+             .cert_pem = http_io_cfg->cert_pem,
+         };
+@@ -477,6 +480,7 @@ esp_gmf_err_t esp_gmf_io_http_init(http_io_cfg_t *config, esp_gmf_io_handle_t *i
+         .buffer_cfg = {
+             .io_size = config->io_cfg.buffer_cfg.io_size,
+             .buffer_size = config->io_cfg.buffer_cfg.buffer_size,
++            .read_filter = config->io_cfg.buffer_cfg.read_filter,
+         },
+         .enable_speed_monitor = config->io_cfg.enable_speed_monitor,
+     };
+diff --git a/managed_components/espressif__esp_audio_simple_player/src/audio_simple_player_pool.c b/managed_components/espressif__esp_audio_simple_player/src/audio_simple_player_pool.c
+index a54d5c1..a7645cd 100644
+--- a/managed_components/espressif__esp_audio_simple_player/src/audio_simple_player_pool.c
++++ b/managed_components/espressif__esp_audio_simple_player/src/audio_simple_player_pool.c
+@@ -6,13 +6,213 @@
+  */
+ 
+ #include <string.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#include "esp_timer.h"
+ #include "esp_log.h"
+ #include "esp_gmf_pool.h"
++#include "esp_gmf_io.h"
+ #include "esp_gmf_audio_dec.h"
+ #include "esp_audio_simple_player_private.h"
+ 
+ static const char *TAG = "ASP_POOL";
+ 
++#ifdef CONFIG_ESP_AUDIO_SIMPLE_PLAYER_HTTP_EN
++#define ASP_HTTP_RING_SIZE_BYTES       (240 * 1024)
++#define ASP_HTTP_IO_CHUNK_BYTES        (8 * 1024)
++#define ASP_HTTP_START_WATERMARK_BYTES (96 * 1024)
++#define ASP_HTTP_LOW_WATERMARK_BYTES   (16 * 1024)
++#define ASP_HTTP_RESUME_WATERMARK_BYTES (64 * 1024)
++#define ASP_HTTP_PREBUF_MAX_WAIT_MS    (6000)
++
++typedef struct {
++    bool active;
++    bool buffering;
++    uint32_t filled_bytes;
++    uint32_t capacity_bytes;
++    uint32_t target_bytes;
++    uint32_t underrun_count;
++    uint32_t speed_kbps;
++} esp_asp_http_buffer_stats_t;
++
++typedef struct {
++    esp_gmf_io_t *last_io;
++    bool primed;
++    bool rebuffering;
++    uint32_t underrun_count;
++    volatile bool active;
++    volatile bool buffering;
++    volatile uint32_t filled_bytes;
++    volatile uint32_t capacity_bytes;
++    volatile uint32_t target_bytes;
++    volatile uint32_t speed_kbps;
++} asp_http_buf_state_t;
++
++static asp_http_buf_state_t s_http_buf_state = {0};
++
++void esp_asp_http_buffer_get_stats(esp_asp_http_buffer_stats_t *out)
++{
++    if (!out) {
++        return;
++    }
++    out->active = s_http_buf_state.active;
++    out->buffering = s_http_buf_state.buffering;
++    out->filled_bytes = s_http_buf_state.filled_bytes;
++    out->capacity_bytes = s_http_buf_state.capacity_bytes;
++    out->target_bytes = s_http_buf_state.target_bytes;
++    out->underrun_count = s_http_buf_state.underrun_count;
++    out->speed_kbps = s_http_buf_state.speed_kbps;
++}
++
++static bool asp_http_producer_finished(esp_gmf_io_t *io)
++{
++    if (!io || io->_is_done || io->_is_abort) {
++        return true;
++    }
++    if (!io->task_hd) {
++        return true;
++    }
++    esp_gmf_event_state_t st = ESP_GMF_EVENT_STATE_NONE;
++    if (esp_gmf_task_get_state(io->task_hd, &st) == ESP_GMF_ERR_OK) {
++        if (st == ESP_GMF_EVENT_STATE_FINISHED || st == ESP_GMF_EVENT_STATE_STOPPED || st == ESP_GMF_EVENT_STATE_ERROR) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static esp_gmf_err_t asp_http_prebuffer_read_filter(esp_gmf_io_handle_t obj, void *payload, uint32_t wanted_size, int block_ticks)
++{
++    esp_gmf_io_t *io = (esp_gmf_io_t *)obj;
++    esp_gmf_payload_t *load = (esp_gmf_payload_t *)payload;
++
++    esp_gmf_info_file_t finfo = {0};
++    esp_gmf_io_get_info(obj, &finfo);
++
++    if (s_http_buf_state.last_io != io || finfo.pos == 0) {
++        s_http_buf_state.last_io = io;
++        s_http_buf_state.primed = false;
++        s_http_buf_state.rebuffering = false;
++        s_http_buf_state.underrun_count = 0;
++    }
++
++    uint32_t total_cap = io->io_cfg.buffer_cfg.buffer_size;
++    if (total_cap == 0) {
++        total_cap = ASP_HTTP_RING_SIZE_BYTES;
++    }
++    s_http_buf_state.active = true;
++    s_http_buf_state.capacity_bytes = total_cap;
++
++    uint32_t filled = 0;
++    esp_gmf_db_get_filled_size(io->data_bus, &filled);
++
++    uint64_t remaining = UINT64_MAX;
++    if (finfo.size > 0 && finfo.size > finfo.pos) {
++        remaining = finfo.size - finfo.pos;
++    } else if (finfo.size > 0) {
++        remaining = 0;
++    }
++
++    bool need_wait = false;
++    uint32_t target = 0;
++    if (!s_http_buf_state.primed) {
++        target = ASP_HTTP_START_WATERMARK_BYTES;
++        if (finfo.size > 0 && finfo.size < (uint64_t)target * 2ULL) {
++            target = (uint32_t)(finfo.size / 2ULL);
++        }
++        if (target > total_cap - ASP_HTTP_IO_CHUNK_BYTES) {
++            target = total_cap - ASP_HTTP_IO_CHUNK_BYTES;
++        }
++        if (target > wanted_size && filled < target && !asp_http_producer_finished(io)) {
++            need_wait = true;
++        }
++    } else if (filled < ASP_HTTP_LOW_WATERMARK_BYTES &&
++               remaining > ASP_HTTP_LOW_WATERMARK_BYTES &&
++               !asp_http_producer_finished(io)) {
++        if (!s_http_buf_state.rebuffering) {
++            s_http_buf_state.rebuffering = true;
++            s_http_buf_state.underrun_count++;
++            ESP_LOGW(TAG, "HTTP stream low watermark (%lu B), rebuffering...", (unsigned long)filled);
++        }
++        target = ASP_HTTP_RESUME_WATERMARK_BYTES;
++        if (remaining < target) {
++            target = (uint32_t)remaining;
++        }
++        if (target > total_cap - ASP_HTTP_IO_CHUNK_BYTES) {
++            target = total_cap - ASP_HTTP_IO_CHUNK_BYTES;
++        }
++        need_wait = (filled < target);
++    }
++
++    if (need_wait) {
++        s_http_buf_state.buffering = true;
++        s_http_buf_state.target_bytes = target;
++        int64_t start_us = esp_timer_get_time();
++        while (!asp_http_producer_finished(io)) {
++            esp_gmf_db_get_filled_size(io->data_bus, &filled);
++            s_http_buf_state.filled_bytes = filled;
++            esp_gmf_io_speed_stats_t spd = {0};
++            if (esp_gmf_io_get_speed_stats(obj, &spd) == ESP_GMF_ERR_OK) {
++                s_http_buf_state.speed_kbps = spd.current_speed_kbps ? spd.current_speed_kbps : spd.average_speed_kbps;
++            }
++            if (filled >= target) {
++                break;
++            }
++            if ((esp_timer_get_time() - start_us) >= (int64_t)ASP_HTTP_PREBUF_MAX_WAIT_MS * 1000LL) {
++                if (filled > 0) {
++                    ESP_LOGW(TAG, "HTTP prebuffer timeout with %lu/%lu B, starting playback",
++                             (unsigned long)filled, (unsigned long)target);
++                    break;
++                }
++                if ((esp_timer_get_time() - start_us) >= (int64_t)ASP_HTTP_PREBUF_MAX_WAIT_MS * 2000LL) {
++                    break;
++                }
++            }
++            vTaskDelay(pdMS_TO_TICKS(25));
++        }
++        s_http_buf_state.buffering = false;
++        s_http_buf_state.rebuffering = false;
++    }
++
++    if (io->_is_abort) {
++        s_http_buf_state.active = false;
++        s_http_buf_state.buffering = false;
++        load->valid_size = 0;
++        return ESP_GMF_IO_ABORT;
++    }
++
++    esp_gmf_err_io_t ret = esp_gmf_db_acquire_read(io->data_bus, &io->db_block, wanted_size, block_ticks);
++    if (ret != ESP_GMF_IO_OK) {
++        if (ret == ESP_GMF_IO_ABORT || ret == ESP_GMF_IO_FAIL) {
++            s_http_buf_state.active = false;
++            s_http_buf_state.buffering = false;
++        }
++        return ret;
++    }
++
++    s_http_buf_state.primed = true;
++    load->buf = io->db_block.buf;
++    load->buf_length = io->db_block.buf_length;
++    load->valid_size = io->db_block.valid_size;
++    load->is_done = io->db_block.is_last;
++
++    esp_gmf_db_get_filled_size(io->data_bus, &filled);
++    s_http_buf_state.filled_bytes = filled;
++    esp_gmf_io_speed_stats_t spd = {0};
++    if (esp_gmf_io_get_speed_stats(obj, &spd) == ESP_GMF_ERR_OK) {
++        s_http_buf_state.speed_kbps = spd.current_speed_kbps ? spd.current_speed_kbps : spd.average_speed_kbps;
++    }
++    if (load->is_done) {
++        s_http_buf_state.active = false;
++        s_http_buf_state.buffering = false;
++        s_http_buf_state.primed = false;
++    }
++    return ESP_GMF_IO_OK;
++}
++#endif  /* CONFIG_ESP_AUDIO_SIMPLE_PLAYER_HTTP_EN */
++
+ void asp_pool_register_io(esp_asp_handle_t handle)
+ {
+     esp_audio_simple_player_t *player = (esp_audio_simple_player_t *)handle;
+@@ -22,6 +222,10 @@ void asp_pool_register_io(esp_asp_handle_t handle)
+     esp_gmf_io_handle_t http = NULL;
+     http_cfg.dir = ESP_GMF_IO_DIR_READER;
+     http_cfg.event_handle = NULL;
++    http_cfg.io_cfg.buffer_cfg.io_size = ASP_HTTP_IO_CHUNK_BYTES;
++    http_cfg.io_cfg.buffer_cfg.buffer_size = ASP_HTTP_RING_SIZE_BYTES;
++    http_cfg.io_cfg.buffer_cfg.read_filter = asp_http_prebuffer_read_filter;
++    http_cfg.io_cfg.enable_speed_monitor = true;
+     esp_gmf_io_http_init(&http_cfg, &http);
+     esp_gmf_pool_register_io(player->pool, http, NULL);
+ #endif  /* CONFIG_ESP_AUDIO_SIMPLE_PLAYER_HTTP_EN */

@@ -1,0 +1,128 @@
+# See https://pre-commit.com for more information
+# See https://pre-commit.com/hooks.html for more hooks
+
+exclude: |
+  (?x)(
+    .*/assets/.*
+    | .*src/fonts/.*/.*
+    | .*py
+    | .*espressif__
+    | .*private_key.pem
+    | .*/boards/(?!.*sdkconfig\.defaults\.board$).*
+    | .*/squareline_project/.*
+    | .*/squareline_ui/.*
+    | .*.wasm
+    | .*.elf
+    | service/agent/brookesia_agent_coze/coze/.*
+    | service/agent/brookesia_agent_openai/openai/.*
+    | service/agent/brookesia_agent_xiaozhi/xiaozhi/.*
+    | docs/.*
+    | hal/brookesia_hal_boards/.*/.*
+    | runtime/brookesia_runtime_js/qjs_core/.*
+    | runtime/brookesia_runtime_js/quickjs-ng/.*
+    | service/emulation/brookesia_emulation_nes/src/nofrendo/.*
+  )
+repos:
+  - repo: https://github.com/igrr/astyle_py.git
+    rev: v1.0.5
+    hooks:
+      - id: astyle_py
+        args: ['--style=otbs', '--attach-namespaces', '--attach-classes', '--indent=spaces=4', '--convert-tabs', '--align-pointer=name', '--align-reference=name', '--keep-one-line-statements', '--pad-header', '--pad-oper']
+
+  - repo: https://github.com/espressif/check-copyright/
+    rev: v1.0.3
+    hooks:
+      - id: check-copyright
+        args: ['--config', 'check_copyright_config.yaml']
+
+  - repo: https://github.com/PyCQA/flake8
+    rev: 5.0.4
+    hooks:
+      - id: flake8
+        types: [python]
+        args: ['--config=.flake8', '--tee', '--benchmark']
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+        # note: whitespace exclusions use multiline regex, see https://pre-commit.com/#regular-expressions
+        # items are:
+        # 1 - some file extensions
+        # 2 - any file matching *test*/*expected* (for host tests, if possible use this naming pattern always)
+        # 3 - any file with known-warnings in the name
+        # 4 - any directory named 'testdata'
+        # 5 - protobuf auto-generated files
+        exclude: &whitespace_excludes |
+          (?x)^(
+            .+\.(md|rst|map|bin)|
+            .+test.*\/.*expected.*|
+            .+known-warnings.*|
+            .+\/testdata\/.+|
+            .*_pb2.py|
+            .*.pb-c.h|
+            .*.pb-c.c|
+            .*.yuv
+          )$
+      - id: end-of-file-fixer
+        exclude: *whitespace_excludes
+      - id: check-executables-have-shebangs
+      - id: check-shebang-scripts-are-executable
+      - id: mixed-line-ending
+        args: ['-f=lf']
+      - id: double-quote-string-fixer
+      - id: no-commit-to-branch
+        name: Do not use more than one slash in the branch name
+        args: ['--pattern', '^[^/]*/[^/]*/']
+      - id: no-commit-to-branch
+        name: Do not use uppercase letters in the branch name
+        args: ['--pattern', '^[^A-Z]*[A-Z]']
+  - repo: local
+    hooks:
+      - id: check-executables
+        name: Check File Permissions
+        entry: .gitlab/tools/check_executables.py --action executables
+        language: python
+        types: [executable]
+        exclude: '\.pre-commit/.+'
+      - id: check-executable-list
+        name: Validate executable-list.txt
+        entry: .gitlab/tools/check_executables.py --action list
+        language: python
+        pass_filenames: false
+        always_run: true
+      - id: check-forbidden-strings
+        name: Check for forbidden strings in sdkconfig files
+        entry: ./.gitlab/tools/check_forbidden_strings.py -s ./.gitlab/tools/forbidden_strings.txt -f
+        language: python
+        files: '(^|/)sdkconfig[^/]*$'
+      - id: check-p4-spiram-guard
+        name: P4 guardrails (ALWAYSINTERNAL=0, no PSRAM alloc in gui_interface)
+        entry: python ./.gitlab/tools/check_p4_spiram_guard.py --
+        language: python
+        files: '(^|/)sdkconfig[^/]*$|^gui/brookesia_gui_interface/(src|include|examples|test_apps)/.+\.(c|cc|cpp|cxx|h|hh|hpp)$'
+      - id: check-component-licenses
+        name: Check component license files
+        entry: python .gitlab/tools/check_component_licenses.py
+        language: python
+        pass_filenames: false
+        always_run: true
+      - id: check-public-header-hygiene
+        name: Check public header dependency hygiene
+        entry: python .gitlab/tools/check_public_header_hygiene.py
+        language: python
+        pass_filenames: false
+        always_run: true
+  - repo: https://github.com/espressif/conventional-precommit-linter
+    rev: v1.8.0
+    hooks:
+      - id: conventional-precommit-linter
+        stages: [commit-msg]
+        args:
+          - --subject-min-length=15
+          - --body-max-line-length=200
+  - repo: https://github.com/codespell-project/codespell
+    rev: v2.3.0
+    hooks:
+    - id: codespell
+      args: [-w]

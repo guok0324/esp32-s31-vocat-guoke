@@ -1,0 +1,139 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: CC0-1.0
+ */
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "lvgl.h"
+#include "brookesia/lib_utils/state_base.hpp"
+#include "brookesia/service_manager/event/registry.hpp"
+#include "common.hpp"
+
+class ScreenSettings : public esp_brookesia::lib_utils::StateBase {
+public:
+    ScreenSettings();
+    ~ScreenSettings();
+
+    bool owns_drag_at(const lv_point_t &point) const;
+
+    bool on_enter(const std::string &from_state, const std::string &action) override;
+    bool on_exit(const std::string &to_state, const std::string &action) override;
+
+    /* Dump the LVGL screen as base64 RGB565 over the console (debug aid). */
+    void dump_screenshot();
+
+    /* Back gesture landing on this page: step out of a sub page first.
+     * Returns true when the gesture was consumed (moved back to Page::Main),
+     * false when the page is already on Page::Main and the caller should leave
+     * the settings screen entirely. */
+    bool handle_back();
+
+    /* Plain flag read, safe from any thread: tells Display whether a back
+     * gesture should be swallowed by this page instead of leaving Settings. */
+    bool is_subpage_open() const;
+
+    /* Direct sub-page entry (e.g. long-pressing Bluetooth in Control Center):
+     * opens directly into Bluetooth and returns straight back to caller on back. */
+    void request_direct_bluetooth_page();
+
+private:
+    enum class Page {
+        Main,
+        Theme,
+        Wifi,
+        Bluetooth,
+        Sound,
+        Display,
+        About,
+    };
+
+    /* UI construction */
+    void build_ui();
+    void destroy_ui();
+    void apply_theme_styles();
+    void refresh_theme_cards();
+    lv_obj_t *create_page(lv_obj_t *parent);
+    lv_obj_t *create_group_title(lv_obj_t *parent, const char *text);
+    lv_obj_t *create_card(lv_obj_t *parent);
+    lv_obj_t *create_row(lv_obj_t *parent, const char *symbol, const char *text, uint32_t tint,
+                         lv_event_cb_t cb, void *user_data, lv_obj_t **value_label);
+    lv_obj_t *create_separator(lv_obj_t *parent);
+    lv_obj_t *create_sub_header(lv_obj_t *parent, const char *title);
+    lv_obj_t *create_slider_page(lv_obj_t *parent, const char *title, uint32_t tint, const char *symbol,
+                                 lv_obj_t **value_label, lv_obj_t **minus_btn, lv_obj_t **plus_btn);
+    void show_page(Page page);
+    void refresh_value_labels();
+    lv_timer_t *refresh_timer_ = nullptr;
+    void refresh_wifi_state();
+    void refresh_bluetooth_state();
+
+    /* Service plumbing */
+    bool init_wifi();
+    bool init_brightness();
+    bool init_volume();
+    bool init_bluetooth();
+    bool init_agent();
+    bool init_reset();
+    bool enter_process_brightness();
+    bool enter_process_volume();
+    bool enter_process_agent();
+    bool exit_process_agent();
+
+    bool is_backlight_available_ = false;
+    bool is_volume_available_ = false;
+    bool is_bluetooth_available_ = false;
+    int current_brightness_ = 75;
+    int current_volume_ = 70;
+
+    Page current_page_ = Page::Main;
+    Page pending_direct_page_ = Page::Main;
+    bool direct_return_mode_ = false;
+    std::string wifi_ssid_;
+    std::string bt_name_;
+    std::vector<std::string> agents_;
+    std::string target_agent_;
+
+    lv_obj_t *init_screen_ = nullptr;
+    lv_obj_t *root_ = nullptr;
+    lv_obj_t *page_main_ = nullptr;
+    lv_obj_t *page_theme_ = nullptr;
+    lv_obj_t *page_wifi_ = nullptr;
+    lv_obj_t *page_bluetooth_ = nullptr;
+    lv_obj_t *page_sound_ = nullptr;
+    lv_obj_t *page_display_ = nullptr;
+    lv_obj_t *page_about_ = nullptr;
+
+    lv_obj_t *label_theme_value_ = nullptr;
+    lv_obj_t *label_wifi_value_ = nullptr;
+    lv_obj_t *label_bt_value_ = nullptr;
+    lv_obj_t *label_sound_value_ = nullptr;
+    lv_obj_t *label_display_value_ = nullptr;
+    lv_obj_t *theme_cards_[3]{};
+    lv_obj_t *theme_checks_[3]{};
+    std::vector<lv_obj_t *> themed_pages_;
+    std::vector<lv_obj_t *> themed_rows_;
+    uint32_t theme_listener_ = 0;
+    lv_obj_t *label_sound_sub_value_ = nullptr;
+    lv_obj_t *label_display_sub_value_ = nullptr;
+    lv_obj_t *label_wifi_detail_ = nullptr;
+    lv_obj_t *label_bt_detail_ = nullptr;
+    lv_obj_t *label_bt_name_ = nullptr;
+    lv_obj_t *label_about_detail_ = nullptr;
+
+    lv_obj_t *btn_sound_minus_ = nullptr;
+    lv_obj_t *btn_sound_plus_ = nullptr;
+    lv_obj_t *btn_display_minus_ = nullptr;
+    lv_obj_t *btn_display_plus_ = nullptr;
+    lv_obj_t *sw_bluetooth_ = nullptr;
+    lv_obj_t *slider_sound_ = nullptr;
+    lv_obj_t *slider_display_ = nullptr;
+
+    esp_brookesia::service::EventRegistry::SignalConnection agent_general_event_connection_;
+    esp_brookesia::service::EventRegistry::SignalConnection brightness_changed_connection_;
+    esp_brookesia::service::EventRegistry::SignalConnection volume_changed_connection_;
+    std::vector<esp_brookesia::service::EventRegistry::SignalConnection> service_connections_;
+};

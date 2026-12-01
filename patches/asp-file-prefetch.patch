@@ -1,0 +1,56 @@
+diff --git a/managed_components/espressif__esp_audio_simple_player/src/audio_simple_player_pool.c b/managed_components/espressif__esp_audio_simple_player/src/audio_simple_player_pool.c
+--- a/managed_components/espressif__esp_audio_simple_player/src/audio_simple_player_pool.c
++++ b/managed_components/espressif__esp_audio_simple_player/src/audio_simple_player_pool.c
+@@ -213,6 +213,21 @@
+ }
+ #endif  /* CONFIG_ESP_AUDIO_SIMPLE_PLAYER_HTTP_EN */
+ 
++#ifdef CONFIG_ESP_AUDIO_SIMPLE_PLAYER_FILE_EN
++static esp_gmf_err_t asp_sd_file_get_score(esp_gmf_io_handle_t handle, const char *url, int *score)
++{
++    (void)handle;
++    *score = ESP_GMF_IO_SCORE_NONE;
++    if (url != NULL &&
++        (strncasecmp(url, "/sdcard/", 8) == 0 ||
++         strncasecmp(url, "file:///sdcard/", 15) == 0 ||
++         strncasecmp(url, "file://sdcard/", 14) == 0)) {
++        *score = ESP_GMF_IO_SCORE_PERFECT;
++    }
++    return ESP_GMF_ERR_OK;
++}
++#endif  /* CONFIG_ESP_AUDIO_SIMPLE_PLAYER_FILE_EN */
++
+ void asp_pool_register_io(esp_asp_handle_t handle)
+ {
+     esp_audio_simple_player_t *player = (esp_audio_simple_player_t *)handle;
+@@ -232,11 +247,30 @@
+ 
+ #ifdef CONFIG_ESP_AUDIO_SIMPLE_PLAYER_FILE_EN
+ #include "esp_gmf_io_file.h"
++    /* Default synchronous io_file handles LittleFS flash prompts (zero extra SRAM, flash-safe). */
+     file_io_cfg_t fs_cfg = FILE_IO_CFG_DEFAULT();
+     fs_cfg.dir = ESP_GMF_IO_DIR_READER;
+     esp_gmf_io_handle_t fs = NULL;
+     esp_gmf_io_file_init(&fs_cfg, &fs);
+     esp_gmf_pool_register_io(player->pool, fs, NULL);
++
++    /* Dedicated SD-only async prefetch io_file_sd: 128 KB PSRAM ringbuffer + 8 KB read chunks
++     * + 4 KB PSRAM-stack Core 0 reader task (0 B internal SRAM! SDMMC never touches SPI flash). */
++    file_io_cfg_t sd_cfg = FILE_IO_CFG_DEFAULT();
++    sd_cfg.dir = ESP_GMF_IO_DIR_READER;
++    sd_cfg.name = "io_file_sd";
++    sd_cfg.cache_size = 0;
++    sd_cfg.io_cfg.thread.stack = 4096;
++    sd_cfg.io_cfg.thread.prio = 10;
++    sd_cfg.io_cfg.thread.core = 0;
++    sd_cfg.io_cfg.thread.stack_in_ext = true;
++    sd_cfg.io_cfg.buffer_cfg.io_size = 8 * 1024;
++    sd_cfg.io_cfg.buffer_cfg.buffer_size = 128 * 1024;
++    esp_gmf_io_handle_t sd_fs = NULL;
++    if (esp_gmf_io_file_init(&sd_cfg, &sd_fs) == ESP_GMF_ERR_OK && sd_fs != NULL) {
++        ((esp_gmf_io_t *)sd_fs)->get_score = asp_sd_file_get_score;
++        esp_gmf_pool_register_io(player->pool, sd_fs, NULL);
++    }
+ #endif  /* CONFIG_ESP_AUDIO_SIMPLE_PLAYER_FILE_EN */
+ 
+ #ifdef CONFIG_ESP_AUDIO_SIMPLE_PLAYER_EMBED_FLASH_EN

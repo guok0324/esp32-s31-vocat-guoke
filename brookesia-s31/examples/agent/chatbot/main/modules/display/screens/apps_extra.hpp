@@ -1,0 +1,350 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: CC0-1.0
+ */
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "lvgl.h"
+#include "brookesia/lib_utils/state_base.hpp"
+#include "brookesia/service_manager/event/registry.hpp"
+#include "common.hpp"
+
+class ScreenMusic : public esp_brookesia::lib_utils::StateBase {
+public:
+    ScreenMusic();
+    ~ScreenMusic();
+
+    bool owns_drag_at(const lv_point_t &point) const;
+
+    bool on_enter(const std::string &from_state, const std::string &action) override;
+    bool on_exit(const std::string &to_state, const std::string &action) override;
+    bool is_subview_open() const { return view_ != View::Player || vol_popup_open_; }
+    void handle_back();
+
+private:
+    enum class Mode : uint8_t {
+        Watch = 0,     /* Unified Online + Local watch playback */
+        Bluetooth = 1, /* Shown only when Bluetooth A2DP is connected */
+    };
+
+    enum class View : uint8_t {
+        Player = 0,
+        HandwritingSearch = 1,
+        SearchResult = 2,
+        KeyboardFallback = 3,
+        LocalList = 4,
+    };
+
+    struct Track {
+        std::string track_id;
+        std::string title;
+        std::string url;
+        std::string source;
+    };
+
+    struct OnlineResult {
+        bool valid = false;
+        std::string track_id;
+        std::string name;
+        std::string artist;
+        std::string album;
+        std::string url;
+    };
+
+    using Stroke = std::vector<std::pair<int16_t, int16_t>>;
+
+    void build_ui();
+    void build_player_view();
+    void build_vol_overlay();
+    void build_handwriting_view();
+    void build_result_view();
+    void build_keyboard_view();
+    void build_local_list_view();
+    void destroy_ui();
+
+    void set_mode(Mode m, bool user_initiated = true);
+    void set_view(View v);
+    void set_vol_popup(bool open);
+    void scan_tracks();
+    void rebuild_local_list();
+    void refresh_bt_state();
+
+    /* Handwriting canvas helpers */
+    void ensure_hw_canvas();
+    void clear_hw_pad();
+    void draw_hw_line(int x0, int y0, int x1, int y1);
+    void schedule_hw_recognize();
+    void run_hw_recognize();
+    void apply_hw_candidates(const std::vector<std::string> &cands);
+    void append_query_text(const std::string &utf8);
+    void pop_query_utf8();
+
+    void play_current_local();
+    void play_online_result();
+    void start_online_search(const std::string &keyword);
+    void toggle_online_download();
+
+    void toggle_play_pause();
+    void stop_playback();
+    void step_track(int delta);
+    void set_volume_direct(int val, bool finished);
+    void sync_emote_music_banner();
+    void refresh_playback_status(bool state_changed = false);
+    void update_playback_progress();
+    void update_dl_badge();
+    void update_ui();
+    void update_search_ui();
+    void update_result_ui();
+
+    lv_obj_t *init_screen_ = nullptr;
+    lv_obj_t *root_ = nullptr;
+    lv_obj_t *panel_ = nullptr;
+
+    /* Sub-views */
+    lv_obj_t *player_view_ = nullptr;
+    lv_obj_t *hw_view_ = nullptr;
+    lv_obj_t *res_view_ = nullptr;
+    lv_obj_t *kb_view_ = nullptr;
+    lv_obj_t *local_view_ = nullptr;
+    lv_obj_t *vol_overlay_ = nullptr;
+
+    /* Top-right persistent download progress badge */
+    lv_obj_t *dl_badge_ = nullptr;
+    lv_obj_t *dl_badge_label_ = nullptr;
+
+    /* Player view widgets (minimalist Apple/Huawei Watch unified layout) */
+    lv_obj_t *hdr_title_ = nullptr;
+    lv_obj_t *seg_wrap_ = nullptr;
+    lv_obj_t *tab_watch_ = nullptr;
+    lv_obj_t *tab_bt_ = nullptr;
+    lv_obj_t *title_label_ = nullptr;
+    lv_obj_t *artist_label_ = nullptr;
+    lv_obj_t *progress_bar_ = nullptr;
+    lv_obj_t *elapsed_label_ = nullptr;
+    lv_obj_t *duration_label_ = nullptr;
+    lv_obj_t *play_btn_ = nullptr;
+    lv_obj_t *play_btn_label_ = nullptr;
+    lv_obj_t *vol_btn_label_ = nullptr;
+    lv_obj_t *act1_btn_ = nullptr;
+    lv_obj_t *act1_label_ = nullptr;
+    lv_obj_t *act2_btn_ = nullptr;
+    lv_obj_t *act2_label_ = nullptr;
+
+    /* Volume popup overlay widgets */
+    lv_obj_t *vol_slider_ = nullptr;
+    lv_obj_t *vol_popup_label_ = nullptr;
+    bool vol_popup_open_ = false;
+    int64_t last_volume_update_us_ = 0;
+
+    /* Handwriting search view widgets */
+    lv_obj_t *hw_query_label_ = nullptr;
+    lv_obj_t *hw_cand_btns_[5]{};
+    lv_obj_t *hw_cand_labels_[5]{};
+    lv_obj_t *hw_hint_label_ = nullptr;
+    lv_obj_t *hw_pad_img_ = nullptr;
+    uint16_t *hw_buf_ = nullptr;
+    lv_image_dsc_t hw_dsc_{};
+    lv_timer_t *hw_recog_timer_ = nullptr;
+    std::vector<Stroke> hw_strokes_;
+    int16_t hw_last_x_ = -1;
+    int16_t hw_last_y_ = -1;
+    bool hw_pen_down_ = false;
+    bool hw_auto_commit_pending_ = false;
+    std::string hw_candidates_[5];
+    std::atomic<bool> hw_recognizing_{false};
+
+    /* Search result view widgets */
+    lv_obj_t *res_title_label_ = nullptr;
+    lv_obj_t *res_artist_label_ = nullptr;
+    lv_obj_t *res_status_label_ = nullptr;
+    lv_obj_t *res_play_btn_ = nullptr;
+    lv_obj_t *res_dl_btn_ = nullptr;
+    lv_obj_t *res_dl_label_ = nullptr;
+
+    /* Keyboard fallback view widgets */
+    lv_obj_t *kb_ta_ = nullptr;
+    lv_obj_t *kb_widget_ = nullptr;
+
+    /* Local playlist view widgets */
+    lv_obj_t *local_list_ = nullptr;
+    lv_obj_t *local_count_label_ = nullptr;
+
+    lv_timer_t *anim_timer_ = nullptr;
+
+    Mode mode_ = Mode::Watch;
+    View view_ = View::Player;
+    bool playing_is_online_ = false;
+    bool playback_uses_network_ = false;
+    bool buffering_ = false;
+    int buffer_percent_ = 0;
+    int64_t dl_done_ts_us_ = 0;
+
+    std::vector<Track> tracks_;
+    int current_idx_ = 0;
+    int play_state_ = 0; /* 0: Idle, 1: Playing, 2: Paused */
+    int volume_ = 60;
+    uint32_t elapsed_ms_ = 0;
+    int64_t bt_position_time_us_ = 0;
+    int64_t bt_position_query_us_ = 0;
+    int64_t bt_elapsed_tick_us_ = 0;
+    void sync_bt_position(uint32_t position_ms, int64_t time_us, bool reset);
+    uint32_t local_elapsed_ms_ = 0;
+    uint32_t local_duration_ms_ = 0;
+    bool progress_dragging_ = false;
+    int64_t seek_guard_until_us_ = 0;
+    std::string playback_url_;
+    std::string requested_online_url_;
+    uint32_t bt_duration_ms_ = 0;
+
+    bool bt_connected_ = false;
+    bool bt_playing_ = false;
+    std::string bt_peer_;
+    std::string bt_title_;
+    std::string bt_artist_;
+    std::string bt_album_;
+
+    /* Online music state */
+    std::string search_query_;
+    std::string search_status_;
+    OnlineResult search_result_{};
+    OnlineResult online_playing_{};
+    std::atomic<bool> searching_{false};
+    uint32_t search_request_id_ = 0;
+    std::shared_ptr<std::atomic<uint32_t>> track_scan_request_ = std::make_shared<std::atomic<uint32_t>>(0);
+    bool last_dl_done_seen_ = false;
+
+    std::atomic<bool> is_active_{false};
+
+    esp_brookesia::service::EventRegistry::SignalConnection play_state_conn_;
+    esp_brookesia::service::EventRegistry::SignalConnection vol_conn_;
+    esp_brookesia::service::EventRegistry::SignalConnection bt_state_conn_;
+};
+
+class ScreenTimer : public esp_brookesia::lib_utils::StateBase {
+public:
+    ScreenTimer();
+    ~ScreenTimer();
+
+    bool on_enter(const std::string &from_state, const std::string &action) override;
+    bool on_exit(const std::string &to_state, const std::string &action) override;
+
+    struct TimerSnapshot {
+        bool is_countdown = false;
+        bool running = false;
+        bool finished = false;
+        uint64_t remaining_ms = 0;
+        uint64_t target_ms = 0;
+    };
+    TimerSnapshot snapshot() const;
+
+private:
+    void build_ui();
+    void destroy_ui();
+    void tick();
+    void toggle_running();
+    void schedule_alarm();
+    void cancel_alarm();
+    void update_ui(bool update_controls = true);
+    void set_mode(bool countdown);
+    void cycle_preset();
+
+    lv_obj_t *init_screen_ = nullptr;
+    lv_obj_t *root_ = nullptr;
+    lv_obj_t *panel_ = nullptr;
+    lv_obj_t *arc_ = nullptr;
+    lv_obj_t *tab_sw_ = nullptr;
+    lv_obj_t *tab_cd_ = nullptr;
+    lv_obj_t *time_label_ = nullptr;
+    lv_obj_t *sub_label_ = nullptr;
+    lv_obj_t *preset_btn_ = nullptr;
+    lv_obj_t *preset_label_ = nullptr;
+    lv_obj_t *start_btn_ = nullptr;
+    lv_obj_t *start_label_ = nullptr;
+    lv_timer_t *timer_ = nullptr;
+
+    bool is_countdown_ = false;
+    bool is_running_ = false;
+    bool finished_ = false;
+    int preset_idx_ = 1; /* 1: 3 min */
+    uint64_t elapsed_ms_ = 0;
+    uint64_t target_ms_ = 180000;
+    int64_t last_tick_us_ = 0;
+    uint64_t alarm_task_id_ = 0;
+    std::shared_ptr<uint32_t> alarm_generation_ = std::make_shared<uint32_t>(0);
+    std::atomic<bool> is_active_{false};
+};
+
+class ScreenGame : public esp_brookesia::lib_utils::StateBase {
+public:
+    ScreenGame();
+    ~ScreenGame();
+
+    bool on_enter(const std::string &from_state, const std::string &action) override;
+    bool on_exit(const std::string &to_state, const std::string &action) override;
+
+    /* dir: 0=Left, 1=Right, 2=Up, 3=Down */
+    void move_dir(int dir);
+
+private:
+    void build_ui();
+    void destroy_ui();
+    void reset_game();
+    void spawn_tile();
+    bool slide_board(int dir);
+    bool can_move() const;
+    void render_board();
+
+    lv_obj_t *init_screen_ = nullptr;
+    lv_obj_t *root_ = nullptr;
+    lv_obj_t *panel_ = nullptr;
+    lv_obj_t *score_label_ = nullptr;
+    lv_obj_t *status_label_ = nullptr;
+    lv_obj_t *cells_[4][4]{};
+    lv_obj_t *cell_labels_[4][4]{};
+
+    int board_[4][4]{};
+    int rendered_board_[4][4]{};
+    int score_ = 0;
+    int rendered_score_ = -1;
+    bool game_over_ = false;
+    int rendered_game_over_ = -1;
+    std::atomic<bool> is_active_{false};
+};
+
+class ScreenAbout : public esp_brookesia::lib_utils::StateBase {
+public:
+    ScreenAbout();
+    ~ScreenAbout();
+
+    bool on_enter(const std::string &from_state, const std::string &action) override;
+    bool on_exit(const std::string &to_state, const std::string &action) override;
+
+private:
+    void build_ui();
+    void destroy_ui();
+    void apply_theme_styles();
+    void refresh_telemetry();
+
+    lv_obj_t *init_screen_ = nullptr;
+    lv_obj_t *root_ = nullptr;
+    lv_obj_t *panel_ = nullptr;
+    lv_obj_t *back_btn_ = nullptr;
+    lv_obj_t *title_label_ = nullptr;
+    lv_obj_t *psram_arc_ = nullptr;
+    lv_obj_t *sram_arc_ = nullptr;
+    lv_obj_t *center_label_ = nullptr;
+    lv_obj_t *chip_label_ = nullptr;
+    lv_obj_t *info_card_ = nullptr;
+    lv_obj_t *sys_label_ = nullptr;
+    lv_timer_t *timer_ = nullptr;
+    uint32_t theme_listener_ = 0;
+    std::atomic<bool> is_active_{false};
+};

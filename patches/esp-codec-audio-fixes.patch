@@ -1,0 +1,150 @@
+diff --git a/managed_components/espressif__esp_codec_dev/esp_codec_dev.c b/managed_components/espressif__esp_codec_dev/esp_codec_dev.c
+--- a/managed_components/espressif__esp_codec_dev/esp_codec_dev.c
++++ b/managed_components/espressif__esp_codec_dev/esp_codec_dev.c
+@@ -317,16 +317,20 @@
+         return ret;
+     }
+     const audio_codec_if_t *codec = dev->codec_if;
+     float db_value = _get_vol_db(&dev->vol_curve, volume);
+-    dev->volume = volume;
+     // Prefer to use software volume setting
+     if (dev->sw_vol) {
+         dev->sw_vol->set_vol(dev->sw_vol, db_value);
++        dev->volume = volume;
+         return ESP_CODEC_DEV_OK;
+     }
+     if (codec && codec->set_vol) {
+-        codec->set_vol(codec, db_value);
++        ret = codec->set_vol(codec, db_value);
++        if (ret != ESP_CODEC_DEV_OK) {
++            return ret;
++        }
++        dev->volume = volume;
+         return ESP_CODEC_DEV_OK;
+     }
+     return ESP_CODEC_DEV_NOT_SUPPORT;
+ }
+diff --git a/managed_components/espressif__esp_codec_dev/platform/audio_codec_data_i2s.c b/managed_components/espressif__esp_codec_dev/platform/audio_codec_data_i2s.c
+--- a/managed_components/espressif__esp_codec_dev/platform/audio_codec_data_i2s.c
++++ b/managed_components/espressif__esp_codec_dev/platform/audio_codec_data_i2s.c
+@@ -89,17 +89,19 @@
+         esp_codec_dev_mutex_destroy(mutex);
+     }
+ }
+ 
+-static void _i2s_lock(i2s_data_t *i2s_data, const char *func)
++static bool _i2s_lock(i2s_data_t *i2s_data, const char *func)
+ {
+     esp_codec_dev_mutex_handle_t mutex = get_mutex(i2s_data);
+     if (mutex) {
+         int ret = esp_codec_dev_mutex_lock(mutex, DEFAULT_WAIT_TIMEOUT);
+         if (ret != ESP_CODEC_DEV_OK) {
+             ESP_LOGE(TAG, "Lock failed in %s", func);
+-        }
+-    }
++            return false;
++        }
++    }
++    return true;
+ }
+ 
+ static void _i2s_unlock(i2s_data_t *i2s_data)
+ {
+@@ -561,9 +563,11 @@
+     if (i2s_data->is_open == false) {
+         return ESP_CODEC_DEV_WRONG_STATE;
+     }
+     int ret = ESP_CODEC_DEV_OK;
+-    _i2s_lock(i2s_data, __func__);
++    if (!_i2s_lock(i2s_data, __func__)) {
++        return ESP_CODEC_DEV_DRV_ERR;
++    }
+     if (dev_type == ESP_CODEC_DEV_TYPE_IN_OUT) {
+         ret = _i2s_drv_enable(i2s_data, true, enable);
+         ret = _i2s_drv_enable(i2s_data, false, enable);
+     } else {
+@@ -644,9 +648,11 @@
+         return ESP_CODEC_DEV_NOT_SUPPORT;
+     }
+ #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+     int ret;
+-    _i2s_lock(i2s_data, __func__);
++    if (!_i2s_lock(i2s_data, __func__)) {
++        return ESP_CODEC_DEV_DRV_ERR;
++    }
+     // disable internally
+     if (dev_type & ESP_CODEC_DEV_TYPE_OUT) {
+         _i2s_drv_enable(i2s_data, true, false);
+     }
+@@ -725,23 +731,37 @@
+     }
+     if (i2s_data->is_open == false) {
+         return ESP_CODEC_DEV_WRONG_STATE;
+     }
++    if (size <= 0) {
++        return ESP_CODEC_DEV_INVALID_ARG;
++    }
++    if (!_i2s_lock(i2s_data, __func__)) {
++        return ESP_CODEC_DEV_DRV_ERR;
++    }
+     size_t bytes_written = 0;
++    int ret = ESP_CODEC_DEV_OK;
+ #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+     i2s_chan_handle_t tx_chan = (i2s_chan_handle_t) i2s_data->out_handle;
+     if (tx_chan == NULL) {
++        _i2s_unlock(i2s_data);
+         return ESP_CODEC_DEV_DRV_ERR;
+     }
+     if (i2s_data->out_reconfig) {
+-        esp_codec_dev_sleep(10);
+-        return ESP_CODEC_DEV_OK;
+-    }
+-    int ret = i2s_channel_write(tx_chan, data, size, &bytes_written, DEFAULT_WAIT_TIMEOUT);
++        _i2s_unlock(i2s_data);
++        ESP_LOGW(TAG, "Reject I2S TX write while channel is reconfiguring");
++        return ESP_CODEC_DEV_DRV_ERR;
++    }
++    ret = i2s_channel_write(tx_chan, data, size, &bytes_written, DEFAULT_WAIT_TIMEOUT);
+ #else
+-    int ret = i2s_write(i2s_data->port, data, size, &bytes_written, portMAX_DELAY);
++    ret = i2s_write(i2s_data->port, data, size, &bytes_written, pdMS_TO_TICKS(DEFAULT_WAIT_TIMEOUT));
+ #endif
+-    return ret == 0 ? ESP_CODEC_DEV_OK : ESP_CODEC_DEV_DRV_ERR;
++    _i2s_unlock(i2s_data);
++    if (ret != 0 || bytes_written != (size_t) size) {
++        ESP_LOGE(TAG, "I2S TX wrote %u of %d bytes (driver status %d)", (unsigned) bytes_written, size, ret);
++        return ESP_CODEC_DEV_DRV_ERR;
++    }
++    return ESP_CODEC_DEV_OK;
+ }
+ 
+ static int _i2s_data_close(const audio_codec_data_if_t *h)
+ {
+diff --git a/managed_components/espressif__esp_board_manager/devices/dev_audio_codec/dev_audio_codec.c b/managed_components/espressif__esp_board_manager/devices/dev_audio_codec/dev_audio_codec.c
+--- a/managed_components/espressif__esp_board_manager/devices/dev_audio_codec/dev_audio_codec.c
++++ b/managed_components/espressif__esp_board_manager/devices/dev_audio_codec/dev_audio_codec.c
+@@ -581,9 +581,11 @@
+             ESP_LOGI(TAG, "Using internal chip input-only, codec_if is NULL");
+         }
+     }
+ 
+-    if (codec_cfg->pa_cfg.name != NULL && codec_cfg->pa_cfg.name[0] != '\0') {
++    // ES8389 configures its PA pin through the codec GPIO interface.
++    if (strcmp(codec_cfg->chip, "es8389") != 0 &&
++        codec_cfg->pa_cfg.name != NULL && codec_cfg->pa_cfg.name[0] != '\0') {
+         void *gpio_handle = NULL;
+         esp_err_t ret = esp_board_periph_ref_handle(codec_cfg->pa_cfg.name, &gpio_handle);
+         if (ret != ESP_OK) {
+             ESP_LOGE(TAG, "Failed to ref gpio peripheral %s, err:%s", codec_cfg->pa_cfg.name, esp_err_to_name(ret));
+@@ -770,9 +772,10 @@
+         if (strcmp(cfg->chip, "internal") != 0 &&
+             cfg->i2c_cfg.name != NULL && cfg->i2c_cfg.name[0] != '\0') {
+             esp_board_periph_unref_handle(cfg->i2c_cfg.name);
+         }
+-        if (cfg->pa_cfg.name != NULL && cfg->pa_cfg.name[0] != '\0') {
++        if (strcmp(cfg->chip, "es8389") != 0 &&
++            cfg->pa_cfg.name != NULL && cfg->pa_cfg.name[0] != '\0') {
+             esp_board_periph_unref_handle(cfg->pa_cfg.name);
+         }
+     }
+ 

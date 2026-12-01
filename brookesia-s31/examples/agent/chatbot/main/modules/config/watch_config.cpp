@@ -1,0 +1,281 @@
+#include "modules/config/watch_config.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <memory>
+#include <mutex>
+#include <new>
+
+#include "esp_log.h"
+#include "esp_memory_utils.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "modules/camera_capture.hpp"
+
+namespace watch_config {
+namespace {
+
+constexpr const char *TAG = "WatchConfig";
+constexpr const char *kNvsNamespace = "watch_cfg";
+
+std::mutex s_mu;
+Config s_cfg;
+bool s_loaded = false;
+
+std::string trim_copy(const std::string &in)
+{
+    size_t b = 0;
+    while (b < in.size() && std::isspace(static_cast<unsigned char>(in[b]))) ++b;
+    size_t e = in.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(in[e - 1]))) --e;
+    return in.substr(b, e - b);
+}
+
+void sanitize(Config &c)
+{
+    c.music_api_url = trim_copy(c.music_api_url);
+    if (c.music_api_url.empty() ||
+        (!c.music_api_url.starts_with("http://") && !c.music_api_url.starts_with("https://")) ||
+        c.music_api_url.size() > 192) {
+        c.music_api_url = "https://jkapi.com/api/music";
+    }
+    c.music_api_key = trim_copy(c.music_api_key);
+    if (c.music_api_key.size() > 128) {
+        c.music_api_key.resize(128);
+    }
+    c.music_platform = trim_copy(c.music_platform);
+    if (c.music_platform.empty() || c.music_platform.size() > 16) {
+        c.music_platform = "wy";
+    }
+    c.caiyun_api_token = trim_copy(c.caiyun_api_token);
+    if (c.caiyun_api_token.size() > 96) {
+        c.caiyun_api_token.resize(96);
+    }
+    c.cam_quality = std::clamp(c.cam_quality, 35, 92);
+    c.cam_stream_fps = std::clamp(c.cam_stream_fps, 2, 25);
+    c.cam_orientation = c.cam_orientation & 3;
+    c.ui_theme = std::clamp(c.ui_theme, 0, 2);
+}
+
+std::string read_nvs_str(nvs_handle_t h, const char *key, const std::string &fallback)
+{
+    size_t len = 0;
+    if (nvs_get_str(h, key, nullptr, &len) != ESP_OK || len == 0 || len > 256) {
+        return fallback;
+    }
+    std::string out(len, '\0');
+    if (nvs_get_str(h, key, out.data(), &len) != ESP_OK) {
+        return fallback;
+    }
+    while (!out.empty() && out.back() == '\0') {
+        out.pop_back();
+    }
+    return out;
+}
+
+bool write_to_nvs_on_internal_stack(const Config &snapshot)
+{
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "nvs_open(RW) failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    bool ok = true;
+    ok &= (nvs_set_str(h, "m_url", snapshot.music_api_url.c_str()) == ESP_OK);
+    ok &= (nvs_set_str(h, "m_key", snapshot.music_api_key.c_str()) == ESP_OK);
+    ok &= (nvs_set_str(h, "m_plat", snapshot.music_platform.c_str()) == ESP_OK);
+    ok &= (nvs_set_str(h, "cy_tok", snapshot.caiyun_api_token.c_str()) == ESP_OK);
+    ok &= (nvs_set_i32(h, "cam_q", snapshot.cam_quality) == ESP_OK);
+    ok &= (nvs_set_i32(h, "cam_fps", snapshot.cam_stream_fps) == ESP_OK);
+    ok &= (nvs_set_i32(h, "cam_ori", snapshot.cam_orientation) == ESP_OK);
+    ok &= (nvs_set_u8(h, "cam_fs", snapshot.cam_fullscreen ? 1 : 0) == ESP_OK);
+    ok &= (nvs_set_u8(h, "web_cam", snapshot.web_stream_enabled ? 1 : 0) == ESP_OK);
+    ok &= (nvs_set_i32(h, "ui_thm", snapshot.ui_theme) == ESP_OK);
+    if (ok) {
+        err = nvs_commit(h);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "nvs_commit failed: %s", esp_err_to_name(err));
+            ok = false;
+        }
+    }
+    nvs_close(h);
+    return ok;
+}
+
+void apply_live_settings(const Config &c)
+{
+    camera_capture::set_orientation(c.cam_orientation);
+    camera_capture::set_fullscreen_crop(c.cam_fullscreen);
+}
+
+/* ESP32-S31 rule (CONFIG_SPIRAM_XIP_FROM_PSRAM=n): BOTH NVS reads (string/blob flash reads)
+ * and NVS writes disable SPI cache and assert esp_task_stack_is_sane_cache_disabled().
+ * If the caller already runs on an internal-SRAM stack (0x2fxxxxxx), run inline; otherwise
+ * run on a short-lived 3.5 KB internal-SRAM stack task (0 B idle SRAM cost). */
+bool run_on_internal_stack_impl(const std::function<bool()> &fn)
+{
+    int stack_probe = 0;
+    if (esp_ptr_internal(&stack_probe)) {
+        return fn();
+    }
+
+    struct Job {
+        std::function<bool()> fn;
+        SemaphoreHandle_t done = nullptr;
+        bool ok = false;
+        ~Job()
+        {
+            if (done != nullptr) {
+                vSemaphoreDelete(done);
+            }
+        }
+    };
+    auto job = std::make_shared<Job>();
+    job->fn = fn;
+    job->done = xSemaphoreCreateBinary();
+    if (job->done == nullptr) {
+        return false;
+    }
+
+    auto *arg_holder = new (std::nothrow) std::shared_ptr<Job>(job);
+    if (arg_holder == nullptr) {
+        return false;
+    }
+
+    auto task_fn = [](void *arg) {
+        auto *holder = static_cast<std::shared_ptr<Job> *>(arg);
+        auto j = *holder;
+        delete holder;
+        j->ok = j->fn();
+        xSemaphoreGive(j->done);
+        vTaskDelete(nullptr);
+    };
+
+    const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
+        task_fn, "nvs_io", 3584, arg_holder, 5, nullptr, 0,
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+    bool ok = false;
+    if (created == pdPASS) {
+        if (xSemaphoreTake(job->done, pdMS_TO_TICKS(4000)) == pdTRUE) {
+            ok = job->ok;
+        } else {
+            ESP_LOGW(TAG, "Timed out waiting for internal-SRAM nvs_io task");
+        }
+    } else {
+        delete arg_holder;
+        ESP_LOGE(TAG, "Failed to allocate internal-SRAM stack for nvs_io");
+    }
+    return ok;
+}
+
+} // namespace
+
+bool run_on_internal_stack(const std::function<bool()> &fn)
+{
+    return run_on_internal_stack_impl(fn);
+}
+
+void init()
+{
+    Config loaded;
+    run_on_internal_stack([&loaded]() -> bool {
+        esp_err_t err = nvs_flash_init();
+        if (err != ESP_OK && err != ESP_ERR_NVS_NO_FREE_PAGES && err != ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            ESP_LOGW(TAG, "nvs_flash_init returned %s", esp_err_to_name(err));
+        }
+
+        nvs_handle_t h = 0;
+        if (nvs_open(kNvsNamespace, NVS_READONLY, &h) == ESP_OK) {
+            loaded.music_api_url = read_nvs_str(h, "m_url", loaded.music_api_url);
+            loaded.music_api_key = read_nvs_str(h, "m_key", loaded.music_api_key);
+            loaded.music_platform = read_nvs_str(h, "m_plat", loaded.music_platform);
+            loaded.caiyun_api_token = read_nvs_str(h, "cy_tok", loaded.caiyun_api_token);
+            int32_t iv = 0;
+            if (nvs_get_i32(h, "cam_q", &iv) == ESP_OK) loaded.cam_quality = iv;
+            if (nvs_get_i32(h, "cam_fps", &iv) == ESP_OK) loaded.cam_stream_fps = iv;
+            if (nvs_get_i32(h, "cam_ori", &iv) == ESP_OK) loaded.cam_orientation = iv;
+            if (nvs_get_i32(h, "ui_thm", &iv) == ESP_OK) loaded.ui_theme = iv;
+            uint8_t uv = 0;
+            if (nvs_get_u8(h, "cam_fs", &uv) == ESP_OK) loaded.cam_fullscreen = (uv != 0);
+            if (nvs_get_u8(h, "web_cam", &uv) == ESP_OK) loaded.web_stream_enabled = (uv != 0);
+            nvs_close(h);
+        }
+        return true;
+    });
+
+    sanitize(loaded);
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_cfg = loaded;
+        s_loaded = true;
+    }
+    apply_live_settings(loaded);
+    ESP_LOGI(TAG, "loaded: api_url=%s plat=%s custom_key=%s cam_q=%d cam_fps=%d ori=%d fs=%d web_cam=%d",
+             loaded.music_api_url.c_str(), loaded.music_platform.c_str(),
+             loaded.music_api_key.empty() ? "no" : "yes",
+             loaded.cam_quality, loaded.cam_stream_fps, loaded.cam_orientation,
+             loaded.cam_fullscreen ? 1 : 0, loaded.web_stream_enabled ? 1 : 0);
+}
+
+Config get()
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    return s_cfg;
+}
+
+std::string effective_music_api_key()
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    return s_cfg.music_api_key;
+}
+
+bool has_music_api_key()
+{
+    return !effective_music_api_key().empty();
+}
+
+bool has_custom_music_api_key()
+{
+    return has_music_api_key();
+}
+
+std::string effective_caiyun_token()
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    return s_cfg.caiyun_api_token;
+}
+
+bool has_caiyun_token()
+{
+    return !effective_caiyun_token().empty();
+}
+
+bool has_custom_caiyun_token()
+{
+    return has_caiyun_token();
+}
+
+bool update_and_save(const std::function<void(Config &)> &mutator)
+{
+    Config snapshot;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (mutator) {
+            mutator(s_cfg);
+        }
+        sanitize(s_cfg);
+        snapshot = s_cfg;
+    }
+    apply_live_settings(snapshot);
+    return run_on_internal_stack([&snapshot]() -> bool {
+        return write_to_nvs_on_internal_stack(snapshot);
+    });
+}
+
+} // namespace watch_config

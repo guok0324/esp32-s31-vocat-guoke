@@ -1,0 +1,814 @@
+############
+# Patterns #
+############
+
+# build system, if changed, build all apps
+.patterns-build_system:
+  - ""
+  # - ".gitlab-ci.yml"
+  # - ".gitlab/**/*"
+  # - "conftest.py"
+  # - "pytest.ini"
+
+# Shared build inputs for both system examples. Keep these scoped so a system
+# matrix change does not schedule every unrelated example and test app.
+.patterns-build_system_examples:
+  - ".build-rules.yml"
+  - ".gitlab-ci.yml"
+  - ".gitlab/ci/builds/project_common.yml"
+  - ".gitlab/ci/builds/project_examples.yml"
+  - ".gitlab/ci/rules/examples.yml"
+  - ".gitlab/ci/rules/patterns.yml"
+  - ".gitlab/tools/build_apps.py"
+  - "examples/system/common.cmake"
+  - "examples/system/common/**/*"
+
+##############
+# if anchors #
+##############
+.patterns-if-protected:
+  if: '($CI_COMMIT_REF_NAME == "master" || $CI_COMMIT_BRANCH =~ /^release\/v/ || $CI_COMMIT_TAG =~ /^v\d+\.\d+(\.\d+)?($|-)/)'
+
+.patterns-if-dev-push:
+  if: '$CI_COMMIT_REF_NAME != "master" && $CI_COMMIT_BRANCH !~ /^release\/v/ && $CI_COMMIT_TAG !~ /^v\d+\.\d+(\.\d+)?($|-)/ && ($CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "merge_request_event")'
+
+.patterns-if-trigger-job:
+  if: '$BOT_DYNAMIC_TEST_JOBS && $BOT_DYNAMIC_TEST_JOBS =~ $CI_JOB_NAME'
+
+.patterns-if-label-build:
+  if: '$BOT_LABEL_BUILD || $CI_MERGE_REQUEST_LABELS =~ /^(?:[^,\n\r]+,)*build(?:,[^,\n\r]+)*$/i'
+
+.patterns-if-label-build_docs:
+  if: '$BOT_LABEL_BUILD_DOCS || $CI_MERGE_REQUEST_LABELS =~ /^(?:[^,\n\r]+,)*build_docs(?:,[^,\n\r]+)*$/i'
+
+.patterns-if-label-target_test:
+  if: '$BOT_LABEL_TARGET_TEST || $CI_MERGE_REQUEST_LABELS =~ /^(?:[^,\n\r]+,)*target_test(?:,[^,\n\r]+)*$/i'
+
+.patterns-if-label-pre_check:
+  if: '$BOT_LABEL_PRE_CHECK || $CI_MERGE_REQUEST_LABELS =~ /^(?:[^,\n\r]+,)*pre_check(?:,[^,\n\r]+)*$/i'
+
+.if_label-deploy:
+  if: '$BOT_LABEL_DEPLOY || $CI_MERGE_REQUEST_LABELS =~ /^(?:[^,\n\r]+,)*deploy(?:,[^,\n\r]+)*$/i'
+
+#
+# Docs
+#
+# README Files
+.patterns-docs_md:
+  - "**/*.md"
+# RST Files
+.patterns-docs_rst:
+  - "docs/**/*"
+# RST Include Files
+.patterns-docs_inc_1:
+    - "service/agent/brookesia_agent_coze/include/brookesia/agent_coze/agent_coze.hpp"
+    - "service/agent/brookesia_agent_coze/include/brookesia/agent_coze.hpp"
+    - "service/agent/brookesia_agent_manager/include/brookesia/agent_manager/base.hpp"
+    - "service/agent/brookesia_agent_manager/include/brookesia/agent_manager/manager.hpp"
+    - "service/agent/brookesia_agent_manager/include/brookesia/agent_manager/state_machine.hpp"
+    - "service/agent/brookesia_agent_manager/include/brookesia/agent_manager.hpp"
+    - "service/agent/brookesia_agent_openai/include/brookesia/agent_openai/agent_openai.hpp"
+    - "service/agent/brookesia_agent_openai/include/brookesia/agent_openai.hpp"
+    - "service/agent/brookesia_agent_xiaozhi/include/brookesia/agent_xiaozhi/agent_xiaozhi.hpp"
+    - "service/agent/brookesia_agent_xiaozhi/include/brookesia/agent_xiaozhi.hpp"
+    - "service/expression/brookesia_expression_emote/include/brookesia/expression_emote/emote.hpp"
+    - "service/expression/brookesia_expression_emote/include/brookesia/expression_emote.hpp"
+    - "hal/brookesia_hal_adaptor/include/brookesia/hal_adaptor/audio/device.hpp"
+    - "hal/brookesia_hal_adaptor/include/brookesia/hal_adaptor/display/device.hpp"
+    - "hal/brookesia_hal_adaptor/include/brookesia/hal_adaptor/general/device.hpp"
+    - "hal/brookesia_hal_adaptor/include/brookesia/hal_adaptor/power/device.hpp"
+    - "hal/brookesia_hal_adaptor/include/brookesia/hal_adaptor/storage/device.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/interfaces/audio/codec_player.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/interfaces/audio/codec_recorder.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/device.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/interfaces/display/backlight.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/interfaces/display/panel.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/interfaces/display/touch.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/interfaces/general/board_info.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/interfaces/general/protocol_sntp.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/interface.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/interfaces/power/battery.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface/interfaces/storage/fs.hpp"
+    - "hal/brookesia_hal_interface/include/brookesia/hal_interface.hpp"
+    - "service/media/brookesia_service_audio/include/brookesia/service_audio/service_audio.hpp"
+    - "service/media/brookesia_service_audio/include/brookesia/service_audio.hpp"
+    - "service/framework/brookesia_service_custom/include/brookesia/service_custom/service_custom.hpp"
+    - "service/framework/brookesia_service_custom/include/brookesia/service_custom.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/agent/coze.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/agent/manager.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/agent/openai.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/agent/xiaozhi.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/emulation/nes.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/media/audio.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/media/display.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/media/video.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/expression/emote.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/framework/manager.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/framework/utils.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/network/http.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/network/sntp.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/network/wifi.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/system/ota.hpp"
+.patterns-docs_inc_2:
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/system/storage.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper/system/device.hpp"
+    - "service/framework/brookesia_service_helper/include/brookesia/service_helper.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager/common.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager/event/definition.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager/event/registry.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager/function/definition.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager/function/registry.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager/service/base.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager/service/local_runner.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager/service/manager.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager/service/manager_service.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager/service/utils_service.hpp"
+    - "service/framework/brookesia_service_manager/include/brookesia/service_manager.hpp"
+    - "service/network/brookesia_service_http/include/brookesia/service_http/service_http.hpp"
+    - "service/network/brookesia_service_http/include/brookesia/service_http/state_machine.hpp"
+    - "service/network/brookesia_service_http/include/brookesia/service_http.hpp"
+    - "service/system/brookesia_service_storage/include/brookesia/service_storage/service_storage.hpp"
+    - "service/system/brookesia_service_storage/include/brookesia/service_storage.hpp"
+    - "service/network/brookesia_service_sntp/include/brookesia/service_sntp/service_sntp.hpp"
+    - "service/network/brookesia_service_sntp/include/brookesia/service_sntp.hpp"
+    - "service/media/brookesia_service_video/include/brookesia/service_video/decoder.hpp"
+    - "service/media/brookesia_service_video/include/brookesia/service_video/encoder.hpp"
+    - "service/media/brookesia_service_video/include/brookesia/service_video.hpp"
+    - "service/network/brookesia_service_wifi/include/brookesia/service_wifi/hal/hal.hpp"
+    - "service/network/brookesia_service_wifi/include/brookesia/service_wifi/hal/softap.hpp"
+    - "service/network/brookesia_service_wifi/include/brookesia/service_wifi/hal/type.hpp"
+    - "service/network/brookesia_service_wifi/include/brookesia/service_wifi/service_wifi.hpp"
+    - "service/network/brookesia_service_wifi/include/brookesia/service_wifi/state_machine.hpp"
+    - "service/network/brookesia_service_wifi/include/brookesia/service_wifi.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/check.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/describe_helpers.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/function_guard.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/log.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/memory_profiler.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/plugin.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/state_base.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/state_machine.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/task_scheduler.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/thread_config.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/thread_profiler.hpp"
+    - "utils/brookesia_lib_utils/include/brookesia/lib_utils/time_profiler.hpp"
+
+#
+# Components Folder
+#
+# Agent
+#
+# brookesia_agent_coze
+.patterns-component_brookesia_agent_coze:
+  - "service/agent/brookesia_agent_coze/include/**/*"
+  - "service/agent/brookesia_agent_coze/src/**/*"
+  - "service/agent/brookesia_agent_coze/CMakeLists.txt"
+  - "service/agent/brookesia_agent_coze/idf_component.yml"
+  - "service/agent/brookesia_agent_coze/Kconfig"
+  - "service/agent/brookesia_agent_coze/README*.md"
+  - "service/agent/brookesia_agent_coze/CHANGELOG.md"
+  - "service/agent/brookesia_agent_coze/docs/**/*"
+# brookesia_agent_manager
+.patterns-component_brookesia_agent_manager:
+  - "service/agent/brookesia_agent_manager/include/**/*"
+  - "service/agent/brookesia_agent_manager/src/**/*"
+  - "service/agent/brookesia_agent_manager/CMakeLists.txt"
+  - "service/agent/brookesia_agent_manager/idf_component.yml"
+  - "service/agent/brookesia_agent_manager/Kconfig"
+  - "service/agent/brookesia_agent_manager/README*.md"
+  - "service/agent/brookesia_agent_manager/CHANGELOG.md"
+  - "service/agent/brookesia_agent_manager/docs/**/*"
+# brookesia_agent_openai
+.patterns-component_brookesia_agent_openai:
+  - "service/agent/brookesia_agent_openai/include/**/*"
+  - "service/agent/brookesia_agent_openai/src/**/*"
+  - "service/agent/brookesia_agent_openai/CMakeLists.txt"
+  - "service/agent/brookesia_agent_openai/idf_component.yml"
+  - "service/agent/brookesia_agent_openai/Kconfig"
+  - "service/agent/brookesia_agent_openai/README*.md"
+  - "service/agent/brookesia_agent_openai/CHANGELOG.md"
+  - "service/agent/brookesia_agent_openai/docs/**/*"
+# brookesia_agent_xiaozhi
+.patterns-component_brookesia_agent_xiaozhi:
+  - "service/agent/brookesia_agent_xiaozhi/include/**/*"
+  - "service/agent/brookesia_agent_xiaozhi/src/**/*"
+  - "service/agent/brookesia_agent_xiaozhi/CMakeLists.txt"
+  - "service/agent/brookesia_agent_xiaozhi/idf_component.yml"
+  - "service/agent/brookesia_agent_xiaozhi/Kconfig"
+#
+  - "service/agent/brookesia_agent_xiaozhi/README*.md"
+  - "service/agent/brookesia_agent_xiaozhi/CHANGELOG.md"
+  - "service/agent/brookesia_agent_xiaozhi/docs/**/*"
+# Expression
+#
+# brookesia_expression_emote
+.patterns-component_brookesia_expression_emote:
+  - "service/expression/brookesia_expression_emote/include/**/*"
+  - "service/expression/brookesia_expression_emote/src/**/*"
+  - "service/expression/brookesia_expression_emote/CMakeLists.txt"
+  - "service/expression/brookesia_expression_emote/idf_component.yml"
+  - "service/expression/brookesia_expression_emote/Kconfig"
+#
+  - "service/expression/brookesia_expression_emote/README*.md"
+  - "service/expression/brookesia_expression_emote/CHANGELOG.md"
+  - "service/expression/brookesia_expression_emote/docs/**/*"
+# Hal
+#
+# brookesia_hal_adaptor
+.patterns-component_brookesia_hal_adaptor:
+  - "hal/brookesia_hal_adaptor/include/**/*"
+  - "hal/brookesia_hal_adaptor/src/**/*"
+  - "hal/brookesia_hal_adaptor/tools/**/*"
+  - "hal/brookesia_hal_adaptor/CMakeLists.txt"
+  - "hal/brookesia_hal_adaptor/idf_component.yml"
+  - "hal/brookesia_hal_adaptor/Kconfig"
+  - "hal/brookesia_hal_adaptor/README*.md"
+  - "hal/brookesia_hal_adaptor/CHANGELOG.md"
+  - "hal/brookesia_hal_adaptor/docs/**/*"
+# brookesia_hal_boards
+.patterns-component_brookesia_hal_boards:
+  - "hal/brookesia_hal_boards/boards/**/*"
+  - "hal/brookesia_hal_boards/components/**/*"
+  - "hal/brookesia_hal_boards/CMakeLists.txt"
+  - "hal/brookesia_hal_boards/idf_component.yml"
+  - "hal/brookesia_hal_boards/README*.md"
+  - "hal/brookesia_hal_boards/CHANGELOG.md"
+  - "hal/brookesia_hal_boards/docs/**/*"
+# brookesia_hal_interface
+.patterns-component_brookesia_hal_interface:
+  - "hal/brookesia_hal_interface/include/**/*"
+  - "hal/brookesia_hal_interface/src/**/*"
+  - "hal/brookesia_hal_interface/CMakeLists.txt"
+  - "hal/brookesia_hal_interface/idf_component.yml"
+  - "hal/brookesia_hal_interface/Kconfig"
+#
+  - "hal/brookesia_hal_interface/README*.md"
+  - "hal/brookesia_hal_interface/CHANGELOG.md"
+  - "hal/brookesia_hal_interface/docs/**/*"
+# GUI
+#
+# brookesia_gui_interface
+.patterns-component_brookesia_gui_interface:
+  - "gui/brookesia_gui_interface/include/**/*"
+  - "gui/brookesia_gui_interface/src/**/*"
+  - "gui/brookesia_gui_interface/examples/**/*"
+  - "gui/brookesia_gui_interface/CMakeLists.txt"
+  - "gui/brookesia_gui_interface/idf_component.yml"
+  - "gui/brookesia_gui_interface/Kconfig"
+  - "gui/brookesia_gui_interface/README*.md"
+  - "gui/brookesia_gui_interface/CHANGELOG.md"
+  - "gui/brookesia_gui_interface/docs/**/*"
+# brookesia_gui_gsp
+.patterns-component_brookesia_gui_gsp:
+  - "gui/brookesia_gui_gsp/include/**/*"
+  - "gui/brookesia_gui_gsp/src/**/*"
+  - "gui/brookesia_gui_gsp/cmake/**/*"
+  - "gui/brookesia_gui_gsp/project_include.cmake"
+  - "gui/brookesia_gui_gsp/CMakeLists.txt"
+  - "gui/brookesia_gui_gsp/idf_component.yml"
+  - "gui/brookesia_gui_gsp/Kconfig"
+  - "gui/brookesia_gui_gsp/README*.md"
+# brookesia_gui_lvgl
+.patterns-component_brookesia_gui_lvgl:
+  - "gui/brookesia_gui_lvgl/include/**/*"
+  - "gui/brookesia_gui_lvgl/src/**/*"
+  - "gui/brookesia_gui_lvgl/CMakeLists.txt"
+  - "gui/brookesia_gui_lvgl/idf_component.yml"
+  - "gui/brookesia_gui_lvgl/Kconfig"
+#
+  - "gui/brookesia_gui_lvgl/README*.md"
+  - "gui/brookesia_gui_lvgl/CHANGELOG.md"
+  - "gui/brookesia_gui_lvgl/docs/**/*"
+# Runtime
+#
+# brookesia_runtime_manager
+.patterns-component_brookesia_runtime_manager:
+  - "runtime/brookesia_runtime_manager/include/**/*"
+  - "runtime/brookesia_runtime_manager/src/**/*"
+  - "runtime/brookesia_runtime_manager/CMakeLists.txt"
+  - "runtime/brookesia_runtime_manager/idf_component.yml"
+  - "runtime/brookesia_runtime_manager/Kconfig"
+  - "runtime/brookesia_runtime_manager/README*.md"
+  - "runtime/brookesia_runtime_manager/CHANGELOG.md"
+  - "runtime/brookesia_runtime_manager/docs/**/*"
+# brookesia_runtime_js
+.patterns-component_brookesia_runtime_js:
+  - "runtime/brookesia_runtime_js/include/**/*"
+  - "runtime/brookesia_runtime_js/src/**/*"
+  - "runtime/brookesia_runtime_js/CMakeLists.txt"
+  - "runtime/brookesia_runtime_js/idf_component.yml"
+  - "runtime/brookesia_runtime_js/Kconfig"
+  - "runtime/brookesia_runtime_js/README*.md"
+  - "runtime/brookesia_runtime_js/CHANGELOG.md"
+  - "runtime/brookesia_runtime_js/docs/**/*"
+# brookesia_runtime_lua
+.patterns-component_brookesia_runtime_lua:
+  - "runtime/brookesia_runtime_lua/include/**/*"
+  - "runtime/brookesia_runtime_lua/src/**/*"
+  - "runtime/brookesia_runtime_lua/CMakeLists.txt"
+  - "runtime/brookesia_runtime_lua/idf_component.yml"
+  - "runtime/brookesia_runtime_lua/Kconfig"
+  - "runtime/brookesia_runtime_lua/README*.md"
+  - "runtime/brookesia_runtime_lua/CHANGELOG.md"
+  - "runtime/brookesia_runtime_lua/docs/**/*"
+# brookesia_runtime_wasm
+.patterns-component_brookesia_runtime_wasm:
+  - "runtime/brookesia_runtime_wasm/include/**/*"
+  - "runtime/brookesia_runtime_wasm/src/**/*"
+  - "runtime/brookesia_runtime_wasm/CMakeLists.txt"
+  - "runtime/brookesia_runtime_wasm/idf_component.yml"
+  - "runtime/brookesia_runtime_wasm/Kconfig"
+  - "runtime/brookesia_runtime_wasm/README*.md"
+  - "runtime/brookesia_runtime_wasm/CHANGELOG.md"
+  - "runtime/brookesia_runtime_wasm/docs/**/*"
+# brookesia_runtime_elf
+.patterns-component_brookesia_runtime_elf:
+  - "runtime/brookesia_runtime_elf/include/**/*"
+  - "runtime/brookesia_runtime_elf/src/**/*"
+  - "runtime/brookesia_runtime_elf/CMakeLists.txt"
+  - "runtime/brookesia_runtime_elf/idf_component.yml"
+  - "runtime/brookesia_runtime_elf/Kconfig"
+#
+  - "runtime/brookesia_runtime_elf/README*.md"
+  - "runtime/brookesia_runtime_elf/CHANGELOG.md"
+  - "runtime/brookesia_runtime_elf/docs/**/*"
+# Service
+#
+# brookesia_service_audio
+.patterns-component_brookesia_service_audio:
+  - "service/media/brookesia_service_audio/include/**/*"
+  - "service/media/brookesia_service_audio/src/**/*"
+  - "service/media/brookesia_service_audio/CMakeLists.txt"
+  - "service/media/brookesia_service_audio/idf_component.yml"
+  - "service/media/brookesia_service_audio/Kconfig"
+  - "service/media/brookesia_service_audio/README*.md"
+  - "service/media/brookesia_service_audio/CHANGELOG.md"
+  - "service/media/brookesia_service_audio/docs/**/*"
+# brookesia_service_ble
+.patterns-component_brookesia_service_ble:
+  - "service/network/brookesia_service_ble/include/**/*"
+  - "service/network/brookesia_service_ble/src/**/*"
+  - "service/network/brookesia_service_ble/cmake/**/*"
+  - "service/network/brookesia_service_ble/CMakeLists.txt"
+  - "service/network/brookesia_service_ble/idf_component.yml"
+  - "service/network/brookesia_service_ble/Kconfig"
+  - "service/network/brookesia_service_ble/README*.md"
+  - "service/network/brookesia_service_ble/CHANGELOG.md"
+  - "service/network/brookesia_service_ble/docs/**/*"
+# brookesia_service_bt
+.patterns-component_brookesia_service_bt:
+  - "service/network/brookesia_service_bt/include/**/*"
+  - "service/network/brookesia_service_bt/src/**/*"
+  - "service/network/brookesia_service_bt/cmake/**/*"
+  - "service/network/brookesia_service_bt/CMakeLists.txt"
+  - "service/network/brookesia_service_bt/idf_component.yml"
+  - "service/network/brookesia_service_bt/Kconfig"
+  - "service/network/brookesia_service_bt/README*.md"
+  - "service/network/brookesia_service_bt/CHANGELOG.md"
+  - "service/network/brookesia_service_bt/docs/**/*"
+# brookesia_service_bt_speaker
+.patterns-component_brookesia_service_bt_speaker:
+  - "service/media/brookesia_service_bt_speaker/include/**/*"
+  - "service/media/brookesia_service_bt_speaker/src/**/*"
+  - "service/media/brookesia_service_bt_speaker/cmake/**/*"
+  - "service/media/brookesia_service_bt_speaker/CMakeLists.txt"
+  - "service/media/brookesia_service_bt_speaker/idf_component.yml"
+  - "service/media/brookesia_service_bt_speaker/Kconfig"
+  - "service/media/brookesia_service_bt_speaker/README*.md"
+  - "service/media/brookesia_service_bt_speaker/CHANGELOG.md"
+  - "service/media/brookesia_service_bt_speaker/docs/**/*"
+# brookesia_service_custom
+.patterns-component_brookesia_service_custom:
+  - "service/framework/brookesia_service_custom/include/**/*"
+  - "service/framework/brookesia_service_custom/src/**/*"
+  - "service/framework/brookesia_service_custom/CMakeLists.txt"
+  - "service/framework/brookesia_service_custom/idf_component.yml"
+  - "service/framework/brookesia_service_custom/Kconfig"
+  - "service/framework/brookesia_service_custom/README*.md"
+  - "service/framework/brookesia_service_custom/CHANGELOG.md"
+  - "service/framework/brookesia_service_custom/docs/**/*"
+# brookesia_service_device
+.patterns-component_brookesia_service_device:
+  - "service/system/brookesia_service_device/include/**/*"
+  - "service/system/brookesia_service_device/src/**/*"
+  - "service/system/brookesia_service_device/CMakeLists.txt"
+  - "service/system/brookesia_service_device/idf_component.yml"
+  - "service/system/brookesia_service_device/Kconfig"
+  - "service/system/brookesia_service_device/README*.md"
+  - "service/system/brookesia_service_device/CHANGELOG.md"
+  - "service/system/brookesia_service_device/docs/**/*"
+# brookesia_service_display
+.patterns-component_brookesia_service_display:
+  - "service/media/brookesia_service_display/include/**/*"
+  - "service/media/brookesia_service_display/src/**/*"
+  - "service/media/brookesia_service_display/CMakeLists.txt"
+  - "service/media/brookesia_service_display/idf_component.yml"
+  - "service/media/brookesia_service_display/Kconfig"
+  - "service/media/brookesia_service_display/README*.md"
+  - "service/media/brookesia_service_display/CHANGELOG.md"
+  - "service/media/brookesia_service_display/docs/**/*"
+# brookesia_service_picodet
+.patterns-component_brookesia_service_picodet:
+  - "service/media/brookesia_service_picodet/include/**/*"
+  - "service/media/brookesia_service_picodet/src/**/*"
+  - "service/media/brookesia_service_picodet/CMakeLists.txt"
+  - "service/media/brookesia_service_picodet/idf_component.yml"
+  - "service/media/brookesia_service_picodet/Kconfig"
+  - "service/media/brookesia_service_picodet/README*.md"
+  - "service/media/brookesia_service_picodet/CHANGELOG.md"
+  - "service/media/brookesia_service_picodet/docs/**/*"
+# brookesia_service_helper
+.patterns-component_brookesia_service_helper:
+  - "service/framework/brookesia_service_helper/include/**/*"
+  - "service/framework/brookesia_service_helper/src/**/*"
+  - "service/framework/brookesia_service_helper/CMakeLists.txt"
+  - "service/framework/brookesia_service_helper/idf_component.yml"
+  - "service/framework/brookesia_service_helper/Kconfig"
+  - "service/framework/brookesia_service_helper/README*.md"
+  - "service/framework/brookesia_service_helper/CHANGELOG.md"
+  - "service/framework/brookesia_service_helper/docs/**/*"
+# brookesia_service_http
+.patterns-component_brookesia_service_http:
+  - "service/network/brookesia_service_http/include/**/*"
+  - "service/network/brookesia_service_http/src/**/*"
+  - "service/network/brookesia_service_http/CMakeLists.txt"
+  - "service/network/brookesia_service_http/idf_component.yml"
+  - "service/network/brookesia_service_http/Kconfig"
+  - "service/network/brookesia_service_http/README*.md"
+  - "service/network/brookesia_service_http/CHANGELOG.md"
+  - "service/network/brookesia_service_http/docs/**/*"
+# brookesia_service_manager
+.patterns-component_brookesia_service_manager:
+  - "service/framework/brookesia_service_manager/include/**/*"
+  - "service/framework/brookesia_service_manager/src/**/*"
+  - "service/framework/brookesia_service_manager/CMakeLists.txt"
+  - "service/framework/brookesia_service_manager/idf_component.yml"
+  - "service/framework/brookesia_service_manager/Kconfig"
+  - "service/framework/brookesia_service_manager/README*.md"
+  - "service/framework/brookesia_service_manager/CHANGELOG.md"
+  - "service/framework/brookesia_service_manager/docs/**/*"
+# brookesia_emulation_nes
+.patterns-component_brookesia_emulation_nes:
+  - "service/emulation/brookesia_emulation_nes/include/**/*"
+  - "service/emulation/brookesia_emulation_nes/src/**/*"
+  - "service/emulation/brookesia_emulation_nes/CMakeLists.txt"
+  - "service/emulation/brookesia_emulation_nes/idf_component.yml"
+  - "service/emulation/brookesia_emulation_nes/Kconfig"
+  - "service/emulation/brookesia_emulation_nes/README*.md"
+  - "service/emulation/brookesia_emulation_nes/CHANGELOG.md"
+  - "service/emulation/brookesia_emulation_nes/docs/**/*"
+# brookesia_service_storage
+.patterns-component_brookesia_service_storage:
+  - "service/system/brookesia_service_storage/include/**/*"
+  - "service/system/brookesia_service_storage/src/**/*"
+  - "service/system/brookesia_service_storage/CMakeLists.txt"
+  - "service/system/brookesia_service_storage/idf_component.yml"
+  - "service/system/brookesia_service_storage/Kconfig"
+  - "service/system/brookesia_service_storage/README*.md"
+  - "service/system/brookesia_service_storage/CHANGELOG.md"
+  - "service/system/brookesia_service_storage/docs/**/*"
+# brookesia_service_sntp
+.patterns-component_brookesia_service_sntp:
+  - "service/network/brookesia_service_sntp/include/**/*"
+  - "service/network/brookesia_service_sntp/src/**/*"
+  - "service/network/brookesia_service_sntp/CMakeLists.txt"
+  - "service/network/brookesia_service_sntp/idf_component.yml"
+  - "service/network/brookesia_service_sntp/Kconfig"
+  - "service/network/brookesia_service_sntp/README*.md"
+  - "service/network/brookesia_service_sntp/CHANGELOG.md"
+  - "service/network/brookesia_service_sntp/docs/**/*"
+# brookesia_service_usb
+.patterns-component_brookesia_service_usb:
+  - "service/system/brookesia_service_usb/include/**/*"
+  - "service/system/brookesia_service_usb/src/**/*"
+  - "service/system/brookesia_service_usb/CMakeLists.txt"
+  - "service/system/brookesia_service_usb/idf_component.yml"
+  - "service/system/brookesia_service_usb/Kconfig"
+  - "service/system/brookesia_service_usb/README*.md"
+  - "service/system/brookesia_service_usb/CHANGELOG.md"
+  - "service/system/brookesia_service_usb/docs/**/*"
+# brookesia_service_wifi
+.patterns-component_brookesia_service_wifi:
+  - "service/network/brookesia_service_wifi/include/**/*"
+  - "service/network/brookesia_service_wifi/src/**/*"
+  - "service/network/brookesia_service_wifi/CMakeLists.txt"
+  - "service/network/brookesia_service_wifi/idf_component.yml"
+  - "service/network/brookesia_service_wifi/Kconfig"
+  - "service/network/brookesia_service_wifi/README*.md"
+  - "service/network/brookesia_service_wifi/CHANGELOG.md"
+  - "service/network/brookesia_service_wifi/docs/**/*"
+# brookesia_service_video
+.patterns-component_brookesia_service_video:
+  - "service/media/brookesia_service_video/include/**/*"
+  - "service/media/brookesia_service_video/src/**/*"
+  - "service/media/brookesia_service_video/CMakeLists.txt"
+  - "service/media/brookesia_service_video/idf_component.yml"
+  - "service/media/brookesia_service_video/Kconfig"
+#
+  - "service/media/brookesia_service_video/README*.md"
+  - "service/media/brookesia_service_video/CHANGELOG.md"
+  - "service/media/brookesia_service_video/docs/**/*"
+# System
+#
+# brookesia_system_core
+.patterns-component_brookesia_system_core:
+  - "system/brookesia_system_core/include/**/*"
+  - "system/brookesia_system_core/src/**/*"
+  - "system/brookesia_system_core/cmake/**/*"
+  - "system/brookesia_system_core/gsp/**/*"
+  - "system/brookesia_system_core/CMakeLists.txt"
+  - "system/brookesia_system_core/idf_component.yml"
+  - "system/brookesia_system_core/Kconfig"
+  - "system/brookesia_system_core/README*.md"
+  - "system/brookesia_system_core/CHANGELOG.md"
+  - "system/brookesia_system_core/docs/**/*"
+# brookesia_system_super
+.patterns-component_brookesia_system_super:
+  - "system/brookesia_system_super/include/**/*"
+  - "system/brookesia_system_super/src/**/*"
+  - "system/brookesia_system_super/resource/**/*"
+  - "system/brookesia_system_super/CMakeLists.txt"
+  - "system/brookesia_system_super/idf_component.yml"
+  - "system/brookesia_system_super/Kconfig"
+#
+  - "system/brookesia_system_super/README*.md"
+  - "system/brookesia_system_super/CHANGELOG.md"
+  - "system/brookesia_system_super/docs/**/*"
+# App
+#
+# brookesia_app_settings
+.patterns-component_brookesia_app_settings:
+  - "app/brookesia_app_settings/include/**/*"
+  - "app/brookesia_app_settings/src/**/*"
+  - "app/brookesia_app_settings/cmake/**/*"
+  - "app/brookesia_app_settings/package/**/*"
+  - "app/brookesia_app_settings/gsp/**/*"
+  - "app/brookesia_app_settings/CMakeLists.txt"
+  - "app/brookesia_app_settings/idf_component.yml"
+  - "app/brookesia_app_settings/Kconfig"
+  - "app/brookesia_app_settings/README*.md"
+  - "app/brookesia_app_settings/CHANGELOG.md"
+  - "app/brookesia_app_settings/docs/**/*"
+# brookesia_app_store
+.patterns-component_brookesia_app_store:
+  - "app/brookesia_app_store/include/**/*"
+  - "app/brookesia_app_store/src/**/*"
+  - "app/brookesia_app_store/cmake/**/*"
+  - "app/brookesia_app_store/package/**/*"
+  - "app/brookesia_app_store/CMakeLists.txt"
+  - "app/brookesia_app_store/idf_component.yml"
+  - "app/brookesia_app_store/Kconfig"
+  - "app/brookesia_app_store/README*.md"
+  - "app/brookesia_app_store/CHANGELOG.md"
+  - "app/brookesia_app_store/docs/**/*"
+# brookesia_app_files
+.patterns-component_brookesia_app_files:
+  - "app/brookesia_app_files/include/**/*"
+  - "app/brookesia_app_files/src/**/*"
+  - "app/brookesia_app_files/cmake/**/*"
+  - "app/brookesia_app_files/package/**/*"
+  - "app/brookesia_app_files/CMakeLists.txt"
+  - "app/brookesia_app_files/idf_component.yml"
+#
+  - "app/brookesia_app_files/README*.md"
+  - "app/brookesia_app_files/CHANGELOG.md"
+  - "app/brookesia_app_files/docs/**/*"
+# Utils
+#
+# brookesia_lib_utils
+.patterns-component_brookesia_lib_utils:
+  - "utils/brookesia_lib_utils/include/**/*"
+  - "utils/brookesia_lib_utils/src/**/*"
+  - "utils/brookesia_lib_utils/CMakeLists.txt"
+  - "utils/brookesia_lib_utils/idf_component.yml"
+  - "utils/brookesia_lib_utils/Kconfig"
+  - "utils/brookesia_lib_utils/README*.md"
+  - "utils/brookesia_lib_utils/CHANGELOG.md"
+  - "utils/brookesia_lib_utils/docs/**/*"
+# brookesia_mcp_utils
+.patterns-component_brookesia_mcp_utils:
+  - "utils/brookesia_mcp_utils/include/**/*"
+  - "utils/brookesia_mcp_utils/src/**/*"
+  - "utils/brookesia_mcp_utils/CMakeLists.txt"
+  - "utils/brookesia_mcp_utils/idf_component.yml"
+  - "utils/brookesia_mcp_utils/Kconfig"
+
+#
+  - "utils/brookesia_mcp_utils/README*.md"
+  - "utils/brookesia_mcp_utils/CHANGELOG.md"
+  - "utils/brookesia_mcp_utils/docs/**/*"
+# Test_apps folder
+#
+#
+# Hal
+#
+# brookesia_hal_adaptor
+.patterns-test_apps_brookesia_hal_adaptor:
+  - "hal/brookesia_hal_adaptor/test_apps/**/*"
+# brookesia_hal_interface
+.patterns-test_apps_brookesia_hal_interface:
+  - "hal/brookesia_hal_interface/test_apps/**/*"
+#
+# GUI
+#
+# brookesia_gui_interface
+.patterns-test_apps_brookesia_gui_interface:
+  - "gui/brookesia_gui_interface/test_apps/**/*"
+# brookesia_gui_lvgl
+# .patterns-test_apps_brookesia_gui_lvgl:
+#   - "gui/brookesia_gui_lvgl/test_apps/**/*"
+#
+# Runtime
+#
+# brookesia_runtime_manager
+.patterns-test_apps_brookesia_runtime_manager:
+  - "runtime/brookesia_runtime_manager/test_apps/**/*"
+# brookesia_runtime_js
+.patterns-test_apps_brookesia_runtime_js:
+  - "runtime/brookesia_runtime_js/test_apps/**/*"
+# brookesia_runtime_lua
+.patterns-test_apps_brookesia_runtime_lua:
+  - "runtime/brookesia_runtime_lua/test_apps/**/*"
+# brookesia_runtime_wasm
+.patterns-test_apps_brookesia_runtime_wasm:
+  - "runtime/brookesia_runtime_wasm/test_apps/**/*"
+# brookesia_runtime_elf
+.patterns-test_apps_brookesia_runtime_elf:
+  - "runtime/brookesia_runtime_elf/test_apps/**/*"
+# Service
+#
+# brookesia_service_audio
+.patterns-test_apps_brookesia_service_audio:
+  - "service/media/brookesia_service_audio/test_apps/**/*"
+# brookesia_service_ble
+.patterns-test_apps_brookesia_service_ble:
+  - "service/network/brookesia_service_ble/test_apps/**/*"
+# brookesia_service_bt
+.patterns-test_apps_brookesia_service_bt:
+  - "service/network/brookesia_service_bt/test_apps/**/*"
+# brookesia_service_bt_speaker
+.patterns-test_apps_brookesia_service_bt_speaker:
+  - "service/media/brookesia_service_bt_speaker/test_apps/**/*"
+# brookesia_service_helper
+.patterns-test_apps_brookesia_service_helper:
+  - "service/framework/brookesia_service_helper/test_apps/**/*"
+# brookesia_service_manager
+.patterns-test_apps_brookesia_service_manager:
+  - "service/framework/brookesia_service_manager/test_apps/**/*"
+# brookesia_service_custom
+.patterns-test_apps_brookesia_service_custom:
+  - "service/framework/brookesia_service_custom/test_apps/**/*"
+# brookesia_service_device
+.patterns-test_apps_brookesia_service_device:
+  - "service/system/brookesia_service_device/test_apps/**/*"
+# brookesia_service_display
+.patterns-test_apps_brookesia_service_display:
+  - "service/media/brookesia_service_display/test_apps/**/*"
+# brookesia_service_picodet
+.patterns-test_apps_brookesia_service_picodet:
+  - "service/media/brookesia_service_picodet/test_apps/**/*"
+# brookesia_service_http
+.patterns-test_apps_brookesia_service_http:
+  - "service/network/brookesia_service_http/test_apps/**/*"
+# brookesia_emulation_nes
+.patterns-test_apps_brookesia_emulation_nes:
+  - "service/emulation/brookesia_emulation_nes/test_apps/**/*"
+# brookesia_service_storage
+.patterns-test_apps_brookesia_service_storage:
+  - "service/system/brookesia_service_storage/test_apps/**/*"
+# brookesia_service_sntp
+.patterns-test_apps_brookesia_service_sntp:
+  - "service/network/brookesia_service_sntp/test_apps/**/*"
+# brookesia_service_wifi
+.patterns-test_apps_brookesia_service_wifi:
+  - "service/network/brookesia_service_wifi/test_apps/**/*"
+# brookesia_service_video
+.patterns-test_apps_brookesia_service_video:
+  - "service/media/brookesia_service_video/test_apps/**/*"
+#
+# System
+#
+# brookesia_system_core
+.patterns-test_apps_brookesia_system_core:
+  - "system/brookesia_system_core/test_apps/**/*"
+# brookesia_system_super
+.patterns-test_apps_brookesia_system_super:
+  - "system/brookesia_system_super/test_apps/**/*"
+#
+# Utils
+#
+# brookesia_lib_utils
+.patterns-test_apps_brookesia_lib_utils_check:
+  - "utils/brookesia_lib_utils/test_apps/check/**/*"
+.patterns-test_apps_brookesia_lib_utils_describe_helpers:
+  - "utils/brookesia_lib_utils/test_apps/describe_helpers/**/*"
+.patterns-test_apps_brookesia_lib_utils_function_guard:
+  - "utils/brookesia_lib_utils/test_apps/function_guard/**/*"
+.patterns-test_apps_brookesia_lib_utils_log:
+  - "utils/brookesia_lib_utils/test_apps/log/**/*"
+.patterns-test_apps_brookesia_lib_utils_memory_profiler:
+  - "utils/brookesia_lib_utils/test_apps/memory_profiler/**/*"
+.patterns-test_apps_brookesia_lib_utils_plugin:
+  - "utils/brookesia_lib_utils/test_apps/plugin/**/*"
+.patterns-test_apps_brookesia_lib_utils_state_machine:
+  - "utils/brookesia_lib_utils/test_apps/state_machine/**/*"
+.patterns-test_apps_brookesia_lib_utils_task_scheduler:
+  - "utils/brookesia_lib_utils/test_apps/task_scheduler/**/*"
+.patterns-test_apps_brookesia_lib_utils_thread_config:
+  - "utils/brookesia_lib_utils/test_apps/thread_config/**/*"
+.patterns-test_apps_brookesia_lib_utils_thread_profiler:
+  - "utils/brookesia_lib_utils/test_apps/thread_profiler/**/*"
+.patterns-test_apps_brookesia_lib_utils_time_profiler:
+  - "utils/brookesia_lib_utils/test_apps/time_profiler/**/*"
+
+#
+# Examples
+#
+# agent/chatbot
+.patterns-examples_agent_chatbot:
+  - "examples/agent/chatbot/main/**/*"
+  - "examples/agent/chatbot/littlefs/**/*"
+  - "examples/agent/chatbot/CMakeLists.txt"
+  - "examples/agent/chatbot/idf_ext.py"
+  - "examples/agent/chatbot/partitions*.csv"
+  - "examples/agent/chatbot/pytest_*.py"
+  - "examples/agent/chatbot/sdkconfig.*"
+# service/audio
+.patterns-examples_service_audio:
+  - "examples/service/audio/main/**/*"
+  - "examples/service/audio/littlefs/**/*"
+  - "examples/service/audio/CMakeLists.txt"
+  - "examples/service/audio/idf_ext.py"
+  - "examples/service/audio/partitions*.csv"
+  - "examples/service/audio/pytest_*.py"
+  - "examples/service/audio/sdkconfig.*"
+# service/console
+.patterns-examples_service_console:
+  - "examples/service/console/components/**/*"
+  - "examples/service/console/main/**/*"
+  - "examples/service/console/littlefs/**/*"
+  - "examples/service/console/CMakeLists.txt"
+  - "examples/service/console/idf_ext.py"
+  - "examples/service/console/partitions*.csv"
+  - "examples/service/console/pytest_*.py"
+  - "examples/service/console/sdkconfig.*"
+# service/http
+.patterns-examples_service_http:
+  - "examples/service/http/littlefs/**/*"
+  - "examples/service/http/main/**/*"
+  - "examples/service/http/CMakeLists.txt"
+  - "examples/service/http/partitions*.csv"
+  - "examples/service/http/pytest_*.py"
+  - "examples/service/http/sdkconfig.*"
+# service/storage
+.patterns-examples_service_storage:
+  - "examples/service/storage/main/**/*"
+  - "examples/service/storage/CMakeLists.txt"
+  - "examples/service/storage/partitions*.csv"
+  - "examples/service/storage/pytest_*.py"
+  - "examples/service/storage/sdkconfig.*"
+# service/wifi
+.patterns-examples_service_wifi:
+  - "examples/service/wifi/main/**/*"
+  - "examples/service/wifi/CMakeLists.txt"
+  - "examples/service/wifi/partitions*.csv"
+  - "examples/service/wifi/pytest_*.py"
+  - "examples/service/wifi/sdkconfig.*"
+# gui/gsp_basic
+.patterns-examples_gui_gsp_basic:
+  - "examples/gui/gsp_basic/main/**/*"
+  - "examples/gui/gsp_basic/CMakeLists.txt"
+  - "examples/gui/gsp_basic/idf_ext.py"
+  - "examples/gui/gsp_basic/partitions*.csv"
+  - "examples/gui/gsp_basic/sdkconfig.*"
+# system/gsp_app
+.patterns-examples_system_gsp_app:
+  - "examples/system/gsp_app/main/**/*"
+  - "examples/app/gsp_js_device_control/**/*"
+  - "examples/system/gsp_app/CMakeLists.txt"
+  - "examples/system/gsp_app/idf_ext.py"
+  - "examples/system/gsp_app/gsp_dma2d_idf60.h"
+  - "examples/system/gsp_app/partitions*.csv"
+  - "examples/system/gsp_app/sdkconfig.*"
+  - "examples/system/gsp_app/README*.md"
+# system/super
+.patterns-examples_system_super:
+  - "examples/system/super/main/**/*"
+  - "examples/system/super/littlefs/**/*"
+  - "examples/system/super/local_server/**/*"
+  - "examples/system/super/CMakeLists.txt"
+  - "examples/system/super/idf_ext.py"
+  - "examples/system/super/partitions*.csv"
+  - "examples/system/super/pytest_*.py"
+  - "examples/system/super/sdkconfig.*"
+# system/perf_eval
+.patterns-examples_system_perf_eval:
+  - "examples/system/perf_eval/main/**/*"
+  - "examples/system/perf_eval/littlefs/**/*"
+  - "examples/system/perf_eval/res/**/*"
+  - "examples/system/perf_eval/components/**/*"
+  - "examples/system/perf_eval/CMakeLists.txt"
+  - "examples/system/perf_eval/idf_ext.py"
+  - "examples/system/perf_eval/partitions*.csv"
+  - "examples/system/perf_eval/pytest_*.py"
+  - "examples/system/perf_eval/sdkconfig.*"

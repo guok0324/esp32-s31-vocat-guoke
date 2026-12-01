@@ -1,0 +1,24 @@
+# ---- build outputs ----
+brookesia-s31/**/build/
+build/
+**/*.o
+**/*.a
+
+# ---- dependency caches (restored by idf.py / component manager) ----
+brookesia-s31/examples/*/managed_components/
+
+# ---- logs / captures ----
+*.log
+logs/
+
+# ---- local secrets / API keys (never commit) ----
+**/*.local.hpp
+*.local.hpp
+
+# ---- misc ----
+__pycache__/
+*.pyc
+*.tar.gz
+bmi270api/
+brookesia-s31/examples/agent/chatbot/sdkconfig.bak*
+brookesia-s31/examples/agent/chatbot/sdkconfig.old

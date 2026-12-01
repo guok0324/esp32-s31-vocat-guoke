@@ -1,0 +1,45 @@
+diff --git a/managed_components/jason-mao__av_processor/src/audio_processor.c b/managed_components/jason-mao__av_processor/src/audio_processor.c
+index ecacea8..e25ef2f 100644
+--- a/managed_components/jason-mao__av_processor/src/audio_processor.c
++++ b/managed_components/jason-mao__av_processor/src/audio_processor.c
+@@ -63,8 +63,10 @@
+ 
+ #define AUDIO_OPUS_PIP_TASK_STACK_SIZE (4096 * 10)
+ #define AUDIO_BUFFER_SIZE              (2048)
++#define AUDIO_FEEDER_OUT_BUF_SIZE      (4096)
+ #define AUDIO_RINGBUFFER_SIZE          (8192)
+ #define AUDIO_FIFO_NUM                 (5)
++#define AUDIO_FEEDER_FIFO_NUM          (16)
+ #define AUDIO_MANAGER_MAX_PLAYERS      (4)
+ #define AUDIO_MANAGER_MAX_FEEDERS      (2)
+ #define AUDIO_RENDER_DRAIN_POLL_MS     (10)
+@@ -1786,9 +1788,9 @@ static esp_err_t feeder_setup_pipeline_ports(audio_feeder_handle_t fd)
+     esp_gmf_port_handle_t outport = NEW_ESP_GMF_PORT_OUT_BYTE(
+         feeder_outport_acquire_write,
+         feeder_outport_release_write,
+-        NULL, fd, AUDIO_BUFFER_SIZE, portMAX_DELAY);
++        NULL, fd, AUDIO_FEEDER_OUT_BUF_SIZE, portMAX_DELAY);
+ 
+-    ret = esp_gmf_pipeline_reg_el_port(fd->pipe, "aud_rate_cvt", ESP_GMF_IO_DIR_WRITER, outport);
++    ret = esp_gmf_pipeline_reg_el_port(fd->pipe, "aud_bit_cvt", ESP_GMF_IO_DIR_WRITER, outport);
+     ESP_GMF_RET_ON_NOT_OK(TAG, ret, {return ESP_FAIL;}, "Failed to register feeder output port");
+ 
+     return ESP_OK;
+@@ -2410,7 +2412,7 @@ esp_err_t audio_feeder_open(audio_feeder_config_t *config, audio_feeder_handle_t
+             return ESP_FAIL;
+         }
+     } else {
+-        err = esp_gmf_db_new_fifo(AUDIO_FIFO_NUM, 1, &fd->fifo);
++        err = esp_gmf_db_new_fifo(AUDIO_FEEDER_FIFO_NUM, 1, &fd->fifo);
+         if (err != ESP_OK) {
+             ESP_LOGE(TAG, "Failed to create feeder FIFO");
+             vEventGroupDelete(fd->event_group);
+@@ -2426,7 +2428,7 @@ esp_err_t audio_feeder_open(audio_feeder_config_t *config, audio_feeder_handle_t
+         free(fd);
+         return ESP_ERR_NO_MEM;
+     }
+-    const char *elements[] = {"aud_dec", "aud_ch_cvt", "aud_bit_cvt", "aud_rate_cvt"};
++    const char *elements[] = {"aud_dec", "aud_rate_cvt", "aud_ch_cvt", "aud_bit_cvt"};
+     av_audio_feeder_pool_init(&fd->pool, &fd->config.decoder_cfg);
+     ESP_GMF_POOL_SHOW_ITEMS(fd->pool);
+     err = esp_gmf_pool_new_pipeline(fd->pool, NULL, elements,

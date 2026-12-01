@@ -1,0 +1,30 @@
+esp32-s31-vocat-guoke
+Copyright (c) 2026 guok0324
+
+================================================================================
+Licensing Overview
+================================================================================
+
+1. Original Contributions (Watch OS UI, Web Master Console, Media Gallery,
+   Caiyun Weather Integration, Audio Prefetch Patches, Simulator & Docs)
+   Licensed under the PolyForm Noncommercial License 1.0.0 (see `LICENSE`).
+   Personal learning, DIY maker builds, and non-commercial research are
+   permitted. Any commercial use, commercial distribution, or commercial
+   product integration requires prior written authorization from the author.
+
+2. Upstream & Third-Party Open-Source Components
+   This repository builds upon and includes portions of the following upstream
+   projects, which retain their respective original licenses and copyright
+   notices:
+
+   - ESP-Brookesia (`brookesia-s31/`)
+     Copyright (c) Espressif Systems (Shanghai) CO LTD
+     Licensed under the Apache License, Version 2.0
+     See `brookesia-s31/license.txt` for the full license text.
+
+   - ESP-IDF & Managed Components (fetched automatically via ESP-IDF Component
+     Registry during build: `lvgl`, `espressif2022/esp_emote_expression`,
+     `esp-sr`, `esp_gmf_*`, `esp_audio_simple_player`, `esp_lvgl_adapter`,
+     `esp_bt_audio`, etc.)
+     Subject to their respective open-source licenses (Apache-2.0, MIT, BSD,
+     etc.) as declared in each component's manifest.

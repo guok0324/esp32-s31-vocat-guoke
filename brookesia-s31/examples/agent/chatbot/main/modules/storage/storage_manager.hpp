@@ -1,0 +1,30 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: CC0-1.0
+ */
+#pragma once
+
+#include <string>
+
+namespace storage {
+
+/* Mount the optional microSD card (SDMMC 1-bit, CLK=24 CMD=25 D0=20).
+   Returns true when the card is usable; the internal flash is used otherwise. */
+bool mount();
+
+bool sd_ready();
+
+/* Directory that holds user media: /sdcard when a card is present, /littlefs
+   otherwise. Never returns a trailing slash. */
+const std::string &media_root();
+
+/* Photos use the active media root. Recordings require a mounted SD card. */
+const std::string &photo_dir();
+const std::string &record_dir();
+
+/* Free/total space in KiB on the media partition, 0 when unknown. */
+size_t free_kb();
+size_t total_kb();
+
+} // namespace storage

@@ -1,0 +1,83 @@
+diff --git a/components/esp_driver_cam/dvp/src/esp_cam_ctlr_dvp_cam.c b/components/esp_driver_cam/dvp/src/esp_cam_ctlr_dvp_cam.c
+index a64df57d..3cbd5eb5 100644
+--- a/components/esp_driver_cam/dvp/src/esp_cam_ctlr_dvp_cam.c
++++ b/components/esp_driver_cam/dvp/src/esp_cam_ctlr_dvp_cam.c
+@@ -864,6 +864,11 @@ esp_err_t esp_cam_new_dvp_ctlr(const esp_cam_ctlr_dvp_config_t *config, esp_cam_
+     fb_size_in_bytes = ALIGN_UP_BY(fb_size_in_bytes, alignment_size);
+     if (!config->bk_buffer_dis) {
+         ctlr->backup_buffer = heap_caps_aligned_alloc(alignment_size, fb_size_in_bytes, DVP_CAM_BK_BUFFER_ALLOC_CAPS);
++        if (ctlr->backup_buffer == NULL) {
++            /* ESP32-S31: the PSRAM heap carries no MALLOC_CAP_DMA, fall back to
++               plain PSRAM (SOC_PSRAM_DMA_CAPABLE makes this safe for GDMA). */
++            ctlr->backup_buffer = heap_caps_aligned_alloc(alignment_size, fb_size_in_bytes, MALLOC_CAP_SPIRAM);
++        }
+         ESP_GOTO_ON_FALSE(ctlr->backup_buffer, ESP_ERR_NO_MEM, fail2, TAG, "no mem for DVP backup buffer");
+     }
+ 
+diff --git a/components/esp_system/port/soc/esp32s31/system_internal.c b/components/esp_system/port/soc/esp32s31/system_internal.c
+index 2da0d2b1..aeb81d12 100644
+--- a/components/esp_system/port/soc/esp32s31/system_internal.c
++++ b/components/esp_system/port/soc/esp32s31/system_internal.c
+@@ -35,8 +35,12 @@ extern int _bss_end;
+ #include "esp32s31/rom/ets_sys.h"
+ #include "esp32s31/rom/rtc.h"
+ #include "soc/hp_sys_clkrst_reg.h"
++#include "soc/hp_sys_clkrst_struct.h"
+ #include "soc/lp_clkrst_reg.h"
+ #include "soc/hp_system_reg.h"
++#include "hal/gdma_ll.h"
++#include "hal/axi_dma_ll.h"
++#include "hal/dma2d_ll.h"
+ 
+ // TODO: [ESP32S31] IDF-14841
+ 
+@@ -49,6 +53,49 @@ void esp_system_reset_modules_on_exit(void)
+         }
+     }
+ 
++    // Stop AXI-GDMA & 2D-DMA cleanly before resetting so ongoing bus masters
++    // cannot keep writing back descriptors into SRAM after SW_CPU_RESET.
++    if (HP_SYS_CLKRST.axi_pdma_ctrl0.reg_axi_pdma_sys_clk_en) {
++        for (int i = 0; i < GDMA_LL_AXI_PAIRS_PER_GROUP; i++) {
++            axi_dma_ll_tx_abort(AXI_DMA_LL_GET_HW(0), i, true);
++            axi_dma_ll_rx_abort(AXI_DMA_LL_GET_HW(0), i, true);
++            for (uint32_t t = 0; t < 100000 && !axi_dma_ll_tx_is_reset_avail(AXI_DMA_LL_GET_HW(0), i); ++t) {}
++            for (uint32_t t = 0; t < 100000 && !axi_dma_ll_rx_is_reset_avail(AXI_DMA_LL_GET_HW(0), i); ++t) {}
++        }
++    }
++    if (dma2d_ll_is_bus_clock_enabled(0)) {
++        for (int i = 0; i < DMA2D_LL_GET(RX_CHANS_PER_INST); i++) {
++            dma2d_ll_rx_abort(DMA2D_LL_GET_HW(0), i, true);
++            for (uint32_t t = 0; t < 100000 && !dma2d_ll_rx_is_reset_avail(DMA2D_LL_GET_HW(0), i); ++t) {}
++        }
++        for (int i = 0; i < DMA2D_LL_GET(TX_CHANS_PER_INST); i++) {
++            dma2d_ll_tx_abort(DMA2D_LL_GET_HW(0), i, true);
++            for (uint32_t t = 0; t < 100000 && !dma2d_ll_tx_is_reset_avail(DMA2D_LL_GET_HW(0), i); ++t) {}
++        }
++    }
++
++    // Reset DMA engines and streaming peripherals (I2S0/1, LCDCAM, PPA, JPEG)
++    // to eliminate stale circular DMA writebacks (e.g. I2S0 0x40780780) across soft reboot.
++    HP_SYS_CLKRST.i2s0_ctrl0.reg_i2s0_apb_rst_en = 1;
++    HP_SYS_CLKRST.i2s1_ctrl0.reg_i2s1_apb_rst_en = 1;
++    HP_SYS_CLKRST.ahb_pdma_ctrl0.reg_ahb_pdma_rst_en = 1;
++    HP_SYS_CLKRST.axi_pdma_ctrl0.reg_axi_pdma_rst_en = 1;
++    HP_SYS_CLKRST.dma2d_ctrl0.reg_dma2d_rst_en = 1;
++    HP_SYS_CLKRST.ppa_ctrl0.reg_ppa_rst_en = 1;
++    HP_SYS_CLKRST.jpeg_ctrl0.reg_jpeg_rst_en = 1;
++    HP_SYS_CLKRST.lcdcam_ctrl0.reg_lcdcam_apb_rst_en = 1;
++    HP_SYS_CLKRST.lcdcam_ctrl0.reg_lcdcam_rst_en = 1;
++
++    HP_SYS_CLKRST.i2s0_ctrl0.reg_i2s0_apb_rst_en = 0;
++    HP_SYS_CLKRST.i2s1_ctrl0.reg_i2s1_apb_rst_en = 0;
++    HP_SYS_CLKRST.ahb_pdma_ctrl0.reg_ahb_pdma_rst_en = 0;
++    HP_SYS_CLKRST.axi_pdma_ctrl0.reg_axi_pdma_rst_en = 0;
++    HP_SYS_CLKRST.dma2d_ctrl0.reg_dma2d_rst_en = 0;
++    HP_SYS_CLKRST.ppa_ctrl0.reg_ppa_rst_en = 0;
++    HP_SYS_CLKRST.jpeg_ctrl0.reg_jpeg_rst_en = 0;
++    HP_SYS_CLKRST.lcdcam_ctrl0.reg_lcdcam_apb_rst_en = 0;
++    HP_SYS_CLKRST.lcdcam_ctrl0.reg_lcdcam_rst_en = 0;
++
+     CLEAR_PERI_REG_MASK(HP_SYSTEM_ECC_MEM_LP_CTRL_REG, HP_SYSTEM_ECC_MEM_LP_EN);
+     SET_PERI_REG_MASK(HP_SYSTEM_ECC_MEM_LP_CTRL_REG, HP_SYSTEM_ECC_MEM_LP_FORCE_CTRL);
+ }

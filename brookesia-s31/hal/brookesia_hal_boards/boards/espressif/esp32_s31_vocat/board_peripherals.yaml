@@ -1,0 +1,89 @@
+# Peripherals Configuration for ESP32-S31 Vocat Board
+peripherals:
+  # I2C: ES8389 codec (0x20), CST816S touch (0x15), camera SCCB
+  - name: i2c_master
+    type: i2c
+    role: master
+    config:
+      port: 0
+      pins:
+        sda: 1
+        scl: 0
+
+  # I2S audio: ES8389 in 32-bit slots, no MCLK
+  - name: i2s_audio_out
+    type: i2s
+    role: master
+    format: std-out
+    config: &i2s_config
+      port: 0
+      sample_rate_hz: 48000
+      mclk_multiple: 256
+      data_bit_width: 32
+      slot_bit_width: I2S_SLOT_BIT_WIDTH_AUTO
+      slot_mode: I2S_SLOT_MODE_STEREO
+      slot_mask: I2S_STD_SLOT_BOTH
+      ws_width: 32
+      pins:
+        bclk: 16
+        ws: 18
+        dout: 35
+        din: 19
+
+  - name: i2s_audio_in
+    type: i2s
+    role: master
+    format: std-in
+    config: *i2s_config
+
+  # LCD SPI (ST77916 QSPI): SCLK 39, D0 38, D1 44, D2 37, D3 45
+  - name: spi_display
+    type: spi
+    role: master
+    config:
+      spi_bus_config:
+        spi_port: SPI2_HOST
+        mosi_io_num: 38
+        miso_io_num: 44
+        quadwp_io_num: 37
+        quadhd_io_num: 45
+        sclk_io_num: 39
+        max_transfer_sz: 129600
+
+  - name: ledc_backlight
+    type: ledc
+    role: none
+    config:
+      gpio_num: 46
+      freq_hz: 2000
+      duty: 0
+      duty_resolution: LEDC_TIMER_10_BIT
+
+  # Power controls
+  - name: gpio_power_lcd
+    type: gpio
+    config:
+      pin: 9
+      mode: GPIO_MODE_OUTPUT
+      default_level: 1
+
+  - name: gpio_power_codec
+    type: gpio
+    config:
+      pin: 17
+      mode: GPIO_MODE_OUTPUT
+      default_level: 0
+
+  - name: gpio_power_cam
+    type: gpio
+    config:
+      pin: 10
+      mode: GPIO_MODE_OUTPUT
+      default_level: 1
+
+  - name: gpio_pa_control
+    type: gpio
+    config:
+      pin: 2
+      mode: GPIO_MODE_OUTPUT
+      default_level: 0

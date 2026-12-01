@@ -1,0 +1,151 @@
+# Devices Configuration for ESP32-S31 Vocat Board
+devices:
+  # LCD power (active low) must be on before panel init
+  - name: lcd_power
+    type: power_ctrl
+    sub_type: gpio
+    peripherals:
+      - name: gpio_power_lcd
+        active_level: 0
+
+  # Codec power (active high)
+  - name: audio_power
+    type: power_ctrl
+    sub_type: gpio
+    peripherals:
+      - name: gpio_power_codec
+        active_level: 1
+
+  # Camera power (active low)
+  - name: cam_power
+    type: power_ctrl
+    sub_type: gpio
+    peripherals:
+      - name: gpio_power_cam
+        active_level: 0
+
+  - name: lcd_brightness
+    type: ledc_ctrl
+    version: default
+    config:
+      default_percent: 75
+    peripherals:
+      - name: ledc_backlight
+
+  # 360x360 round LCD, ST77916 over QSPI
+  - name: display_lcd
+    chip: st77916
+    type: display_lcd
+    sub_type: spi
+    power_ctrl_device: lcd_power
+    version: default
+    dependencies:
+      espressif/esp_lcd_st77916: "*"
+    config:
+      x_max: 360
+      y_max: 360
+      need_reset: true
+      io_spi_config:
+        cs_gpio_num: 43
+        dc_gpio_num: 40
+        spi_mode: 0
+        pclk_hz: 60000000
+        trans_queue_depth: 6
+        lcd_cmd_bits: 32
+        flags:
+          quad_mode: true
+          psram_dma_direct: true
+      lcd_panel_config:
+        reset_gpio_num: 60
+        flags:
+          reset_active_high: false
+    peripherals:
+      - name: spi_display
+
+  # CST816S capacitive touch (I2C address 0x15 on this board)
+  - name: lcd_touch
+    chip: cst816s
+    type: lcd_touch
+    sub_type: i2c
+    version: default
+    dependencies:
+      espressif/esp_lcd_touch_cst816s: "*"
+    config:
+      touch_config:
+        x_max: 360
+        y_max: 360
+        int_gpio_num: 42
+    peripherals:
+      - name: i2c_master
+        i2c_addr: [0x2a]      # CST816S 7-bit 0x15, 8-bit left-shifted
+
+  # ES8389 DAC -> NS4150 PA on GPIO2
+  - name: audio_dac
+    chip: es8389
+    type: audio_codec
+    version: default
+    power_ctrl_device: audio_power
+    config:
+      adc_enabled: false
+      dac_enabled: true
+      dac_max_channel: 2
+      dac_channel_mask: "11"
+      mclk_enabled: false
+    peripherals:
+      - name: gpio_pa_control
+        # NS4150B gain is 240 kOhm / 100 kOhm (about +7.6 dB).
+        gain: 7.6
+        active_level: 1
+      - name: i2s_audio_out
+      - name: i2c_master
+        address: 0x20
+        frequency: 400000
+
+  # ES8389 ADC <- two analog microphones
+  - name: audio_adc
+    chip: es8389
+    type: audio_codec
+    version: default
+    power_ctrl_device: audio_power
+    config:
+      adc_enabled: true
+      dac_enabled: false
+      adc_max_channel: 4
+      adc_channel_mask: "0111"
+      adc_channel_labels: ['NA', 'RE', 'FR', 'FL']
+      adc_init_gain: 0
+      mclk_enabled: false
+    peripherals:
+      - name: i2s_audio_in
+      - name: i2c_master
+        address: 0x20
+        frequency: 400000
+
+  # SC101IOT DVP camera, SCCB shares i2c_master
+  - name: camera
+    type: camera
+    version: default
+    sub_type: dvp
+    power_ctrl_device: cam_power
+    config:
+      dvp_config:
+        reset_io: -1
+        pwdn_io: -1
+        vsync_io: 8
+        data_width: CAM_CTLR_DATA_WIDTH_8
+        de_io: 53
+        pclk_io: 51
+        xclk_io: 52
+        xclk_freq: 20000000
+        data_io:
+          data_io_0: 57
+          data_io_1: 49
+          data_io_2: 50
+          data_io_3: 48
+          data_io_4: 56
+          data_io_5: 55
+          data_io_6: 54
+          data_io_7: 47
+    peripherals:
+      - name: i2c_master
+        frequency: 100000

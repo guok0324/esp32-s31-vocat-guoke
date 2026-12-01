@@ -1,0 +1,61 @@
+/*
+ * Persistent background music downloader for SD card (/sdcard/music/).
+ * Survives leaving ScreenMusic, supports Pause/Resume via HTTP Range requests,
+ * uses 16 KB HTTP read + 32 KB PSRAM write buffering + WIFI_PS_NONE boost for max speed.
+ */
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace media {
+
+enum class DownloadState : uint8_t {
+    Idle = 0,
+    Downloading,
+    Paused,
+    Done,
+    Error,
+};
+
+struct DownloadStatus {
+    DownloadState state = DownloadState::Idle;
+    std::string song_name;
+    std::string url;
+    std::string final_path;
+    std::string message;
+    int64_t downloaded_bytes = 0;
+    int64_t total_bytes = 0;
+    int percent = 0;
+    int speed_kbps = 0;
+};
+
+class MusicDownloader {
+public:
+    static MusicDownloader &get_instance();
+
+    /* Toggle download for (song_name, url):
+       - Same song & Downloading -> Pause
+       - Same song & Paused -> Resume from saved .part offset
+       - New song / Idle / Done / Error -> Start fresh download */
+    void toggle_or_start(const std::string &song_name, const std::string &url);
+    void pause();
+    void cancel();
+
+    /* Temporarily disable Wi-Fi modem sleep during online music streaming. */
+    void set_stream_boost(bool enable);
+
+    /* Returns local file://sdcard/music/... URL if song is already downloaded, else empty. */
+    std::string find_downloaded_url(const std::string &song_name, const std::string &url) const;
+
+    DownloadStatus status() const;
+
+private:
+    MusicDownloader() = default;
+    void launch_worker_locked();
+    void update_wifi_ps_locked();
+    static void worker_entry(void *arg);
+    void worker_loop();
+};
+
+}  // namespace media

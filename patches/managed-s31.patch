@@ -1,0 +1,345 @@
+--- a/managed_components/espressif__esp_video/src/device/esp_video_dvp_device.c
++++ b/managed_components/espressif__esp_video/src/device/esp_video_dvp_device.c
+@@ -151,6 +151,7 @@
+         .output_data_color_type = common->in_color,
+ #endif
+         .pin_dont_init = true,
++        .bk_buffer_dis = false,
+         .pic_format_jpeg = CAPTURE_VIDEO_GET_FORMAT_PIXEL_FORMAT(common->video) == V4L2_PIX_FMT_JPEG,
+ #if DVP_DRIVER_HAS_EXTERNAL_XTAL
+         .external_xtal = true,
+--- a/managed_components/lvgl__lvgl/src/misc/lv_color.c
++++ b/managed_components/lvgl__lvgl/src/misc/lv_color.c
+@@ -313,26 +313,6 @@
+                          (uint8_t)((c & 0xF) | ((c & 0xF) << 4)));
+ }
+ 
+-uint16_t LV_ATTRIBUTE_FAST_MEM lv_color_16_16_mix(uint16_t c1, uint16_t c2, uint8_t mix)
+-{
+-    if(mix == 255) return c1;
+-    if(mix == 0) return c2;
+-    if(c1 == c2) return c1;
+-
+-    uint16_t ret;
+-
+-    /* Source: https://stackoverflow.com/a/50012418/1999969*/
+-    mix = (uint32_t)((uint32_t)mix + 4) >> 3;
+-
+-    /*0x7E0F81F = 0b00000111111000001111100000011111*/
+-    uint32_t bg = (uint32_t)(c2 | ((uint32_t)c2 << 16)) & 0x7E0F81F;
+-    uint32_t fg = (uint32_t)(c1 | ((uint32_t)c1 << 16)) & 0x7E0F81F;
+-    uint32_t result = ((((fg - bg) * mix) >> 5) + bg) & 0x7E0F81F;
+-    ret = (uint16_t)(result >> 16) | result;
+-
+-    return ret;
+-}
+-
+ lv_color_t lv_color_white(void)
+ {
+     return lv_color_make(0xff, 0xff, 0xff);
+--- a/managed_components/lvgl__lvgl/src/misc/lv_color.h
++++ b/managed_components/lvgl__lvgl/src/misc/lv_color.h
+@@ -378,7 +378,18 @@
+  *                  mix == 255: c1
+  *                  mix == 128: 0.5 x c1 + 0.5 x c2
+  */
+-uint16_t LV_ATTRIBUTE_FAST_MEM lv_color_16_16_mix(uint16_t c1, uint16_t c2, uint8_t mix);
++static inline uint16_t LV_ATTRIBUTE_FAST_MEM lv_color_16_16_mix(uint16_t c1, uint16_t c2, uint8_t mix)
++{
++    if(mix == 255) return c1;
++    if(mix == 0) return c2;
++    if(c1 == c2) return c1;
++
++    mix = (uint32_t)((uint32_t)mix + 4) >> 3;
++    uint32_t bg = (uint32_t)(c2 | ((uint32_t)c2 << 16)) & 0x7E0F81F;
++    uint32_t fg = (uint32_t)(c1 | ((uint32_t)c1 << 16)) & 0x7E0F81F;
++    uint32_t result = ((((fg - bg) * mix) >> 5) + bg) & 0x7E0F81F;
++    return (uint16_t)(result >> 16) | result;
++}
+ 
+ /**
+  * Mix white to a color
+--- a/managed_components/lvgl__lvgl/src/osal/lv_freertos.c
++++ b/managed_components/lvgl__lvgl/src/osal/lv_freertos.c
+@@ -90,13 +90,19 @@
+     pxThread->pTaskArg = xAttr;
+     pxThread->pvStartRoutine = pvStartRoutine;
+ 
+-    BaseType_t xTaskCreateStatus = xTaskCreate(
++    static uint32_t s_core_rr = 0;
++    const BaseType_t core_id = (BaseType_t)((s_core_rr++) & 1U);
++    const UBaseType_t prio = (xSchedPriority >= LV_THREAD_PRIO_HIGH)
++                             ? (tskIDLE_PRIORITY + 7)
++                             : (tskIDLE_PRIORITY + xSchedPriority);
++    BaseType_t xTaskCreateStatus = xTaskCreatePinnedToCore(
+                                        prvRunThread,
+                                        name,
+                                        (configSTACK_DEPTH_TYPE)(usStackSize / sizeof(StackType_t)),
+                                        (void *)pxThread,
+-                                       tskIDLE_PRIORITY + xSchedPriority,
+-                                       &pxThread->xTaskHandle);
++                                       prio,
++                                       &pxThread->xTaskHandle,
++                                       core_id);
+ 
+     /* Ensure that the FreeRTOS task was successfully created. */
+     if(xTaskCreateStatus != pdPASS) {
+--- a/managed_components/lvgl__lvgl/src/draw/sw/lv_draw_sw_border.c
++++ b/managed_components/lvgl__lvgl/src/draw/sw/lv_draw_sw_border.c
+@@ -99,7 +99,8 @@
+ 
+     lv_draw_sw_blend_dsc_t blend_dsc;
+     lv_memzero(&blend_dsc, sizeof(blend_dsc));
+-    lv_opa_t * mask_buf = lv_malloc(draw_area_w);
++    lv_opa_t stack_mask[360];
++    lv_opa_t * mask_buf = (draw_area_w <= (int32_t)sizeof(stack_mask)) ? stack_mask : lv_malloc(draw_area_w);
+     blend_dsc.mask_buf = mask_buf;
+ 
+     void * mask_list[3] = {0};
+@@ -281,7 +282,7 @@
+ 
+     lv_draw_sw_mask_free_param(&mask_rin_param);
+     if(rout > 0) lv_draw_sw_mask_free_param(&mask_rout_param);
+-    lv_free(mask_buf);
++    if(mask_buf != stack_mask) lv_free(mask_buf);
+ 
+ #else
+     LV_UNUSED(t);
+--- a/managed_components/lvgl__lvgl/src/draw/sw/lv_draw_sw_fill.c
++++ b/managed_components/lvgl__lvgl/src/draw/sw/lv_draw_sw_fill.c
+@@ -83,11 +83,12 @@
+ 
+     /*Add a radius mask if there is a radius*/
+     int32_t clipped_w = lv_area_get_width(&clipped_coords);
++    lv_opa_t stack_mask[360];
+     lv_opa_t * mask_buf = NULL;
+     lv_draw_sw_mask_radius_param_t mask_rout_param;
+     void * mask_list[2] = {NULL, NULL};
+     if(rout > 0) {
+-        mask_buf = lv_malloc(clipped_w);
++        mask_buf = (clipped_w <= (int32_t)sizeof(stack_mask)) ? stack_mask : lv_malloc(clipped_w);
+         lv_draw_sw_mask_radius_init(&mask_rout_param, &bg_coords, rout, false);
+         mask_list[0] = &mask_rout_param;
+     }
+@@ -149,6 +150,108 @@
+     }
+ #endif
+ 
++    /* Fast path for opaque solid rounded pills/cards: fill unmasked center in one 32-bit pass,
++       and run radius masks only on the left/right corner caps (cuts masked pixels by ~75%). */
++    if(rout > 0 && grad_dir == LV_GRAD_DIR_NONE && opa >= LV_OPA_MAX) {
++        int32_t mid_x1 = bg_coords.x1 + rout;
++        int32_t mid_x2 = bg_coords.x2 - rout;
++        if(mid_x1 <= mid_x2) {
++            int32_t cx1 = LV_MAX(clipped_coords.x1, mid_x1);
++            int32_t cx2 = LV_MIN(clipped_coords.x2, mid_x2);
++            if(cx1 <= cx2) {
++                blend_area.x1 = cx1;
++                blend_area.x2 = cx2;
++                blend_area.y1 = clipped_coords.y1;
++                blend_area.y2 = clipped_coords.y2;
++                blend_dsc.mask_buf = NULL;
++                blend_dsc.mask_res = LV_DRAW_SW_MASK_RES_FULL_COVER;
++                blend_dsc.opa = LV_OPA_COVER;
++                lv_draw_sw_blend(t, &blend_dsc);
++            }
++
++            int32_t lx1 = clipped_coords.x1;
++            int32_t lx2 = LV_MIN(clipped_coords.x2, mid_x1 - 1);
++            int32_t lw = lx2 - lx1 + 1;
++            int32_t rx1 = LV_MAX(clipped_coords.x1, mid_x2 + 1);
++            int32_t rx2 = clipped_coords.x2;
++            int32_t rw = rx2 - rx1 + 1;
++
++            int32_t sy1 = LV_MAX(clipped_coords.y1, bg_coords.y1 + rout);
++            int32_t sy2 = LV_MIN(clipped_coords.y2, bg_coords.y2 - rout);
++            if(sy1 <= sy2) {
++                blend_dsc.mask_buf = NULL;
++                blend_dsc.mask_res = LV_DRAW_SW_MASK_RES_FULL_COVER;
++                blend_dsc.opa = LV_OPA_COVER;
++                blend_area.y1 = sy1;
++                blend_area.y2 = sy2;
++                if(lw > 0) {
++                    blend_area.x1 = lx1;
++                    blend_area.x2 = lx2;
++                    lv_draw_sw_blend(t, &blend_dsc);
++                }
++                if(rw > 0) {
++                    blend_area.x1 = rx1;
++                    blend_area.x2 = rx2;
++                    lv_draw_sw_blend(t, &blend_dsc);
++                }
++            }
++
++            if(lw > 0 || rw > 0) {
++                blend_dsc.mask_buf = mask_buf;
++                blend_dsc.opa = LV_OPA_COVER;
++                for(h = 0; h < rout; h++) {
++                    int32_t top_y = bg_coords.y1 + h;
++                    int32_t bottom_y = bg_coords.y2 - h;
++                    bool draw_top = (top_y >= clipped_coords.y1 && top_y <= clipped_coords.y2);
++                    bool draw_bot = (bottom_y >= clipped_coords.y1 && bottom_y <= clipped_coords.y2);
++                    if(!draw_top && !draw_bot) continue;
++
++                    if(lw > 0) {
++                        blend_area.x1 = lx1;
++                        blend_area.x2 = lx2;
++                        lv_memset(mask_buf, LV_OPA_COVER, lw);
++                        blend_dsc.mask_res = lv_draw_sw_mask_apply(mask_list, mask_buf, lx1, top_y, lw);
++                        if(blend_dsc.mask_res == LV_DRAW_SW_MASK_RES_FULL_COVER) blend_dsc.mask_res = LV_DRAW_SW_MASK_RES_CHANGED;
++                        if(draw_top) {
++                            blend_area.y1 = top_y;
++                            blend_area.y2 = top_y;
++                            lv_draw_sw_blend(t, &blend_dsc);
++                        }
++                        if(draw_bot) {
++                            blend_area.y1 = bottom_y;
++                            blend_area.y2 = bottom_y;
++                            lv_draw_sw_blend(t, &blend_dsc);
++                        }
++                    }
++
++                    if(rw > 0) {
++                        blend_area.x1 = rx1;
++                        blend_area.x2 = rx2;
++                        lv_memset(mask_buf, LV_OPA_COVER, rw);
++                        blend_dsc.mask_res = lv_draw_sw_mask_apply(mask_list, mask_buf, rx1, top_y, rw);
++                        if(blend_dsc.mask_res == LV_DRAW_SW_MASK_RES_FULL_COVER) blend_dsc.mask_res = LV_DRAW_SW_MASK_RES_CHANGED;
++                        if(draw_top) {
++                            blend_area.y1 = top_y;
++                            blend_area.y2 = top_y;
++                            lv_draw_sw_blend(t, &blend_dsc);
++                        }
++                        if(draw_bot) {
++                            blend_area.y1 = bottom_y;
++                            blend_area.y2 = bottom_y;
++                            lv_draw_sw_blend(t, &blend_dsc);
++                        }
++                    }
++                }
++            }
++
++            if(mask_buf) {
++                if(mask_buf != stack_mask) lv_free(mask_buf);
++                lv_draw_sw_mask_free_param(&mask_rout_param);
++            }
++            return;
++        }
++    }
++
+     /* Draw the top of the rectangle line by line and mirror it to the bottom. */
+     for(h = 0; h < rout; h++) {
+         int32_t top_y = bg_coords.y1 + h;
+@@ -320,7 +423,7 @@
+     }
+ 
+     if(mask_buf) {
+-        lv_free(mask_buf);
++        if(mask_buf != stack_mask) lv_free(mask_buf);
+         lv_draw_sw_mask_free_param(&mask_rout_param);
+     }
+     if(grad) {
+--- a/managed_components/lvgl__lvgl/src/draw/sw/blend/lv_draw_sw_blend_to_rgb565.c
++++ b/managed_components/lvgl__lvgl/src/draw/sw/blend/lv_draw_sw_blend_to_rgb565.c
+@@ -359,27 +359,47 @@
+     /*Masked with full opacity*/
+     else if(mask && opa >= LV_OPA_MAX) {
+         if(LV_RESULT_INVALID == LV_DRAW_SW_COLOR_BLEND_TO_RGB565_WITH_MASK(dsc)) {
++            const uint32_t c32 = (uint32_t)color16 | ((uint32_t)color16 << 16);
+             for(y = 0; y < h; y++) {
+                 x = 0;
+-                if((lv_uintptr_t)(mask) & 0x1) {
+-                    dest_buf_u16[x] = lv_color_16_16_mix(color16, dest_buf_u16[x], mask[x]);
++                while(x < w && (((lv_uintptr_t)&mask[x]) & 0x3)) {
++                    uint8_t m = mask[x];
++                    if(m == 0xFF) dest_buf_u16[x] = color16;
++                    else if(m != 0) dest_buf_u16[x] = lv_color_16_16_mix(color16, dest_buf_u16[x], m);
+                     x++;
+                 }
+ 
+-                for(; x <= w - 2; x += 2) {
+-                    uint16_t mask16 = *((uint16_t *)&mask[x]);
+-                    if(mask16 == 0xFFFF) {
+-                        dest_buf_u16[x + 0] = color16;
+-                        dest_buf_u16[x + 1] = color16;
+-                    }
+-                    else if(mask16 != 0) {
+-                        dest_buf_u16[x + 0] = lv_color_16_16_mix(color16, dest_buf_u16[x + 0], mask[x + 0]);
+-                        dest_buf_u16[x + 1] = lv_color_16_16_mix(color16, dest_buf_u16[x + 1], mask[x + 1]);
+-                    }
+-                }
+-
+-                for(; x < w ; x++) {
+-                    dest_buf_u16[x] = lv_color_16_16_mix(color16, dest_buf_u16[x], mask[x]);
++                for(; x <= w - 4; x += 4) {
++                    uint32_t mask32 = *((const uint32_t *)&mask[x]);
++                    if(mask32 == 0xFFFFFFFFU) {
++                        if((((lv_uintptr_t)&dest_buf_u16[x]) & 0x3) == 0) {
++                            uint32_t * d32 = (uint32_t *)&dest_buf_u16[x];
++                            d32[0] = c32;
++                            d32[1] = c32;
++                        }
++                        else {
++                            dest_buf_u16[x + 0] = color16;
++                            dest_buf_u16[x + 1] = color16;
++                            dest_buf_u16[x + 2] = color16;
++                            dest_buf_u16[x + 3] = color16;
++                        }
++                    }
++                    else if(mask32 != 0U) {
++                        uint8_t m0 = (uint8_t)(mask32);
++                        uint8_t m1 = (uint8_t)(mask32 >> 8);
++                        uint8_t m2 = (uint8_t)(mask32 >> 16);
++                        uint8_t m3 = (uint8_t)(mask32 >> 24);
++                        if(m0) dest_buf_u16[x + 0] = (m0 == 0xFF) ? color16 : lv_color_16_16_mix(color16, dest_buf_u16[x + 0], m0);
++                        if(m1) dest_buf_u16[x + 1] = (m1 == 0xFF) ? color16 : lv_color_16_16_mix(color16, dest_buf_u16[x + 1], m1);
++                        if(m2) dest_buf_u16[x + 2] = (m2 == 0xFF) ? color16 : lv_color_16_16_mix(color16, dest_buf_u16[x + 2], m2);
++                        if(m3) dest_buf_u16[x + 3] = (m3 == 0xFF) ? color16 : lv_color_16_16_mix(color16, dest_buf_u16[x + 3], m3);
++                    }
++                }
++
++                for(; x < w; x++) {
++                    uint8_t m = mask[x];
++                    if(m == 0xFF) dest_buf_u16[x] = color16;
++                    else if(m != 0) dest_buf_u16[x] = lv_color_16_16_mix(color16, dest_buf_u16[x], m);
+                 }
+                 dest_buf_u16 = drawbuf_next_row(dest_buf_u16, dest_stride);
+                 mask += mask_stride;
+--- a/managed_components/espressif__esp_cam_sensor/sensors/sc101iot/sc101iot.c
++++ b/managed_components/espressif__esp_cam_sensor/sensors/sc101iot/sc101iot.c
+@@ -221,12 +221,11 @@
+ static esp_err_t sc101iot_write_reg_bits_a16v8(esp_sccb_io_handle_t sccb_handle, uint16_t reg, uint8_t offset, uint8_t length, uint8_t value)
+ {
+     esp_err_t ret = ESP_OK;
++    /* S31 Vocat: do NOT read-modify-write here -- register reads are corrupted
++       while the BMI270 shares address 0x68. The registers touched through this
++       helper (0x0100 stream, 0x3103 soft reset, 0x3221 mirror/flip) all have a
++       reset value of 0x00, so writing the masked value directly is correct. */
+     uint8_t reg_data = 0;
+-
+-    ret = sc101iot_read_a16v8(sccb_handle, reg, &reg_data);
+-    if (ret != ESP_OK) {
+-        return ret;
+-    }
+     uint8_t mask = ((1 << length) - 1) << offset;
+     value = (reg_data & ~mask) | ((value << offset) & mask);
+     ret = sc101iot_write_a16v8(sccb_handle, reg, value);
+@@ -559,12 +558,14 @@
+         goto err_free_handler;
+     }
+ 
++    /* S31 Vocat: BMI270 shares I2C address 0x68 with SC101IOT, so the ID read
++       returns a corrupted (AND-ed) value. Trust the hardware and continue. */
+     if (sc101iot_get_sensor_id(dev, &dev->id) != ESP_OK) {
+-        ESP_LOGE(TAG, "Get sensor ID failed");
+-        goto err_free_handler;
++        ESP_LOGW(TAG, "Get sensor ID failed (address 0x68 shared with BMI270), assume SC101IOT");
++        dev->id.pid = SC101IOT_PID;
+     } else if (dev->id.pid != SC101IOT_PID) {
+-        ESP_LOGE(TAG, "Camera sensor is not SC101IOT, PID=0x%x", dev->id.pid);
+-        goto err_free_handler;
++        ESP_LOGW(TAG, "PID=0x%x != SC101IOT (0x%x), assume SC101IOT", dev->id.pid, SC101IOT_PID);
++        dev->id.pid = SC101IOT_PID;
+     }
+     ESP_LOGI(TAG, "Detected Camera sensor PID=0x%x", dev->id.pid);
+ 

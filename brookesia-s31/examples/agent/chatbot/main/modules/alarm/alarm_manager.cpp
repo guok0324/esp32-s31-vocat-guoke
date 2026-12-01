@@ -1,0 +1,614 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: CC0-1.0
+ */
+#include "alarm_manager.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "lvgl.h"
+#include "nvs.h"
+
+#include "brookesia/service_helper.hpp"
+#include "modules/config/watch_config.hpp"
+#include "modules/display/display.hpp"
+#include "modules/display/screens/ambient_bg.hpp"
+#include "modules/display/screens/common.hpp"
+#include "modules/general_services.hpp"
+
+extern lv_font_t font_ui_14;
+extern lv_font_t font_ui_20;
+extern lv_font_t font_ui_28;
+extern lv_font_t font_icons;
+extern lv_font_t font_icons_28;
+
+namespace watch_alarm {
+namespace {
+
+using namespace esp_brookesia;
+using AudioHelper = service::helper::Audio;
+using AudioPlaybackHelper = service::helper::AudioPlayback;
+
+constexpr const char *TAG = "AlarmMgr";
+constexpr const char *kNvsNamespace = "watch_alarm";
+constexpr const char *kNvsBlobKey = "items_v1";
+constexpr size_t kMaxNotifications = 8;
+
+#pragma pack(push, 1)
+struct PackedAlarm {
+    uint8_t id;
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t repeat_mask;
+    uint8_t enabled;
+    char label[27];
+};
+struct PackedBlob {
+    uint32_t magic;
+    uint8_t count;
+    PackedAlarm items[kMaxAlarms];
+};
+#pragma pack(pop)
+
+constexpr uint32_t kBlobMagic = 0x414C4D31; /* "ALM1" */
+
+std::mutex s_mu;
+std::vector<AlarmItem> s_alarms;
+std::vector<NotificationItem> s_notifications;
+uint32_t s_next_notify_id = 1;
+bool s_initialized = false;
+esp_timer_handle_t s_tick_timer = nullptr;
+
+bool s_ringing = false;
+AlarmItem s_ringing_item{};
+int64_t s_last_fired_epoch_min = -1;
+int64_t s_snooze_target_epoch_sec = 0;
+AlarmItem s_snooze_item{};
+
+lv_obj_t *s_ring_overlay = nullptr;
+bool s_ring_was_emote = false;
+
+int minutes_until_alarm(const AlarmItem &a, const struct tm &tm_now)
+{
+    const int cur_min_of_day = tm_now.tm_hour * 60 + tm_now.tm_min;
+    const int target_min_of_day = static_cast<int>(a.hour) * 60 + static_cast<int>(a.minute);
+
+    if (a.repeat_mask == 0) {
+        int diff = target_min_of_day - cur_min_of_day;
+        if (diff <= 0) {
+            diff += 24 * 60;
+        }
+        return diff;
+    }
+
+    for (int day_offset = 0; day_offset <= 7; ++day_offset) {
+        const int wday = (tm_now.tm_wday + day_offset) % 7;
+        if ((a.repeat_mask & (1u << wday)) == 0) {
+            continue;
+        }
+        const int diff = day_offset * 24 * 60 + (target_min_of_day - cur_min_of_day);
+        if (diff > 0) {
+            return diff;
+        }
+    }
+    return 24 * 60;
+}
+
+bool is_clock_valid(const struct tm &tm_now)
+{
+    return (tm_now.tm_year + 1900) >= 2024;
+}
+
+} // namespace
+
+std::string format_repeat_mask(uint8_t mask)
+{
+    if (mask == 0x00) return "仅一次";
+    if (mask == 0x7F) return "每天";
+    if (mask == 0x3E) return "工作日";
+    if (mask == 0x41) return "周末";
+    static const char *kDays[7] = {"日", "一", "二", "三", "四", "五", "六"};
+    std::string out = "周";
+    for (int i = 1; i <= 7; ++i) {
+        const int bit = i % 7;
+        if (mask & (1u << bit)) {
+            out += kDays[bit];
+        }
+    }
+    return out;
+}
+
+AlarmManager &AlarmManager::get_instance()
+{
+    static AlarmManager inst;
+    return inst;
+}
+
+void AlarmManager::init()
+{
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (s_initialized) {
+            return;
+        }
+        s_initialized = true;
+    }
+
+    load_from_nvs();
+
+    esp_timer_create_args_t args{};
+    args.callback = [](void *arg) {
+        static_cast<AlarmManager *>(arg)->check_tick();
+    };
+    args.arg = this;
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = "alarm_1hz";
+    if (esp_timer_create(&args, &s_tick_timer) == ESP_OK && s_tick_timer != nullptr) {
+        esp_timer_start_periodic(s_tick_timer, 1000000ULL);
+    }
+    ESP_LOGI(TAG, "AlarmManager initialized (%u alarms loaded)", static_cast<unsigned>(s_alarms.size()));
+}
+
+void AlarmManager::load_from_nvs()
+{
+    PackedBlob blob{};
+    bool ok = watch_config::run_on_internal_stack([&blob]() -> bool {
+        nvs_handle_t h = 0;
+        if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) {
+            return false;
+        }
+        size_t len = sizeof(blob);
+        const esp_err_t err = nvs_get_blob(h, kNvsBlobKey, &blob, &len);
+        nvs_close(h);
+        return err == ESP_OK && len == sizeof(blob) && blob.magic == kBlobMagic;
+    });
+
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_alarms.clear();
+    if (!ok) {
+        return;
+    }
+    const size_t n = std::min<size_t>(blob.count, kMaxAlarms);
+    for (size_t i = 0; i < n; ++i) {
+        const auto &p = blob.items[i];
+        if (p.id == 0 || p.hour > 23 || p.minute > 59) continue;
+        AlarmItem item{};
+        item.id = p.id;
+        item.hour = p.hour;
+        item.minute = p.minute;
+        item.repeat_mask = p.repeat_mask & 0x7F;
+        item.enabled = (p.enabled != 0);
+        char lbuf[sizeof(p.label) + 1]{};
+        std::memcpy(lbuf, p.label, sizeof(p.label));
+        item.label = lbuf[0] ? std::string(lbuf) : std::string("闹钟");
+        s_alarms.push_back(std::move(item));
+    }
+}
+
+void AlarmManager::save_to_nvs_locked()
+{
+    PackedBlob blob{};
+    blob.magic = kBlobMagic;
+    blob.count = static_cast<uint8_t>(std::min(s_alarms.size(), kMaxAlarms));
+    for (size_t i = 0; i < blob.count; ++i) {
+        const auto &a = s_alarms[i];
+        auto &p = blob.items[i];
+        p.id = a.id;
+        p.hour = a.hour;
+        p.minute = a.minute;
+        p.repeat_mask = a.repeat_mask;
+        p.enabled = a.enabled ? 1 : 0;
+        std::snprintf(p.label, sizeof(p.label), "%s", a.label.c_str());
+    }
+
+    /* Persist asynchronously on backend worker or synchronously on internal stack. */
+    watch_config::run_on_internal_stack([blob]() -> bool {
+        nvs_handle_t h = 0;
+        if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) {
+            return false;
+        }
+        const esp_err_t e1 = nvs_set_blob(h, kNvsBlobKey, &blob, sizeof(blob));
+        const esp_err_t e2 = (e1 == ESP_OK) ? nvs_commit(h) : e1;
+        nvs_close(h);
+        return e2 == ESP_OK;
+    });
+}
+
+std::vector<AlarmItem> AlarmManager::list_alarms() const
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    return s_alarms;
+}
+
+uint8_t AlarmManager::upsert_alarm(AlarmItem item)
+{
+    item.hour = static_cast<uint8_t>(std::clamp<int>(item.hour, 0, 23));
+    item.minute = static_cast<uint8_t>(std::clamp<int>(item.minute, 0, 59));
+    item.repeat_mask &= 0x7F;
+    if (item.label.empty()) {
+        item.label = "闹钟";
+    } else if (item.label.size() > 24) {
+        item.label.resize(24);
+    }
+
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (item.id != 0) {
+        for (auto &existing : s_alarms) {
+            if (existing.id == item.id) {
+                existing = item;
+                save_to_nvs_locked();
+                return existing.id;
+            }
+        }
+    }
+    if (s_alarms.size() >= kMaxAlarms) {
+        return 0;
+    }
+    uint8_t next_id = 1;
+    while (next_id <= 200) {
+        bool used = false;
+        for (const auto &a : s_alarms) {
+            if (a.id == next_id) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) break;
+        ++next_id;
+    }
+    item.id = next_id;
+    s_alarms.push_back(item);
+    std::sort(s_alarms.begin(), s_alarms.end(), [](const AlarmItem &x, const AlarmItem &y) {
+        return (x.hour * 60 + x.minute) < (y.hour * 60 + y.minute);
+    });
+    save_to_nvs_locked();
+    return item.id;
+}
+
+bool AlarmManager::set_enabled(uint8_t id, bool enabled)
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    for (auto &a : s_alarms) {
+        if (a.id == id) {
+            if (a.enabled != enabled) {
+                a.enabled = enabled;
+                save_to_nvs_locked();
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AlarmManager::remove_alarm(uint8_t id)
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    const auto it = std::remove_if(s_alarms.begin(), s_alarms.end(), [id](const AlarmItem &a) {
+        return a.id == id;
+    });
+    if (it == s_alarms.end()) {
+        return false;
+    }
+    s_alarms.erase(it, s_alarms.end());
+    save_to_nvs_locked();
+    return true;
+}
+
+std::vector<UpcomingAlarm> AlarmManager::upcoming_alarms(int within_minutes) const
+{
+    std::vector<UpcomingAlarm> out;
+    time_t now = std::time(nullptr);
+    struct tm tm_now{};
+    localtime_r(&now, &tm_now);
+    if (!is_clock_valid(tm_now)) {
+        return out;
+    }
+
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (s_snooze_target_epoch_sec > static_cast<int64_t>(now)) {
+        const int mins = static_cast<int>((s_snooze_target_epoch_sec - static_cast<int64_t>(now) + 59) / 60);
+        if (mins <= within_minutes) {
+            out.push_back(UpcomingAlarm{s_snooze_item, mins, true});
+        }
+    }
+    for (const auto &a : s_alarms) {
+        if (!a.enabled) continue;
+        const int mins = minutes_until_alarm(a, tm_now);
+        if (mins <= within_minutes) {
+            out.push_back(UpcomingAlarm{a, mins, false});
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const UpcomingAlarm &x, const UpcomingAlarm &y) {
+        return x.minutes_until < y.minutes_until;
+    });
+    return out;
+}
+
+std::optional<UpcomingAlarm> AlarmManager::nearest_alarm() const
+{
+    time_t now = std::time(nullptr);
+    struct tm tm_now{};
+    localtime_r(&now, &tm_now);
+    const bool valid_time = is_clock_valid(tm_now);
+
+    std::lock_guard<std::mutex> lock(s_mu);
+    std::optional<UpcomingAlarm> best;
+    if (valid_time && s_snooze_target_epoch_sec > static_cast<int64_t>(now)) {
+        const int mins = static_cast<int>((s_snooze_target_epoch_sec - static_cast<int64_t>(now) + 59) / 60);
+        best = UpcomingAlarm{s_snooze_item, mins, true};
+    }
+    for (const auto &a : s_alarms) {
+        if (!a.enabled) continue;
+        const int mins = valid_time ? minutes_until_alarm(a, tm_now) : (a.hour * 60 + a.minute);
+        if (!best.has_value() || mins < best->minutes_until) {
+            best = UpcomingAlarm{a, mins, false};
+        }
+    }
+    return best;
+}
+
+void AlarmManager::check_tick()
+{
+    time_t now = std::time(nullptr);
+    struct tm tm_now{};
+    localtime_r(&now, &tm_now);
+    if (!is_clock_valid(tm_now)) {
+        return;
+    }
+
+    AlarmItem fired{};
+    bool should_fire = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (s_ringing) {
+            return;
+        }
+        if (s_snooze_target_epoch_sec > 0 && static_cast<int64_t>(now) >= s_snooze_target_epoch_sec) {
+            s_snooze_target_epoch_sec = 0;
+            fired = s_snooze_item;
+            should_fire = true;
+        } else {
+            const int64_t epoch_min = static_cast<int64_t>(now) / 60;
+            if (epoch_min != s_last_fired_epoch_min) {
+                for (auto &a : s_alarms) {
+                    if (!a.enabled) continue;
+                    if (a.hour == tm_now.tm_hour && a.minute == tm_now.tm_min) {
+                        const bool day_ok = (a.repeat_mask == 0) || ((a.repeat_mask & (1u << tm_now.tm_wday)) != 0);
+                        if (day_ok) {
+                            s_last_fired_epoch_min = epoch_min;
+                            fired = a;
+                            should_fire = true;
+                            if (a.repeat_mask == 0) {
+                                a.enabled = false;
+                                save_to_nvs_locked();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (should_fire) {
+        trigger_alarm_ring(fired);
+    }
+}
+
+void AlarmManager::trigger_alarm_ring(const AlarmItem &item)
+{
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_ringing = true;
+        s_ringing_item = item;
+    }
+    ESP_LOGI(TAG, "Alarm ringing: %02u:%02u (%s)", item.hour, item.minute, item.label.c_str());
+
+    /* Override mute mode so alarms always ring audibly (restored on dismiss). */
+    GeneralServices::get_instance().set_alarm_audio_override(true, 70);
+
+    if (AudioPlaybackHelper::is_running()) {
+        AudioHelper::PlayUrlConfig cfg{};
+        cfg.interrupt = true;
+        cfg.loop_count = 15;
+        cfg.loop_interval_ms = 1000;
+        AudioPlaybackHelper::call_function_async(
+            AudioPlaybackHelper::FunctionId::Play,
+            std::string("file://littlefs/xiaozhi/0.mp3"),
+            BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object());
+    }
+
+    show_ring_overlay(item);
+}
+
+void AlarmManager::show_ring_overlay(const AlarmItem &item)
+{
+    Display::get_instance().send_display_task([this, item]() {
+        hide_ring_overlay();
+
+        s_ring_was_emote = (Display::get_instance().current_screen_name() ==
+                            BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote));
+        if (s_ring_was_emote) {
+            Display::get_instance().force_lvgl_overlay(true);
+        }
+
+        lv_obj_t *top = lv_layer_top();
+        if (top == nullptr) return;
+
+        s_ring_overlay = lv_obj_create(top);
+        lv_obj_remove_style_all(s_ring_overlay);
+        lv_obj_set_size(s_ring_overlay, 360, 360);
+        lv_obj_set_pos(s_ring_overlay, 0, 0);
+        lv_obj_set_style_bg_color(s_ring_overlay, lv_color_hex(0x02060B), 0);
+        lv_obj_set_style_bg_opa(s_ring_overlay, LV_OPA_COVER, 0);
+        lv_obj_add_flag(s_ring_overlay, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(s_ring_overlay, LV_OBJ_FLAG_SCROLLABLE);
+        watch_ui::attach_ambient_blue_bg(s_ring_overlay);
+
+        lv_obj_t *ico = lv_label_create(s_ring_overlay);
+        lv_obj_set_style_text_font(ico, &font_icons_28, 0);
+        lv_obj_set_style_text_color(ico, lv_color_hex(watch_ui::C_AMBER), 0);
+        lv_label_set_text(ico, WI_CLOCK);
+        lv_obj_align(ico, LV_ALIGN_TOP_MID, 0, 48);
+
+        char tbuf[16];
+        std::snprintf(tbuf, sizeof(tbuf), "%02u:%02u", item.hour, item.minute);
+        lv_obj_t *time_lbl = lv_label_create(s_ring_overlay);
+        lv_obj_set_style_text_font(time_lbl, &font_ui_28, 0);
+        lv_obj_set_style_text_color(time_lbl, lv_color_white(), 0);
+        lv_label_set_text(time_lbl, tbuf);
+        lv_obj_align(time_lbl, LV_ALIGN_TOP_MID, 0, 94);
+
+        lv_obj_t *name_lbl = lv_label_create(s_ring_overlay);
+        lv_obj_set_style_text_font(name_lbl, &font_ui_20, 0);
+        lv_obj_set_style_text_color(name_lbl, lv_color_hex(watch_ui::blueos::C_TEXT_MUTED), 0);
+        lv_label_set_text(name_lbl, item.label.c_str());
+        lv_obj_align(name_lbl, LV_ALIGN_TOP_MID, 0, 140);
+
+        auto make_ring_btn = [&](int x, int w, const char *txt, uint32_t bg, lv_event_cb_t cb) {
+            lv_obj_t *btn = lv_obj_create(s_ring_overlay);
+            watch_ui::style_card(btn, bg, 26, watch_ui::blueos::C_GLASS_RIM);
+            watch_ui::attach_press_style(btn, watch_ui::blueos::C_GLASS_PRESS);
+            lv_obj_set_size(btn, w, 52);
+            lv_obj_set_pos(btn, x, 224);
+            lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(btn, cb, LV_EVENT_SHORT_CLICKED, this);
+            lv_obj_t *l = lv_label_create(btn);
+            lv_obj_set_style_text_font(l, &font_ui_20, 0);
+            lv_obj_set_style_text_color(l, lv_color_white(), 0);
+            lv_label_set_text(l, txt);
+            lv_obj_center(l);
+        };
+
+        make_ring_btn(46, 126, "稍后5分", watch_ui::blueos::C_GLASS_CARD, [](lv_event_t *e) {
+            static_cast<AlarmManager *>(lv_event_get_user_data(e))->snooze_ringing(5);
+        });
+        make_ring_btn(188, 126, "关闭", watch_ui::blueos::C_MUTE_RED, [](lv_event_t *e) {
+            static_cast<AlarmManager *>(lv_event_get_user_data(e))->dismiss_ringing();
+        });
+        lv_obj_invalidate(s_ring_overlay);
+    });
+}
+
+void AlarmManager::hide_ring_overlay()
+{
+    if (s_ring_overlay != nullptr) {
+        lv_obj_delete(s_ring_overlay);
+        s_ring_overlay = nullptr;
+    }
+    if (s_ring_was_emote) {
+        s_ring_was_emote = false;
+        Display::get_instance().force_lvgl_overlay(false);
+    }
+}
+
+bool AlarmManager::is_ringing() const
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    return s_ringing;
+}
+
+std::optional<AlarmItem> AlarmManager::ringing_alarm() const
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (!s_ringing) return std::nullopt;
+    return s_ringing_item;
+}
+
+void AlarmManager::dismiss_ringing()
+{
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (!s_ringing) return;
+        s_ringing = false;
+    }
+    if (AudioPlaybackHelper::is_running()) {
+        AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Stop);
+    }
+    GeneralServices::get_instance().set_alarm_audio_override(false);
+    Display::get_instance().send_display_task([this]() {
+        hide_ring_overlay();
+    });
+}
+
+void AlarmManager::snooze_ringing(int snooze_minutes)
+{
+    AlarmItem item{};
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (!s_ringing) return;
+        item = s_ringing_item;
+        s_ringing = false;
+        const time_t now = std::time(nullptr);
+        s_snooze_target_epoch_sec = static_cast<int64_t>(now) + static_cast<int64_t>(snooze_minutes) * 60LL;
+        time_t snooze_t = static_cast<time_t>(s_snooze_target_epoch_sec);
+        struct tm tm_s{};
+        localtime_r(&snooze_t, &tm_s);
+        item.hour = static_cast<uint8_t>(tm_s.tm_hour);
+        item.minute = static_cast<uint8_t>(tm_s.tm_min);
+        s_snooze_item = item;
+    }
+    if (AudioPlaybackHelper::is_running()) {
+        AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Stop);
+    }
+    GeneralServices::get_instance().set_alarm_audio_override(false);
+    Display::get_instance().send_display_task([this]() {
+        hide_ring_overlay();
+    });
+}
+
+uint32_t AlarmManager::push_notification(const std::string &title, const std::string &body, const std::string &source)
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    NotificationItem n{};
+    n.id = s_next_notify_id++;
+    n.title = title.empty() ? "通知" : title;
+    n.body = body;
+    n.source = source.empty() ? "系统" : source;
+    n.created_us = esp_timer_get_time();
+    if (n.title.size() > 48) n.title.resize(48);
+    if (n.body.size() > 120) n.body.resize(120);
+    s_notifications.insert(s_notifications.begin(), std::move(n));
+    if (s_notifications.size() > kMaxNotifications) {
+        s_notifications.resize(kMaxNotifications);
+    }
+    return s_notifications.front().id;
+}
+
+std::vector<NotificationItem> AlarmManager::list_notifications() const
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    return s_notifications;
+}
+
+bool AlarmManager::dismiss_notification(uint32_t id)
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    const auto it = std::remove_if(s_notifications.begin(), s_notifications.end(), [id](const NotificationItem &n) {
+        return n.id == id;
+    });
+    if (it == s_notifications.end()) return false;
+    s_notifications.erase(it, s_notifications.end());
+    return true;
+}
+
+void AlarmManager::clear_notifications()
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_notifications.clear();
+}
+
+size_t AlarmManager::unread_count() const
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    return s_notifications.size();
+}
+
+} // namespace watch_alarm
