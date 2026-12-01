@@ -90,10 +90,15 @@ bool Display::start(const Config &config)
 
     memchk("display svc start");
     BROOKESIA_CHECK_FALSE_RETURN(start_display_service(), false, "Failed to start display service");
+    /* Keep backlight OFF while ST77916 GRAM is uninitialized and services boot (eliminates boot snow) */
+    (void)DisplayHelper::call_function_sync(
+        DisplayHelper::FunctionId::SetBacklightOnOff,
+        display_output_id_,
+        false,
+        service::helper::Timeout(500)
+    );
     memchk("display svc done");
 
-    // Start LVGL first and immediately paint pure-black boot splash BEFORE turning backlight ON
-    // so ST77916 uninitialized power-on GRAM snow ("花屏") is never visible.
     BROOKESIA_CHECK_FALSE_RETURN(
         start_lvgl_display_source(), false, "Failed to start LVGL"
     );
@@ -103,27 +108,42 @@ bool Display::start(const Config &config)
     );
     memchk("lvgl done");
 
+    /* Defer Emote source activation until our LVGL boot animation completes cleanly */
     boot_splash_active_.store(true, std::memory_order_release);
     boot_backlight_on_.store(false, std::memory_order_release);
     deferred_post_boot_source_.store(static_cast<uint8_t>(DrawSource::Emote), std::memory_order_release);
-    BROOKESIA_CHECK_FALSE_RETURN(
-        set_active_source_role(DrawSource::Lvgl, [this]() {
-            start_boot_splash();
-        }),
-        false, "Failed to activate LVGL source for boot splash"
-    );
 
     BROOKESIA_CHECK_FALSE_RETURN(
         start_expression_emote_assets(), false, "Failed to start expression emote"
     );
     memchk("emote assets done");
+    /* Configure Display::TASK_GROUP_NAME (with esp_lv_adapter_lock) BEFORE touching LVGL objects */
     BROOKESIA_CHECK_FALSE_RETURN(start_ui_state_machine(), false, "Failed to start UI state machine");
 
     // Start gesture detection
     BROOKESIA_CHECK_FALSE_RETURN(start_gesture(), false, "Failed to start gesture");
 
-    /* Safety fallback: ensure backlight always turns on even if splash callback was delayed */
-    auto fallback_bl = [this]() {
+    /* Synchronously bind LVGL as active display source, then run the 60 FPS boot splash on Display task group */
+    auto lvgl_src_ret = DisplayHelper::call_function_sync(
+        DisplayHelper::FunctionId::SetActiveSourceRole,
+        std::string(),
+        std::string(gui::lvgl::DISPLAY_SOURCE_ROLE),
+        service::helper::Timeout(1000)
+    );
+    if (lvgl_src_ret.has_value()) {
+        send_display_task([this]() {
+            start_boot_splash();
+        });
+    } else {
+        ESP_LOGW("Display", "Failed to activate LVGL for boot splash (%s), skipping directly to Emote",
+                 lvgl_src_ret.error().c_str());
+        send_display_task([this]() {
+            finish_boot_splash();
+        });
+    }
+
+    /* Guaranteed backlight + splash exit safety watchdogs (prevents ever staying black or touch-locked) */
+    task_scheduler_->post_delayed([this]() {
         if (!boot_backlight_on_.exchange(true, std::memory_order_acq_rel)) {
             DisplayHelper::call_function_async(
                 DisplayHelper::FunctionId::SetBacklightOnOff,
@@ -131,16 +151,22 @@ bool Display::start(const Config &config)
                 true
             );
         }
-    };
+    }, 600);
+    task_scheduler_->post_delayed([this]() {
+        if (boot_splash_active_.load(std::memory_order_acquire)) {
+            ESP_LOGW("Display", "Boot splash watchdog forcing exit to Emote");
+            send_display_task([this]() {
+                finish_boot_splash();
+            });
+        }
+    }, 3600);
+
 #if UI_DEBUG_SHOT
     auto debug_launcher_task = [this]() {
         ui_state_machine_->trigger_action("ScrollLeft");
     };
     task_scheduler_->post_delayed(debug_launcher_task, 8000);
 #endif
-
-    auto post_delayed_ret = task_scheduler_->post_delayed(fallback_bl, 1500);
-    BROOKESIA_CHECK_FALSE_RETURN(post_delayed_ret, false, "Failed to post delayed task");
 
     return true;
 }
@@ -173,6 +199,7 @@ void Display::start_boot_splash()
 
     /* Flush clean pure-black frame to ST77916 GRAM BEFORE backlight turns ON */
     lv_refr_now(nullptr);
+    ESP_LOGI("Display", "Boot splash started (pure black flushed, scheduling backlight ON)");
 
     if (task_scheduler_) {
         task_scheduler_->post_delayed([this]() {
@@ -182,8 +209,9 @@ void Display::start_boot_splash()
                     display_output_id_,
                     true
                 );
+                ESP_LOGI("Display", "Boot splash backlight ON");
             }
-        }, 90);
+        }, 70);
     }
 
     /* Animated inner stage container (faded smoothly to black at exit) */
@@ -424,7 +452,7 @@ void Display::start_boot_splash()
     lv_anim_set_duration(&a_vopa, 400);
     lv_anim_start(&a_vopa);
 
-    /* Fade stage cleanly to black at 2350ms, then hand over display to Emote at 2720ms */
+    /* Fade stage cleanly to black at 2200ms, then hand over display to Emote at 2580ms via TaskScheduler */
     lv_anim_t a_exit;
     lv_anim_init(&a_exit);
     lv_anim_set_var(&a_exit, boot_stage_);
@@ -432,32 +460,44 @@ void Display::start_boot_splash()
         lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
     });
     lv_anim_set_values(&a_exit, LV_OPA_COVER, 0);
-    lv_anim_set_delay(&a_exit, 2350);
+    lv_anim_set_delay(&a_exit, 2200);
     lv_anim_set_duration(&a_exit, 320);
     lv_anim_start(&a_exit);
 
-    lv_timer_t *done_tm = lv_timer_create([](lv_timer_t *tm) {
-        auto *self = static_cast<Display *>(lv_timer_get_user_data(tm));
-        lv_timer_delete(tm);
-        if (self) {
-            self->finish_boot_splash();
-        }
-    }, 2720, this);
-    if (done_tm) {
-        lv_timer_set_repeat_count(done_tm, 1);
+    if (task_scheduler_) {
+        task_scheduler_->post_delayed([this]() {
+            send_display_task([this]() {
+                finish_boot_splash();
+            });
+        }, 2580);
+    } else {
+        finish_boot_splash();
     }
 }
 
 void Display::finish_boot_splash()
 {
+    if (!boot_splash_active_.exchange(false, std::memory_order_acq_rel) && boot_overlay_ == nullptr) {
+        return;
+    }
     if (boot_overlay_ != nullptr) {
         lv_obj_delete(boot_overlay_);
         boot_overlay_ = nullptr;
         boot_stage_ = nullptr;
     }
-    boot_splash_active_.store(false, std::memory_order_release);
+    if (!boot_backlight_on_.exchange(true, std::memory_order_acq_rel)) {
+        DisplayHelper::call_function_async(
+            DisplayHelper::FunctionId::SetBacklightOnOff,
+            display_output_id_,
+            true
+        );
+    }
     const auto target = static_cast<DrawSource>(deferred_post_boot_source_.load(std::memory_order_acquire));
+    ESP_LOGI("Display", "Boot splash finished -> activating source=%d", static_cast<int>(target));
     set_active_source_role(target);
+    if (target == DrawSource::Emote && EmoteHelper::is_available()) {
+        EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+    }
 }
 
 bool Display::start_display_service()
