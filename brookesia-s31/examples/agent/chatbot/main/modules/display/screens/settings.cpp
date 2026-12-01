@@ -19,6 +19,8 @@
 
 #include "boost/format.hpp"
 #include "private/utils.hpp"
+#include "modules/cloud/cloud_client.hpp"
+#include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
@@ -211,16 +213,8 @@ bool ScreenSettings::on_enter(const std::string &from_state, const std::string &
     if (refresh_timer_ == nullptr) {
         refresh_timer_ = lv_timer_create([](lv_timer_t * timer) {
             auto *self = static_cast<ScreenSettings *>(lv_timer_get_user_data(timer));
-            if (self != nullptr && self->current_page_ == Page::About && self->label_about_detail_ != nullptr) {
-                esp_chip_info_t chip_info = {};
-                esp_chip_info(&chip_info);
-                std::string text = (boost::format("型号: ESP32-S31 Vocat\n芯片: esp32s31 rev v%1%.%2%\nIDF: %3%\n空闲内存: %4% KB\n运行时间: %5% 秒")
-                                    % (chip_info.revision / 100)
-                                    % (chip_info.revision % 100)
-                                    % esp_get_idf_version()
-                                    % (esp_get_free_heap_size() / 1024)
-                                    % (esp_timer_get_time() / 1000000)).str();
-                lv_label_set_text(self->label_about_detail_, text.c_str());
+            if (self != nullptr) {
+                self->refresh_cloud_and_about();
             }
         }, 1000, this);
     }
@@ -567,6 +561,16 @@ void ScreenSettings::build_ui()
             self->show_page(Page::Bluetooth);
         }
     }, this, &label_bt_value_);
+    create_separator(card);
+    create_row(card, ICON_WIFI, "云端绑定", C_BLUE, [](lv_event_t *event) {
+        if (!Display::get_instance().is_click_allowed()) {
+            return;
+        }
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
+        if (self) {
+            self->show_page(Page::Cloud);
+        }
+    }, this, &label_cloud_value_);
 
     create_group_title(list, "媒体");
     card = create_card(list);
@@ -862,17 +866,140 @@ void ScreenSettings::build_ui()
         }
     }, LV_EVENT_CLICKED, this);
 
-    /* ---------------- about page ---------------- */
+    /* ---------------- cloud bind page ---------------- */
+    page_cloud_ = create_page(root_);
+    lv_obj_remove_flag(page_cloud_, LV_OBJ_FLAG_SCROLLABLE);
+    create_sub_header(page_cloud_, "云端绑定");
+
+    cloud_id_card_ = lv_obj_create(page_cloud_);
+    watch_ui::apply_theme_card(cloud_id_card_, false);
+    lv_obj_set_size(cloud_id_card_, 260, 74);
+    lv_obj_align(cloud_id_card_, LV_ALIGN_TOP_MID, 0, 78);
+    lv_obj_remove_flag(cloud_id_card_, LV_OBJ_FLAG_SCROLLABLE);
+
+    auto *cid_cap = lv_label_create(cloud_id_card_);
+    lv_obj_set_style_text_font(cid_cap, &font_ui_14, 0);
+    lv_obj_set_style_text_color(cid_cap, col(C_DIM), 0);
+    lv_label_set_text(cid_cap, "永久设备号 · xiaozhi.yqreal.top");
+    lv_obj_align(cid_cap, LV_ALIGN_TOP_MID, 0, 9);
+
+    auto *cid_val = lv_label_create(cloud_id_card_);
+    lv_obj_set_style_text_font(cid_val, &font_ui_20, 0);
+    lv_obj_set_style_text_color(cid_val, col(C_BLUE), 0);
+    const std::string perm_id = watch_config::permanent_device_id();
+    lv_label_set_text(cid_val, perm_id.c_str());
+    lv_obj_align(cid_val, LV_ALIGN_BOTTOM_MID, 0, -9);
+
+    label_cloud_status_ = lv_label_create(page_cloud_);
+    lv_obj_set_width(label_cloud_status_, 256);
+    lv_label_set_long_mode(label_cloud_status_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(label_cloud_status_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(label_cloud_status_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(label_cloud_status_, col(C_DIM), 0);
+    lv_label_set_text(label_cloud_status_, "正在获取云端状态...");
+    lv_obj_align(label_cloud_status_, LV_ALIGN_TOP_MID, 0, 166);
+
+    btn_cloud_action_ = lv_obj_create(page_cloud_);
+    style_reset(btn_cloud_action_);
+    lv_obj_set_size(btn_cloud_action_, 196, 50);
+    lv_obj_set_style_radius(btn_cloud_action_, 25, 0);
+    lv_obj_set_style_bg_opa(btn_cloud_action_, LV_OPA_COVER, 0);
+    lv_obj_align(btn_cloud_action_, LV_ALIGN_TOP_MID, 0, 232);
+    lv_obj_add_flag(btn_cloud_action_, LV_OBJ_FLAG_CLICKABLE);
+    label_cloud_btn_ = lv_label_create(btn_cloud_action_);
+    lv_obj_set_style_text_font(label_cloud_btn_, &font_ui_20, 0);
+    lv_label_set_text(label_cloud_btn_, "重新连接云端");
+    lv_obj_center(label_cloud_btn_);
+    lv_obj_add_event_cb(btn_cloud_action_, [](lv_event_t *event) {
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
+        if (!self) return;
+        const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
+        if (cs.bound) {
+            watch_cloud::CloudClient::get_instance().request_local_unbind();
+        } else {
+            watch_cloud::CloudClient::get_instance().reconnect_now();
+        }
+        self->refresh_cloud_and_about();
+    }, LV_EVENT_CLICKED, this);
+
+    /* ---------------- about & OTA update page ---------------- */
     page_about_ = create_page(root_);
+    lv_obj_set_flex_flow(page_about_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(page_about_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(page_about_, 10, 0);
+    lv_obj_set_style_pad_bottom(page_about_, 48, 0);
+    lv_obj_add_event_cb(page_about_, [](lv_event_t *) {
+        Display::get_instance().notify_scroll_activity();
+    }, LV_EVENT_SCROLL, nullptr);
+
     create_sub_header(page_about_, "关于本机");
-    label_about_detail_ = lv_label_create(page_about_);
-    lv_obj_set_width(label_about_detail_, COL_W);
+
+    auto *info_box = lv_obj_create(page_about_);
+    watch_ui::apply_theme_card(info_box, false);
+    lv_obj_set_size(info_box, 260, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_ver(info_box, 12, 0);
+    lv_obj_set_style_pad_hor(info_box, 14, 0);
+    lv_obj_remove_flag(info_box, LV_OBJ_FLAG_SCROLLABLE);
+    themed_rows_.push_back(info_box);
+
+    label_about_detail_ = lv_label_create(info_box);
+    lv_obj_set_width(label_about_detail_, 232);
     lv_label_set_long_mode(label_about_detail_, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_color(label_about_detail_, col(C_DIM), 0);
+    lv_obj_set_style_text_color(label_about_detail_, col(C_TEXT), 0);
     lv_obj_set_style_text_font(label_about_detail_, &font_ui_14, 0);
     lv_obj_set_style_text_align(label_about_detail_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(label_about_detail_, "");
-    lv_obj_align(label_about_detail_, LV_ALIGN_TOP_MID, 0, 90);
+    lv_obj_center(label_about_detail_);
+
+    about_ota_card_ = lv_obj_create(page_about_);
+    watch_ui::apply_theme_card(about_ota_card_, false);
+    lv_obj_set_size(about_ota_card_, 260, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_ver(about_ota_card_, 12, 0);
+    lv_obj_set_style_pad_hor(about_ota_card_, 14, 0);
+    lv_obj_set_flex_flow(about_ota_card_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(about_ota_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(about_ota_card_, 8, 0);
+    lv_obj_remove_flag(about_ota_card_, LV_OBJ_FLAG_SCROLLABLE);
+    themed_rows_.push_back(about_ota_card_);
+
+    label_about_ota_ = lv_label_create(about_ota_card_);
+    lv_obj_set_width(label_about_ota_, 232);
+    lv_label_set_long_mode(label_about_ota_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(label_about_ota_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(label_about_ota_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(label_about_ota_, col(C_DIM), 0);
+    lv_label_set_text(label_about_ota_, "系统更新 · 点击检测云端版本");
+
+    bar_about_ota_ = lv_bar_create(about_ota_card_);
+    lv_obj_set_size(bar_about_ota_, 210, 8);
+    lv_bar_set_range(bar_about_ota_, 0, 100);
+    lv_bar_set_value(bar_about_ota_, 0, LV_ANIM_OFF);
+    lv_obj_add_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
+
+    btn_about_ota_ = lv_obj_create(about_ota_card_);
+    style_reset(btn_about_ota_);
+    lv_obj_set_size(btn_about_ota_, 184, 48);
+    lv_obj_set_style_radius(btn_about_ota_, 24, 0);
+    lv_obj_set_style_bg_opa(btn_about_ota_, LV_OPA_COVER, 0);
+    lv_obj_add_flag(btn_about_ota_, LV_OBJ_FLAG_CLICKABLE);
+    label_about_ota_btn_ = lv_label_create(btn_about_ota_);
+    lv_obj_set_style_text_font(label_about_ota_btn_, &font_ui_20, 0);
+    lv_label_set_text(label_about_ota_btn_, "检查更新");
+    lv_obj_center(label_about_ota_btn_);
+    lv_obj_add_event_cb(btn_about_ota_, [](lv_event_t *event) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
+        if (!self) return;
+        const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
+        if (cs.ota_stage == watch_cloud::OtaStage::Available && cs.ota_has_update) {
+            watch_cloud::CloudClient::get_instance().start_ota_async();
+        } else if (cs.ota_stage != watch_cloud::OtaStage::Downloading &&
+                   cs.ota_stage != watch_cloud::OtaStage::Verifying &&
+                   cs.ota_stage != watch_cloud::OtaStage::Checking) {
+            watch_cloud::CloudClient::get_instance().check_ota_async();
+        }
+        self->refresh_cloud_and_about();
+    }, LV_EVENT_CLICKED, this);
 
     show_page(Page::Main);
     apply_theme_styles();
@@ -904,8 +1031,18 @@ void ScreenSettings::apply_theme_styles()
         lv_obj_set_style_bg_color(slider_display_, col(t.track), LV_PART_MAIN);
         lv_obj_set_style_bg_color(slider_display_, col(t.warn), LV_PART_INDICATOR);
     }
+    if (cloud_id_card_) {
+        watch_ui::apply_theme_card(cloud_id_card_, false);
+        lv_obj_set_style_border_width(cloud_id_card_, 1, 0);
+        lv_obj_set_style_border_color(cloud_id_card_, col(t.accent), 0);
+    }
+    if (bar_about_ota_) {
+        lv_obj_set_style_bg_color(bar_about_ota_, col(t.track), LV_PART_MAIN);
+        lv_obj_set_style_bg_color(bar_about_ota_, col(t.accent), LV_PART_INDICATOR);
+    }
     refresh_theme_cards();
     refresh_value_labels();
+    refresh_cloud_and_about();
 }
 
 void ScreenSettings::refresh_theme_cards()
@@ -940,8 +1077,10 @@ void ScreenSettings::destroy_ui()
         lv_obj_delete(root_);
         root_ = nullptr;
     }
-    page_main_ = page_theme_ = page_wifi_ = page_bluetooth_ = page_sound_ = page_display_ = page_about_ = nullptr;
-    label_theme_value_ = label_wifi_value_ = label_bt_value_ = label_sound_value_ = label_display_value_ = nullptr;
+    page_main_ = page_theme_ = page_cloud_ = page_wifi_ = page_bluetooth_ = page_sound_ = page_display_ = page_about_ = nullptr;
+    label_theme_value_ = label_cloud_value_ = label_wifi_value_ = label_bt_value_ = label_sound_value_ = label_display_value_ = nullptr;
+    cloud_id_card_ = label_cloud_status_ = btn_cloud_action_ = label_cloud_btn_ = nullptr;
+    about_ota_card_ = label_about_ota_ = bar_about_ota_ = btn_about_ota_ = label_about_ota_btn_ = nullptr;
     for (int i = 0; i < 3; ++i) {
         theme_cards_[i] = nullptr;
         theme_checks_[i] = nullptr;
@@ -965,6 +1104,7 @@ void ScreenSettings::show_page(Page page)
     } entries[] = {
         {Page::Main, &page_main_},
         {Page::Theme, &page_theme_},
+        {Page::Cloud, &page_cloud_},
         {Page::Wifi, &page_wifi_},
         {Page::Bluetooth, &page_bluetooth_},
         {Page::Sound, &page_sound_},
@@ -989,20 +1129,90 @@ void ScreenSettings::show_page(Page page)
     refresh_value_labels();
     if (page == Page::Theme) {
         refresh_theme_cards();
+    } else if (page == Page::Cloud || page == Page::About) {
+        refresh_cloud_and_about();
     } else if (page == Page::Wifi) {
         refresh_wifi_state();
     } else if (page == Page::Bluetooth) {
         refresh_bluetooth_state();
-    } else if (page == Page::About) {
-        esp_chip_info_t chip_info = {};
-        esp_chip_info(&chip_info);
-        std::string text = (boost::format("型号: ESP32-S31 Vocat\n芯片: esp32s31 rev v%1%.%2%\nIDF: %3%\n空闲内存: %4% KB\n运行时间: %5% 秒")
-                            % (chip_info.revision / 100)
-                            % (chip_info.revision % 100)
-                            % esp_get_idf_version()
-                            % (esp_get_free_heap_size() / 1024)
-                            % (esp_timer_get_time() / 1000000)).str();
+    }
+}
+
+void ScreenSettings::refresh_cloud_and_about()
+{
+    const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
+    const auto &t = watch_ui::theme();
+
+    if (label_cloud_value_) {
+        if (cs.bound) {
+            lv_label_set_text(label_cloud_value_, "已绑定");
+        } else if (cs.connected) {
+            lv_label_set_text(label_cloud_value_, "未绑定");
+        } else {
+            lv_label_set_text(label_cloud_value_, "离线");
+        }
+    }
+
+    if (current_page_ == Page::Cloud && label_cloud_status_ && btn_cloud_action_ && label_cloud_btn_) {
+        std::string st;
+        if (cs.bound) {
+            st = (cs.connected ? "云端在线 · 已绑定账号\n" : "云端离线 · 已绑定账号\n") +
+                 (cs.owner.empty() ? std::string("当前用户") : cs.owner);
+            lv_obj_set_style_bg_color(btn_cloud_action_, col(t.danger), 0);
+            lv_obj_set_style_text_color(label_cloud_btn_, col(0xFFFFFF), 0);
+            lv_label_set_text(label_cloud_btn_, "解除云端绑定");
+        } else {
+            st = cs.connected ? "云端在线 · 等待绑定\n在网页输入上方设备号即可"
+                              : (cs.last_error.empty() ? "未连接云端 · 请确认 Wi-Fi" : cs.last_error);
+            lv_obj_set_style_bg_color(btn_cloud_action_, col(t.accent), 0);
+            lv_obj_set_style_text_color(label_cloud_btn_, col(t.accent_fg), 0);
+            lv_label_set_text(label_cloud_btn_, "重新连接云端");
+        }
+        lv_label_set_text(label_cloud_status_, st.c_str());
+    }
+
+    if (current_page_ == Page::About && label_about_detail_) {
+        const std::string fw = watch_config::firmware_version();
+        const std::string did = watch_config::permanent_device_id();
+        std::string text =
+            "VoCat Watch OS  v" + fw + "\n"
+            "设备号: " + did + "\n"
+            "作者: " + std::string(watch_cloud::kAuthorName) + "\n"
+            "GitHub: guok0324/\nesp32-s31-vocat-guoke\n"
+            "ESP32-S31 · IDF " + std::string(esp_get_idf_version());
         lv_label_set_text(label_about_detail_, text.c_str());
+
+        if (label_about_ota_ && bar_about_ota_ && btn_about_ota_ && label_about_ota_btn_) {
+            const std::string ota_txt = cs.ota_status.empty()
+                ? ("当前 v" + fw + " (" + cs.ota_channel + ")")
+                : cs.ota_status;
+            lv_label_set_text(label_about_ota_, ota_txt.c_str());
+
+            const bool show_bar = (cs.ota_stage == watch_cloud::OtaStage::Downloading ||
+                                   cs.ota_stage == watch_cloud::OtaStage::Verifying ||
+                                   cs.ota_stage == watch_cloud::OtaStage::ReadyReboot);
+            if (show_bar) {
+                lv_obj_remove_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
+                lv_bar_set_value(bar_about_ota_, cs.ota_progress, LV_ANIM_OFF);
+            } else {
+                lv_obj_add_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
+            }
+
+            if (cs.ota_stage == watch_cloud::OtaStage::Available && cs.ota_has_update) {
+                lv_obj_set_style_bg_color(btn_about_ota_, col(t.success), 0);
+                lv_obj_set_style_text_color(label_about_ota_btn_, col(0x041A0C), 0);
+                std::string btxt = "升级 v" + cs.latest_version;
+                lv_label_set_text(label_about_ota_btn_, btxt.c_str());
+            } else if (cs.ota_stage == watch_cloud::OtaStage::Checking || show_bar) {
+                lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
+                lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
+                lv_label_set_text(label_about_ota_btn_, show_bar ? "升级中..." : "检测中...");
+            } else {
+                lv_obj_set_style_bg_color(btn_about_ota_, col(t.accent), 0);
+                lv_obj_set_style_text_color(label_about_ota_btn_, col(t.accent_fg), 0);
+                lv_label_set_text(label_about_ota_btn_, "检查更新");
+            }
+        }
     }
 }
 

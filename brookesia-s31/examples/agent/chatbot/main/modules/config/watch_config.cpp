@@ -6,8 +6,11 @@
 #include <mutex>
 #include <new>
 
+#include "esp_app_desc.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_memory_utils.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
@@ -59,6 +62,13 @@ void sanitize(Config &c)
     c.cam_stream_fps = std::clamp(c.cam_stream_fps, 2, 25);
     c.cam_orientation = c.cam_orientation & 3;
     c.ui_theme = std::clamp(c.ui_theme, 0, 2);
+    c.cloud_secret = trim_copy(c.cloud_secret);
+    if (c.cloud_secret.size() > 64) {
+        c.cloud_secret.resize(64);
+    }
+    if (c.ota_channel != "beta") {
+        c.ota_channel = "stable";
+    }
 }
 
 std::string read_nvs_str(nvs_handle_t h, const char *key, const std::string &fallback)
@@ -96,6 +106,9 @@ bool write_to_nvs_on_internal_stack(const Config &snapshot)
     ok &= (nvs_set_u8(h, "cam_fs", snapshot.cam_fullscreen ? 1 : 0) == ESP_OK);
     ok &= (nvs_set_u8(h, "web_cam", snapshot.web_stream_enabled ? 1 : 0) == ESP_OK);
     ok &= (nvs_set_i32(h, "ui_thm", snapshot.ui_theme) == ESP_OK);
+    ok &= (nvs_set_str(h, "cld_sec", snapshot.cloud_secret.c_str()) == ESP_OK);
+    ok &= (nvs_set_str(h, "ota_ch", snapshot.ota_channel.c_str()) == ESP_OK);
+    ok &= (nvs_set_u8(h, "cld_gde", snapshot.cloud_guide_seen ? 1 : 0) == ESP_OK);
     if (ok) {
         err = nvs_commit(h);
         if (err != ESP_OK) {
@@ -196,6 +209,8 @@ void init()
             loaded.music_api_key = read_nvs_str(h, "m_key", loaded.music_api_key);
             loaded.music_platform = read_nvs_str(h, "m_plat", loaded.music_platform);
             loaded.caiyun_api_token = read_nvs_str(h, "cy_tok", loaded.caiyun_api_token);
+            loaded.cloud_secret = read_nvs_str(h, "cld_sec", loaded.cloud_secret);
+            loaded.ota_channel = read_nvs_str(h, "ota_ch", loaded.ota_channel);
             int32_t iv = 0;
             if (nvs_get_i32(h, "cam_q", &iv) == ESP_OK) loaded.cam_quality = iv;
             if (nvs_get_i32(h, "cam_fps", &iv) == ESP_OK) loaded.cam_stream_fps = iv;
@@ -204,23 +219,60 @@ void init()
             uint8_t uv = 0;
             if (nvs_get_u8(h, "cam_fs", &uv) == ESP_OK) loaded.cam_fullscreen = (uv != 0);
             if (nvs_get_u8(h, "web_cam", &uv) == ESP_OK) loaded.web_stream_enabled = (uv != 0);
+            if (nvs_get_u8(h, "cld_gde", &uv) == ESP_OK) loaded.cloud_guide_seen = (uv != 0);
             nvs_close(h);
         }
         return true;
     });
 
     sanitize(loaded);
+    bool need_persist_secret = false;
+    if (loaded.cloud_secret.size() < 16) {
+        uint8_t rnd[16] = {};
+        esp_fill_random(rnd, sizeof(rnd));
+        char hex[33] = {};
+        for (size_t i = 0; i < sizeof(rnd); ++i) {
+            snprintf(hex + i * 2, 3, "%02x", rnd[i]);
+        }
+        loaded.cloud_secret = hex;
+        need_persist_secret = true;
+    }
     {
         std::lock_guard<std::mutex> lock(s_mu);
         s_cfg = loaded;
         s_loaded = true;
     }
+    if (need_persist_secret) {
+        run_on_internal_stack([&loaded]() -> bool {
+            return write_to_nvs_on_internal_stack(loaded);
+        });
+    }
     apply_live_settings(loaded);
-    ESP_LOGI(TAG, "loaded: api_url=%s plat=%s custom_key=%s cam_q=%d cam_fps=%d ori=%d fs=%d web_cam=%d",
+    ESP_LOGI(TAG, "loaded: dev_id=%s fw=v%s ota_ch=%s api_url=%s plat=%s custom_key=%s",
+             permanent_device_id().c_str(), firmware_version().c_str(), loaded.ota_channel.c_str(),
              loaded.music_api_url.c_str(), loaded.music_platform.c_str(),
-             loaded.music_api_key.empty() ? "no" : "yes",
-             loaded.cam_quality, loaded.cam_stream_fps, loaded.cam_orientation,
-             loaded.cam_fullscreen ? 1 : 0, loaded.web_stream_enabled ? 1 : 0);
+             loaded.music_api_key.empty() ? "no" : "yes");
+}
+
+std::string permanent_device_id()
+{
+    uint8_t mac[8] = {};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+        esp_efuse_mac_get_default(mac);
+    }
+    char buf[24] = {};
+    snprintf(buf, sizeof(buf), "VC-%02X%02X-%02X%02X-%02X%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return buf;
+}
+
+std::string firmware_version()
+{
+    const esp_app_desc_t *desc = esp_app_get_description();
+    if (desc && desc->version[0] != '\0') {
+        return std::string(desc->version);
+    }
+    return "3.2.0";
 }
 
 Config get()

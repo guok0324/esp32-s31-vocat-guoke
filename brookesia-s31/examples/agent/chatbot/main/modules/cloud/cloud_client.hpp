@@ -1,0 +1,71 @@
+#pragma once
+
+#include <string>
+
+namespace watch_cloud {
+
+constexpr const char *kCloudHost = "xiaozhi.yqreal.top";
+constexpr int kCloudPort = 443;
+constexpr const char *kAuthorName = "guok0324";
+constexpr const char *kGithubShort = "github.com/guok0324/esp32-s31-vocat-guoke";
+
+enum class OtaStage {
+    Idle = 0,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Verifying,
+    ReadyReboot,
+    Error,
+};
+
+struct CloudSnapshot {
+    bool connected = false;
+    bool bound = false;
+    std::string owner;
+    std::string ota_channel = "stable";
+    std::string last_error;
+
+    OtaStage ota_stage = OtaStage::Idle;
+    std::string latest_version;
+    std::string changelog;
+    std::string ota_status;
+    int ota_progress = 0;
+    bool ota_has_update = false;
+};
+
+class CloudClient {
+public:
+    static CloudClient &get_instance();
+
+    /** Start PSRAM-stack WSS client to wss://xiaozhi.yqreal.top/ws/device. Safe to call repeatedly. */
+    void start();
+
+    /** Gracefully stop the cloud client (e.g., on Wi-Fi disconnect). */
+    void stop();
+
+    /** Wake loop to reconnect immediately (e.g., user tapped retry in Settings -> Cloud). */
+    void reconnect_now();
+
+    /** Thread-safe snapshot for Watch About / Settings UI. */
+    CloudSnapshot snapshot() const;
+
+    /** Trigger physical-watch local unbind (sends local_unbind to cloud & clears bound state). */
+    void request_local_unbind();
+
+    /** Check latest firmware on https://xiaozhi.yqreal.top/api/ota/latest asynchronously. */
+    void check_ota_async();
+
+    /** Download & stage latest (or specified) OTA firmware to /sdcard/.ota/update.bin and reboot into Recovery Loader. */
+    void start_ota_async(const std::string &version = "", const std::string &url = "",
+                         const std::string &sha256 = "", size_t expected_size = 0);
+
+private:
+    CloudClient() = default;
+    ~CloudClient() = default;
+    CloudClient(const CloudClient &) = delete;
+    CloudClient &operator=(const CloudClient &) = delete;
+};
+
+} // namespace watch_cloud

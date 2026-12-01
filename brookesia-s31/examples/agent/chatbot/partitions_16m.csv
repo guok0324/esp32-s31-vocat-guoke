@@ -1,8 +1,9 @@
-# Name,       Type, SubType, Offset,  Size, Flags
-nvs,          data, nvs,     ,        0x6000,
-phy_init,     data, phy,     ,        0x1000,
-model,        data, littlefs,  ,      600K,
-factory,      app,  factory, ,        11M,
-storage,      data, fat,     ,        500K,
-littlefs_data,  data, littlefs,  ,    500K,
-anim_icon,    data, littlefs,  ,      3000K,
+# Name,         Type, SubType,  Offset,    Size,    Flags
+nvs,            data, nvs,      0x9000,    0x6000,
+phy_init,       data, phy,      0xf000,    0x1000,
+otadata,        data, ota,      0x10000,   0x2000,
+model,          data, littlefs, 0x12000,   0x5E000,
+ota_0,          app,  ota_0,    0x70000,   0xB00000,
+factory,        app,  factory,  0xB70000,  0x140000,
+littlefs_data,  data, littlefs, 0xCB0000,  0x7D000,
+anim_icon,      data, littlefs, 0xD2D000,  0x2D0000,

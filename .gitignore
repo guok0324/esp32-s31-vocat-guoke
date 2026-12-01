@@ -1,6 +1,7 @@
 # ---- build outputs ----
 brookesia-s31/**/build/
 build/
+release/
 **/*.o
 **/*.a
 

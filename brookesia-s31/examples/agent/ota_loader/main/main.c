@@ -1,0 +1,274 @@
+/**
+ * VoCat ESP32-S31 Minimal Recovery OTA Loader (lives in `factory` 1.25 MB slot)
+ *
+ * Unbrickable two-stage wireless OTA for 16 MB Flash with 10+ MB main app:
+ *   1. Main Watch OS (`ota_0`) downloads & SHA-256 verifies `/sdcard/.ota/update.bin`,
+ *      writes `/sdcard/.ota/pending.flag`, sets boot partition -> `factory` (this loader),
+ *      and restarts.
+ *   2. This minimal loader mounts MicroSD (CLK 24 / CMD 25 / D0 20), re-verifies SHA-256,
+ *      writes `update.bin` cleanly into `ota_0`, removes the flag, sets boot partition -> `ota_0`,
+ *      and restarts into the new firmware while preserving NVS 100%.
+ *   3. If power is lost mid-flash, the bootloader boots back into `factory` and resumes cleanly!
+ */
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "driver/gpio.h"
+#include "driver/sdmmc_host.h"
+#include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
+#include "esp_system.h"
+#include "esp_vfs_fat.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "psa/crypto.h"
+#include "sdmmc_cmd.h"
+
+static const char *TAG = "OtaLoader";
+
+#define SD_PIN_CLK   GPIO_NUM_24
+#define SD_PIN_CMD   GPIO_NUM_25
+#define SD_PIN_D0    GPIO_NUM_20
+#define LCD_BL_PIN   GPIO_NUM_46
+
+#define OTA_BIN_PATH  "/sdcard/.ota/update.bin"
+#define OTA_FLAG_PATH "/sdcard/.ota/pending.flag"
+#define CHUNK_SIZE    16384
+
+static void set_backlight(int level)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << LCD_BL_PIN,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+    gpio_set_level(LCD_BL_PIN, level);
+}
+
+static bool mount_sd(sdmmc_card_t **out_card)
+{
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    host.slot = SDMMC_HOST_SLOT_0;
+    host.flags |= SDMMC_HOST_FLAG_1BIT;
+    host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+
+    sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
+    slot.width = 1;
+    slot.clk = SD_PIN_CLK;
+    slot.cmd = SD_PIN_CMD;
+    slot.d0 = SD_PIN_D0;
+    slot.d1 = GPIO_NUM_NC;
+    slot.d2 = GPIO_NUM_NC;
+    slot.d3 = GPIO_NUM_NC;
+    slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+
+    esp_vfs_fat_sdmmc_mount_config_t mcfg = {
+        .format_if_mount_failed = false,
+        .max_files = 4,
+        .allocation_unit_size = 16 * 1024,
+        .disk_status_check_enable = false,
+        .use_one_fat = false,
+    };
+
+    esp_err_t err = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &mcfg, out_card);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SD mount failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+static void boot_main_app(const esp_partition_t *ota0)
+{
+    if (ota0) {
+        ESP_LOGI(TAG, "Switching boot partition back to ota_0 @ 0x%lx", (unsigned long)ota0->address);
+        esp_ota_set_boot_partition(ota0);
+    }
+    vTaskDelay(pdMS_TO_TICKS(300));
+    esp_restart();
+}
+
+static bool read_expected_sha256(char out_hex[65])
+{
+    out_hex[0] = '\0';
+    FILE *f = fopen(OTA_FLAG_PATH, "rb");
+    if (!f) return false;
+    char line[160];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "sha256=", 7) == 0) {
+            char *p = line + 7;
+            size_t n = 0;
+            while (n < 64 && isxdigit((unsigned char)p[n])) {
+                out_hex[n] = (char)tolower((unsigned char)p[n]);
+                n++;
+            }
+            out_hex[n] = '\0';
+            break;
+        }
+    }
+    fclose(f);
+    return true;
+}
+
+static bool verify_file_sha256(const char *path, const char *expected_hex, size_t *out_size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint8_t *buf = (uint8_t *)malloc(CHUNK_SIZE);
+    if (!buf) {
+        fclose(f);
+        return false;
+    }
+
+    psa_crypto_init();
+    psa_hash_operation_t ctx = PSA_HASH_OPERATION_INIT;
+    psa_hash_setup(&ctx, PSA_ALG_SHA_256);
+
+    size_t total = 0;
+    size_t n = 0;
+    while ((n = fread(buf, 1, CHUNK_SIZE, f)) > 0) {
+        psa_hash_update(&ctx, buf, n);
+        total += n;
+    }
+    fclose(f);
+    free(buf);
+
+    uint8_t dig[32] = {0};
+    size_t dig_len = 0;
+    psa_hash_finish(&ctx, dig, sizeof(dig), &dig_len);
+
+    if (out_size) *out_size = total;
+    if (total < 65536) return false;
+
+    char actual[65] = {0};
+    for (int i = 0; i < 32; ++i) snprintf(actual + i * 2, 3, "%02x", dig[i]);
+    ESP_LOGI(TAG, "Staged OTA file size=%u sha256=%s", (unsigned)total, actual);
+
+    if (expected_hex && expected_hex[0] != '\0') {
+        if (strcmp(actual, expected_hex) != 0) {
+            ESP_LOGE(TAG, "SHA-256 mismatch! expected=%s", expected_hex);
+            return false;
+        }
+    }
+    return true;
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "=== VoCat S31 Recovery OTA Loader v1.0 ===");
+    const esp_partition_t *ota0 = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    if (!ota0) {
+        ESP_LOGE(TAG, "ota_0 partition missing in partition table!");
+        return;
+    }
+
+    sdmmc_card_t *card = NULL;
+    if (!mount_sd(&card)) {
+        ESP_LOGI(TAG, "No SD card; booting ota_0 directly.");
+        boot_main_app(ota0);
+        return;
+    }
+
+    char expected_sha[65] = {0};
+    if (!read_expected_sha256(expected_sha)) {
+        ESP_LOGI(TAG, "No pending OTA flag; booting ota_0 directly.");
+        esp_vfs_fat_sdcard_unmount("/sdcard", card);
+        boot_main_app(ota0);
+        return;
+    }
+
+    /* Indicate active flashing by pulsing backlight on */
+    set_backlight(1);
+    ESP_LOGI(TAG, "Pending OTA detected! Verifying %s ...", OTA_BIN_PATH);
+
+    size_t bin_size = 0;
+    if (!verify_file_sha256(OTA_BIN_PATH, expected_sha, &bin_size)) {
+        ESP_LOGE(TAG, "Invalid staged firmware; removing pending flag and returning to ota_0.");
+        remove(OTA_FLAG_PATH);
+        esp_vfs_fat_sdcard_unmount("/sdcard", card);
+        boot_main_app(ota0);
+        return;
+    }
+
+    if (bin_size > ota0->size) {
+        ESP_LOGE(TAG, "Firmware (%u B) exceeds ota_0 size (%lu B)!", (unsigned)bin_size, (unsigned long)ota0->size);
+        remove(OTA_FLAG_PATH);
+        esp_vfs_fat_sdcard_unmount("/sdcard", card);
+        boot_main_app(ota0);
+        return;
+    }
+
+    FILE *f = fopen(OTA_BIN_PATH, "rb");
+    uint8_t *buf = (uint8_t *)malloc(CHUNK_SIZE);
+    if (!f || !buf) {
+        if (f) fclose(f);
+        free(buf);
+        esp_vfs_fat_sdcard_unmount("/sdcard", card);
+        boot_main_app(ota0);
+        return;
+    }
+
+    esp_ota_handle_t ota_handle = 0;
+    esp_err_t err = esp_ota_begin(ota0, bin_size, &ota_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
+        fclose(f);
+        free(buf);
+        esp_vfs_fat_sdcard_unmount("/sdcard", card);
+        boot_main_app(ota0);
+        return;
+    }
+
+    size_t written = 0;
+    int last_pct = -1;
+    bool write_ok = true;
+    size_t n = 0;
+    while ((n = fread(buf, 1, CHUNK_SIZE, f)) > 0) {
+        err = esp_ota_write(ota_handle, buf, n);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ota_write failed at %u: %s", (unsigned)written, esp_err_to_name(err));
+            write_ok = false;
+            break;
+        }
+        written += n;
+        int pct = (int)((written * 100ULL) / bin_size);
+        if (pct >= last_pct + 5 || pct == 100) {
+            last_pct = pct;
+            ESP_LOGI(TAG, "Flashing ota_0: %d%% (%u / %u B)", pct, (unsigned)written, (unsigned)bin_size);
+            set_backlight((pct / 5) & 1); /* Gentle visual heartbeat while writing */
+        }
+    }
+
+    fclose(f);
+    free(buf);
+    set_backlight(1);
+
+    if (write_ok) {
+        err = esp_ota_end(ota_handle);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "OTA flash & image validation PASSED! Cleaning staged files...");
+            remove(OTA_FLAG_PATH);
+            remove(OTA_BIN_PATH);
+            esp_vfs_fat_sdcard_unmount("/sdcard", card);
+            boot_main_app(ota0);
+            return;
+        }
+        ESP_LOGE(TAG, "esp_ota_end validation failed: %s", esp_err_to_name(err));
+    } else {
+        esp_ota_abort(ota_handle);
+    }
+
+    /* Leave pending.flag on transient write failure so power-cycle retries automatically */
+    esp_vfs_fat_sdcard_unmount("/sdcard", card);
+    ESP_LOGW(TAG, "Rebooting in 3s to retry Recovery OTA...");
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    esp_restart();
+}

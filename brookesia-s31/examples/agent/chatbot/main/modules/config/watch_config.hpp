@@ -16,7 +16,16 @@ struct Config {
     bool cam_fullscreen = false;
     bool web_stream_enabled = true; // Controls LAN Port 81 /stream availability
     int ui_theme = 0;               // 0=Obsidian, 1=Nocturne, 2=Swiss
+    std::string cloud_secret;       // 32-hex NVS auth secret for xiaozhi.yqreal.top
+    std::string ota_channel = "stable"; // "stable" or "beta"
+    bool cloud_guide_seen = false;  // First-boot optional cloud bind wizard dismissed/done
 };
+
+/** Immutable hardware Device ID burned in ESP32-S31 eFuse MAC (e.g. "VC-1C29-04D3-84C8"). */
+std::string permanent_device_id();
+
+/** Semantic firmware version injected via CMake PROJECT_VER (e.g. "3.2.0"). */
+std::string firmware_version();
 
 /** Load persisted config from NVS (safe to call from internal-SRAM task at startup). */
 void init();

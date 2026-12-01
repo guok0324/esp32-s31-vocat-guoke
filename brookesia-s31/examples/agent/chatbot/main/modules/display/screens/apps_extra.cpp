@@ -24,6 +24,7 @@
 #include "modules/display/ui/ui_widgets.hpp"
 #include "modules/alarm/alarm_manager.hpp"
 #include "modules/power/battery.hpp"
+#include "modules/config/watch_config.hpp"
 #include "modules/storage/storage_manager.hpp"
 #include "modules/web/web_console.hpp"
 
@@ -949,9 +950,11 @@ void ScreenAbout::refresh_telemetry()
         } else {
             snprintf(cap, sizeof(cap), "可用 %u KB", static_cast<unsigned>(free_k));
         }
-        char buf[160];
-        snprintf(buf, sizeof(buf), "总控: %s\n%s: %s",
-                 net.c_str(), storage::sd_ready() ? "SD 卡" : "Flash", cap);
+        char buf[192];
+        snprintf(buf, sizeof(buf), "v%s | %s\n总控: %s | %s: %s",
+                 watch_config::firmware_version().c_str(),
+                 watch_config::permanent_device_id().c_str(),
+                 net.c_str(), storage::sd_ready() ? "SD" : "Flash", cap);
         lv_label_set_text(sys_label_, buf);
     }
 }

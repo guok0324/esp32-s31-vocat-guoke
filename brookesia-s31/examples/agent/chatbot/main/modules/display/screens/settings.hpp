@@ -44,6 +44,7 @@ private:
     enum class Page {
         Main,
         Theme,
+        Cloud,
         Wifi,
         Bluetooth,
         Sound,
@@ -70,6 +71,7 @@ private:
     lv_timer_t *refresh_timer_ = nullptr;
     void refresh_wifi_state();
     void refresh_bluetooth_state();
+    void refresh_cloud_and_about();
 
     /* Service plumbing */
     bool init_wifi();
@@ -101,6 +103,7 @@ private:
     lv_obj_t *root_ = nullptr;
     lv_obj_t *page_main_ = nullptr;
     lv_obj_t *page_theme_ = nullptr;
+    lv_obj_t *page_cloud_ = nullptr;
     lv_obj_t *page_wifi_ = nullptr;
     lv_obj_t *page_bluetooth_ = nullptr;
     lv_obj_t *page_sound_ = nullptr;
@@ -108,6 +111,7 @@ private:
     lv_obj_t *page_about_ = nullptr;
 
     lv_obj_t *label_theme_value_ = nullptr;
+    lv_obj_t *label_cloud_value_ = nullptr;
     lv_obj_t *label_wifi_value_ = nullptr;
     lv_obj_t *label_bt_value_ = nullptr;
     lv_obj_t *label_sound_value_ = nullptr;
@@ -118,6 +122,15 @@ private:
     std::vector<lv_obj_t *> themed_rows_;
     uint32_t theme_listener_ = 0;
     lv_obj_t *label_sound_sub_value_ = nullptr;
+    lv_obj_t *cloud_id_card_ = nullptr;
+    lv_obj_t *label_cloud_status_ = nullptr;
+    lv_obj_t *btn_cloud_action_ = nullptr;
+    lv_obj_t *label_cloud_btn_ = nullptr;
+    lv_obj_t *about_ota_card_ = nullptr;
+    lv_obj_t *label_about_ota_ = nullptr;
+    lv_obj_t *bar_about_ota_ = nullptr;
+    lv_obj_t *btn_about_ota_ = nullptr;
+    lv_obj_t *label_about_ota_btn_ = nullptr;
     lv_obj_t *label_display_sub_value_ = nullptr;
     lv_obj_t *label_wifi_detail_ = nullptr;
     lv_obj_t *label_bt_detail_ = nullptr;

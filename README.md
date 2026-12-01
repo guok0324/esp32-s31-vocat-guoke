@@ -55,9 +55,10 @@
 - 支持手表端左上角快速切换城市，及 Web 总控台可视化增删与排序城市列表。
 - **完全解耦开源**：代码仓库不含任何个人 API Key，所有 Key 均通过 Web 总控台写入板载 NVS。
 
-### 🌐 局域网 Web 总控台（全设备可视化管理）
-- 设备联网后自动启动双端口 Web 控制台：`http://<设备IP>` 与 `http://<设备IP>:8080`。
-- 一站式管理：**彩云天气 API Key / 音乐 API Key**、**主题实时切换**、**城市列表**、**闹钟管理**、**在线/本地音乐控制与上传**、**相册浏览与下载**、**SD 卡文件管理**、**自定义通知推送** 及 **硬件遥测状态**。
+### 🌐 局域网 + 云端双通道总控与无线 OTA
+- **局域网 Web 总控台**：设备联网后自动启动 `http://<设备IP>`（适合相机实时流、相册下载、SD 大文件管理）。
+- **官方云端总控平台**：👉 **[https://xiaozhi.yqreal.top](https://xiaozhi.yqreal.top)**（零内部 SRAM 栈占用 WSS 长连接），支持芯片熔丝永久设备号（`VC-XXXX-XXXX-XXXX`）、手表端 4 位核对码弹窗确认绑定、跨网切换主题/天气/音乐/音量/通知与管理员后台发布固件。
+- **两段式防变砖无线 OTA + 浏览器一键刷机**：16 MB Flash 采用 `ota_0 (11 MB)` + 极简 `factory` Recovery OTA Loader (`286 KB`) 架构，SD 卡暂存 SHA-256 校验后自动重启写入，断电不变砖且完整保留 NVS；全新空白主板可直接在 **[https://xiaozhi.yqreal.top/flash](https://xiaozhi.yqreal.top/flash)** 用 Chrome/Edge 一键刷入合并出厂包 `full.bin`。
 
 ---
 
@@ -130,16 +131,17 @@ esp32-s31-vocat-guoke/
 | **摄像头** | SC101IOT DVP 摄像头（XCLK 52 / PCLK 51 / VSYNC 8 / DE 53 / D0–D7 57,49,50,48,56,55,54,47 / PWR 10） |
 | **外部存储** | MicroSD 卡槽（SDMMC 1-bit，最高 40 MHz：CLK 24 / CMD 25 / DAT0 20，挂载 `/sdcard`） |
 
-### 16 MB Flash 分区表（`partitions_16m.csv`）
-| 分区名 | 类型 | 大小 | 用途说明 |
-| :--- | :--- | ---: | :--- |
-| `nvs` | `data/nvs` | `24 KB` (`0x6000`) | **独立配置分区**：保存 Wi-Fi、API Key、主题、城市与闹钟，**刷写固件不丢失** |
-| `phy_init` | `data/phy` | `4 KB` | RF 校准参数 |
-| `model` | `data/littlefs` | `600 KB` | WakeNet9 离线语音唤醒模型 |
-| `factory` | `app/factory` | `11 MB` | 主程序固件区 |
-| `storage` | `data/fat` | `500 KB` | 内置备用 FAT 存储 |
-| `littlefs_data` | `data/littlefs` | `500 KB` | 内置提示音资源 |
-| `anim_icon` | `data/littlefs` | `3000 KB` | 自动打包的 360×360 动态表情资产 |
+### 16 MB Flash 分区表（`partitions_16m.csv` · 两段式防变砖 OTA 布局）
+| 分区名 | 类型 | 偏移 | 大小 | 用途说明 |
+| :--- | :--- | :--- | ---: | :--- |
+| `nvs` | `data/nvs` | `0x9000` | `24 KB` | **独立配置分区**：保存 Wi-Fi、API Key、主题、城市与闹钟，**刷机/OTA 永不丢失** |
+| `phy_init` | `data/phy` | `0xf000` | `4 KB` | RF 校准参数 |
+| `otadata` | `data/ota` | `0x10000` | `8 KB` | OTA 启动槽位切换数据 |
+| `model` | `data/littlefs` | `0x12000` | `376 KB` | WakeNet9 离线语音唤醒模型 |
+| `ota_0` | `app/ota_0` | `0x70000` | `11 MB` | 主程序固件区（Watch OS） |
+| `factory` | `app/factory` | `0xB70000` | `1.25 MB` | 极简 Recovery OTA 升级器（286 KB，防断电变砖） |
+| `littlefs_data` | `data/littlefs` | `0xCB0000` | `500 KB` | 内置提示音资源 |
+| `anim_icon` | `data/littlefs` | `0xD2D000` | `2880 KB` | 自动打包的 360×360 动态表情资产 |
 
 ---
 

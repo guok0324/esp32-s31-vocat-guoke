@@ -35,6 +35,7 @@
 #include "modules/media/music_session.hpp"
 #include "modules/alarm/alarm_manager.hpp"
 #include "modules/weather/weather_service.hpp"
+#include "modules/cloud/cloud_client.hpp"
 #include "modules/web/web_console.hpp"
 #include "ai_agents.hpp"
 
@@ -1592,6 +1593,7 @@ void AI_Agents::process_wifi_events()
             task_func = [this]() {
                 BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
                 web::WebConsole::get_instance().start();
+                watch_cloud::CloudClient::get_instance().start();
                 BROOKESIA_CHECK_FALSE_EXIT(start_agent(), "Failed to start agent");
             };
             break;
@@ -1604,6 +1606,7 @@ void AI_Agents::process_wifi_events()
             task_func = [this]() {
                 BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
                 web::WebConsole::get_instance().stop();
+                watch_cloud::CloudClient::get_instance().stop();
                 stop_agent();
             };
             break;
