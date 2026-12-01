@@ -49,6 +49,7 @@ private:
         Bluetooth,
         Sound,
         Display,
+        Ota,
         About,
     };
 
@@ -108,6 +109,7 @@ private:
     lv_obj_t *page_bluetooth_ = nullptr;
     lv_obj_t *page_sound_ = nullptr;
     lv_obj_t *page_display_ = nullptr;
+    lv_obj_t *page_ota_ = nullptr;
     lv_obj_t *page_about_ = nullptr;
 
     lv_obj_t *label_theme_value_ = nullptr;
@@ -116,6 +118,7 @@ private:
     lv_obj_t *label_bt_value_ = nullptr;
     lv_obj_t *label_sound_value_ = nullptr;
     lv_obj_t *label_display_value_ = nullptr;
+    lv_obj_t *label_ota_value_ = nullptr;
     lv_obj_t *theme_cards_[3]{};
     lv_obj_t *theme_checks_[3]{};
     std::vector<lv_obj_t *> themed_pages_;
@@ -128,11 +131,21 @@ private:
     lv_obj_t *label_cloud_status_ = nullptr;
     lv_obj_t *btn_cloud_action_ = nullptr;
     lv_obj_t *label_cloud_btn_ = nullptr;
+    lv_obj_t *ota_hero_card_ = nullptr;
+    lv_obj_t *label_ota_badge_ = nullptr;
+    lv_obj_t *label_ota_ver_ = nullptr;
+    lv_obj_t *label_ota_meta_ = nullptr;
+    lv_obj_t *ota_notes_card_ = nullptr;
+    lv_obj_t *label_ota_notes_cap_ = nullptr;
+    lv_obj_t *label_ota_notes_ = nullptr;
     lv_obj_t *about_ota_card_ = nullptr;
     lv_obj_t *label_about_ota_ = nullptr;
     lv_obj_t *bar_about_ota_ = nullptr;
+    lv_obj_t *label_ota_bg_hint_ = nullptr;
     lv_obj_t *btn_about_ota_ = nullptr;
     lv_obj_t *label_about_ota_btn_ = nullptr;
+    lv_obj_t *btn_about_goto_ota_ = nullptr;
+    lv_obj_t *label_about_goto_ota_ = nullptr;
     lv_obj_t *label_display_sub_value_ = nullptr;
     lv_obj_t *label_wifi_detail_ = nullptr;
     lv_obj_t *label_bt_detail_ = nullptr;

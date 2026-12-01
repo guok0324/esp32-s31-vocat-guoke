@@ -176,6 +176,8 @@ private:
     bool send_storage_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
 
     bool start_ui_state_machine();
+    void start_boot_splash();
+    void finish_boot_splash();
     DisplayAction get_ui_action_from_gesture(const GestureInfo &info) const;
 
     std::shared_ptr<esp_brookesia::lib_utils::TaskScheduler> task_scheduler_;
@@ -204,6 +206,11 @@ private:
     int64_t gesture_sample_us_ = 0;
     std::atomic<int64_t> pending_touch_frame_us_{0};
     std::atomic<uint32_t> source_request_{0};
+    std::atomic<bool> boot_splash_active_{false};
+    std::atomic<bool> boot_backlight_on_{false};
+    std::atomic<uint8_t> deferred_post_boot_source_{static_cast<uint8_t>(DrawSource::Emote)};
+    lv_obj_t *boot_overlay_ = nullptr;
+    lv_obj_t *boot_stage_ = nullptr;
 
     /* Post-transition touch suppression (LVGL pointer indev + gesture service). */
     lv_indev_t *pointer_indev_ = nullptr;

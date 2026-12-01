@@ -32,7 +32,10 @@ struct CloudSnapshot {
     std::string changelog;
     std::string ota_status;
     int ota_progress = 0;
+    size_t ota_total_bytes = 0;
+    size_t ota_downloaded_bytes = 0;
     bool ota_has_update = false;
+    bool ota_ready_to_install = false;
 };
 
 class CloudClient {
@@ -57,9 +60,13 @@ public:
     /** Check latest firmware on https://xiaozhi.yqreal.top/api/ota/latest asynchronously. */
     void check_ota_async();
 
-    /** Download & stage latest (or specified) OTA firmware to /sdcard/.ota/update.bin and reboot into Recovery Loader. */
+    /** Download & stage latest (or specified) OTA firmware to /sdcard/.ota/update.bin (continues in background). */
     void start_ota_async(const std::string &version = "", const std::string &url = "",
-                         const std::string &sha256 = "", size_t expected_size = 0);
+                         const std::string &sha256 = "", size_t expected_size = 0,
+                         bool auto_reboot = false);
+
+    /** Switch boot partition to Recovery Loader and reboot to install the already-verified staged OTA image. */
+    bool confirm_and_install_ota();
 
 private:
     CloudClient() = default;

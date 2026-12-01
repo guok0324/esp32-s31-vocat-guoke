@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "driver/gpio.h"
 #include "driver/sdmmc_host.h"
@@ -272,8 +273,8 @@ void app_main(void)
         return;
     }
 
-    /* Indicate active flashing by pulsing backlight on */
-    set_backlight(1);
+    /* Keep backlight OFF during headless recovery flashing so uninitialized GRAM never shows snow */
+    set_backlight(0);
     ESP_LOGI(TAG, "Pending OTA detected! Verifying %s ...", OTA_BIN_PATH);
 
     size_t bin_size = 0;
@@ -336,13 +337,11 @@ void app_main(void)
         if (pct >= last_pct + 5 || pct == 100) {
             last_pct = pct;
             ESP_LOGI(TAG, "Flashing ota_0: %d%% (%u / %u B)", pct, (unsigned)written, (unsigned)bin_size);
-            set_backlight((pct / 5) & 1); /* Gentle visual heartbeat while writing */
         }
     }
 
     fclose(f);
     free(buf);
-    set_backlight(1);
     ESP_LOGI(TAG, "Write loop finished (%u B in %u s)", (unsigned)written,
              (unsigned)((xTaskGetTickCount() - t_start) * portTICK_PERIOD_MS / 1000));
 
@@ -352,6 +351,7 @@ void app_main(void)
             ESP_LOGI(TAG, "OTA flash & image validation PASSED! Cleaning staged files...");
             remove(OTA_FLAG_PATH);
             remove(OTA_BIN_PATH);
+            rmdir("/sdcard/.ota");
             esp_vfs_fat_sdcard_unmount("/sdcard", card);
             boot_main_app(ota0);
             return;

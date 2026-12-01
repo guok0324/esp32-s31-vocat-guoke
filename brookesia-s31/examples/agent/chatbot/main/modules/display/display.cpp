@@ -32,7 +32,12 @@
 #include "screens/emote.hpp"
 #include "screens/apps_extra.hpp"
 #include "screens/files.hpp"
+#include "modules/config/watch_config.hpp"
 #include "esp_heap_caps.h"
+
+extern lv_font_t font_ui_14;
+extern lv_font_t font_ui_20;
+extern lv_font_t font_ui_28;
 
 static void memchk(const char *stage)
 {
@@ -87,7 +92,8 @@ bool Display::start(const Config &config)
     BROOKESIA_CHECK_FALSE_RETURN(start_display_service(), false, "Failed to start display service");
     memchk("display svc done");
 
-    // Start LVGL and expression emote first
+    // Start LVGL first and immediately paint pure-black boot splash BEFORE turning backlight ON
+    // so ST77916 uninitialized power-on GRAM snow ("花屏") is never visible.
     BROOKESIA_CHECK_FALSE_RETURN(
         start_lvgl_display_source(), false, "Failed to start LVGL"
     );
@@ -96,23 +102,35 @@ bool Display::start(const Config &config)
         "Failed to configure storage task group"
     );
     memchk("lvgl done");
+
+    boot_splash_active_.store(true, std::memory_order_release);
+    boot_backlight_on_.store(false, std::memory_order_release);
+    deferred_post_boot_source_.store(static_cast<uint8_t>(DrawSource::Emote), std::memory_order_release);
+    BROOKESIA_CHECK_FALSE_RETURN(
+        set_active_source_role(DrawSource::Lvgl, [this]() {
+            start_boot_splash();
+        }),
+        false, "Failed to activate LVGL source for boot splash"
+    );
+
     BROOKESIA_CHECK_FALSE_RETURN(
         start_expression_emote_assets(), false, "Failed to start expression emote"
     );
     memchk("emote assets done");
-    BROOKESIA_CHECK_FALSE_RETURN(set_active_source_role(DrawSource::Lvgl), false, "Failed to activate LVGL source");
     BROOKESIA_CHECK_FALSE_RETURN(start_ui_state_machine(), false, "Failed to start UI state machine");
 
     // Start gesture detection
     BROOKESIA_CHECK_FALSE_RETURN(start_gesture(), false, "Failed to start gesture");
 
-    auto delayed_task = []() {
-        auto result = DisplayHelper::call_function_async(
-                          DisplayHelper::FunctionId::SetBacklightOnOff,
-                          Display::get_instance().display_output_id_,
-                          true
-                      );
-        BROOKESIA_CHECK_FALSE_EXIT(result, "Failed to set backlight on");
+    /* Safety fallback: ensure backlight always turns on even if splash callback was delayed */
+    auto fallback_bl = [this]() {
+        if (!boot_backlight_on_.exchange(true, std::memory_order_acq_rel)) {
+            DisplayHelper::call_function_async(
+                DisplayHelper::FunctionId::SetBacklightOnOff,
+                display_output_id_,
+                true
+            );
+        }
     };
 #if UI_DEBUG_SHOT
     auto debug_launcher_task = [this]() {
@@ -121,10 +139,325 @@ bool Display::start(const Config &config)
     task_scheduler_->post_delayed(debug_launcher_task, 8000);
 #endif
 
-    auto post_delayed_ret = task_scheduler_->post_delayed(delayed_task, BACKLIGHT_ON_DELAY_MS);
+    auto post_delayed_ret = task_scheduler_->post_delayed(fallback_bl, 1500);
     BROOKESIA_CHECK_FALSE_RETURN(post_delayed_ret, false, "Failed to post delayed task");
 
     return true;
+}
+
+void Display::start_boot_splash()
+{
+    if (boot_overlay_ != nullptr) {
+        return;
+    }
+    lv_obj_t *top = lv_layer_top();
+    if (top == nullptr) {
+        finish_boot_splash();
+        return;
+    }
+
+    /* Ensure underlying active screen is pure obsidian black too */
+    if (lv_obj_t *scr = lv_screen_active(); scr != nullptr) {
+        lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    }
+
+    boot_overlay_ = lv_obj_create(top);
+    lv_obj_remove_style_all(boot_overlay_);
+    lv_obj_set_size(boot_overlay_, 360, 360);
+    lv_obj_set_pos(boot_overlay_, 0, 0);
+    lv_obj_set_style_bg_color(boot_overlay_, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(boot_overlay_, LV_OPA_COVER, 0);
+    lv_obj_add_flag(boot_overlay_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(boot_overlay_, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Flush clean pure-black frame to ST77916 GRAM BEFORE backlight turns ON */
+    lv_refr_now(nullptr);
+
+    if (task_scheduler_) {
+        task_scheduler_->post_delayed([this]() {
+            if (!boot_backlight_on_.exchange(true, std::memory_order_acq_rel)) {
+                DisplayHelper::call_function_async(
+                    DisplayHelper::FunctionId::SetBacklightOnOff,
+                    display_output_id_,
+                    true
+                );
+            }
+        }, 90);
+    }
+
+    /* Animated inner stage container (faded smoothly to black at exit) */
+    boot_stage_ = lv_obj_create(boot_overlay_);
+    lv_obj_remove_style_all(boot_stage_);
+    lv_obj_set_size(boot_stage_, 360, 360);
+    lv_obj_set_pos(boot_stage_, 0, 0);
+    lv_obj_remove_flag(boot_stage_, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 1. Outer precision horology cyan ring (304x304, R=152 inside R_safe=172) */
+    lv_obj_t *outer_arc = lv_arc_create(boot_stage_);
+    lv_obj_set_size(outer_arc, 304, 304);
+    lv_obj_center(outer_arc);
+    lv_arc_set_rotation(outer_arc, 270);
+    lv_arc_set_bg_angles(outer_arc, 0, 360);
+    lv_arc_set_range(outer_arc, 0, 360);
+    lv_arc_set_value(outer_arc, 0);
+    lv_obj_remove_style(outer_arc, nullptr, LV_PART_KNOB);
+    lv_obj_remove_flag(outer_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(outer_arc, 4, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(0x101926), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(outer_arc, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(0x39BEF7), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(outer_arc, true, LV_PART_INDICATOR);
+
+    lv_anim_t a_ring;
+    lv_anim_init(&a_ring);
+    lv_anim_set_var(&a_ring, outer_arc);
+    lv_anim_set_exec_cb(&a_ring, [](void *obj, int32_t v) {
+        lv_arc_set_value(static_cast<lv_obj_t *>(obj), v);
+    });
+    lv_anim_set_values(&a_ring, 0, 360);
+    lv_anim_set_delay(&a_ring, 140);
+    lv_anim_set_duration(&a_ring, 820);
+    lv_anim_set_path_cb(&a_ring, lv_anim_path_ease_out);
+    lv_anim_start(&a_ring);
+
+    /* 2. Inner subtle counter-sweep orbit ring */
+    lv_obj_t *inner_arc = lv_arc_create(boot_stage_);
+    lv_obj_set_size(inner_arc, 280, 280);
+    lv_obj_center(inner_arc);
+    lv_arc_set_rotation(inner_arc, 90);
+    lv_arc_set_mode(inner_arc, LV_ARC_MODE_REVERSE);
+    lv_arc_set_bg_angles(inner_arc, 0, 360);
+    lv_arc_set_range(inner_arc, 0, 360);
+    lv_arc_set_value(inner_arc, 0);
+    lv_obj_remove_style(inner_arc, nullptr, LV_PART_KNOB);
+    lv_obj_remove_flag(inner_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(inner_arc, 2, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(inner_arc, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(inner_arc, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(inner_arc, lv_color_hex(0x1D3B5E), LV_PART_INDICATOR);
+
+    lv_anim_t a_inner;
+    lv_anim_init(&a_inner);
+    lv_anim_set_var(&a_inner, inner_arc);
+    lv_anim_set_exec_cb(&a_inner, [](void *obj, int32_t v) {
+        lv_arc_set_value(static_cast<lv_obj_t *>(obj), v);
+    });
+    lv_anim_set_values(&a_inner, 0, 360);
+    lv_anim_set_delay(&a_inner, 220);
+    lv_anim_set_duration(&a_inner, 900);
+    lv_anim_set_path_cb(&a_inner, lv_anim_path_ease_out);
+    lv_anim_start(&a_inner);
+
+    /* 3. Geometric VoCat cat-ear medallion emblem with blinking cyan eyes */
+    lv_obj_t *emblem = lv_obj_create(boot_stage_);
+    lv_obj_remove_style_all(emblem);
+    lv_obj_set_size(emblem, 84, 78);
+    lv_obj_align(emblem, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_remove_flag(emblem, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_opa(emblem, LV_OPA_TRANSP, 0);
+
+    auto make_ear = [&](int x, int rot10) {
+        lv_obj_t *ear = lv_obj_create(emblem);
+        lv_obj_remove_style_all(ear);
+        lv_obj_set_size(ear, 22, 26);
+        lv_obj_set_pos(ear, x, 4);
+        lv_obj_set_style_radius(ear, 7, 0);
+        lv_obj_set_style_bg_color(ear, lv_color_hex(0x0E1B2C), 0);
+        lv_obj_set_style_bg_opa(ear, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(ear, 2, 0);
+        lv_obj_set_style_border_color(ear, lv_color_hex(0x39BEF7), 0);
+        lv_obj_set_style_transform_pivot_x(ear, 11, 0);
+        lv_obj_set_style_transform_pivot_y(ear, 13, 0);
+        lv_obj_set_style_transform_rotation(ear, rot10, 0);
+    };
+    make_ear(10, -240);
+    make_ear(52, 240);
+
+    lv_obj_t *head = lv_obj_create(emblem);
+    lv_obj_remove_style_all(head);
+    lv_obj_set_size(head, 64, 58);
+    lv_obj_align(head, LV_ALIGN_BOTTOM_MID, 0, -2);
+    lv_obj_set_style_radius(head, 28, 0);
+    lv_obj_set_style_bg_color(head, lv_color_hex(0x0E1B2C), 0);
+    lv_obj_set_style_bg_opa(head, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(head, 2, 0);
+    lv_obj_set_style_border_color(head, lv_color_hex(0x39BEF7), 0);
+    lv_obj_remove_flag(head, LV_OBJ_FLAG_SCROLLABLE);
+
+    auto make_eye = [&](int dx) -> lv_obj_t * {
+        lv_obj_t *eye = lv_obj_create(head);
+        lv_obj_remove_style_all(eye);
+        lv_obj_set_size(eye, 9, 17);
+        lv_obj_align(eye, LV_ALIGN_CENTER, dx, 2);
+        lv_obj_set_style_radius(eye, 5, 0);
+        lv_obj_set_style_bg_color(eye, lv_color_hex(0x39BEF7), 0);
+        lv_obj_set_style_bg_opa(eye, LV_OPA_COVER, 0);
+        return eye;
+    };
+    lv_obj_t *eye_l = make_eye(-12);
+    lv_obj_t *eye_r = make_eye(12);
+
+    /* Fade emblem in, lift upward to reveal product title, then playful double-eye blink */
+    lv_anim_t a_eopa;
+    lv_anim_init(&a_eopa);
+    lv_anim_set_var(&a_eopa, emblem);
+    lv_anim_set_exec_cb(&a_eopa, [](void *obj, int32_t v) {
+        lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
+    });
+    lv_anim_set_values(&a_eopa, 0, LV_OPA_COVER);
+    lv_anim_set_delay(&a_eopa, 180);
+    lv_anim_set_duration(&a_eopa, 420);
+    lv_anim_start(&a_eopa);
+
+    lv_anim_t a_elift;
+    lv_anim_init(&a_elift);
+    lv_anim_set_var(&a_elift, emblem);
+    lv_anim_set_exec_cb(&a_elift, [](void *obj, int32_t v) {
+        lv_obj_align(static_cast<lv_obj_t *>(obj), LV_ALIGN_CENTER, 0, v);
+    });
+    lv_anim_set_values(&a_elift, 0, -58);
+    lv_anim_set_delay(&a_elift, 640);
+    lv_anim_set_duration(&a_elift, 480);
+    lv_anim_set_path_cb(&a_elift, lv_anim_path_ease_out);
+    lv_anim_start(&a_elift);
+
+    for (lv_obj_t *eye : {eye_l, eye_r}) {
+        lv_anim_t a_blink;
+        lv_anim_init(&a_blink);
+        lv_anim_set_var(&a_blink, eye);
+        lv_anim_set_exec_cb(&a_blink, [](void *obj, int32_t v) {
+            lv_obj_set_height(static_cast<lv_obj_t *>(obj), v);
+        });
+        lv_anim_set_values(&a_blink, 17, 3);
+        lv_anim_set_delay(&a_blink, 1480);
+        lv_anim_set_duration(&a_blink, 90);
+        lv_anim_set_playback_duration(&a_blink, 110);
+        lv_anim_start(&a_blink);
+    }
+
+    /* 4. Product brand title: ESP32-S31 VoCat + accent divider + by guok0324 + version */
+    lv_obj_t *title = lv_label_create(boot_stage_);
+    lv_obj_set_style_text_font(title, &font_ui_28, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xF5F8FA), 0);
+    lv_label_set_text(title, "ESP32-S31 VoCat");
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, 26);
+    lv_obj_set_style_opa(title, LV_OPA_TRANSP, 0);
+
+    lv_anim_t a_topa;
+    lv_anim_init(&a_topa);
+    lv_anim_set_var(&a_topa, title);
+    lv_anim_set_exec_cb(&a_topa, [](void *obj, int32_t v) {
+        lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
+    });
+    lv_anim_set_values(&a_topa, 0, LV_OPA_COVER);
+    lv_anim_set_delay(&a_topa, 780);
+    lv_anim_set_duration(&a_topa, 460);
+    lv_anim_start(&a_topa);
+
+    lv_anim_t a_ty;
+    lv_anim_init(&a_ty);
+    lv_anim_set_var(&a_ty, title);
+    lv_anim_set_exec_cb(&a_ty, [](void *obj, int32_t v) {
+        lv_obj_align(static_cast<lv_obj_t *>(obj), LV_ALIGN_CENTER, 0, v);
+    });
+    lv_anim_set_values(&a_ty, 26, 12);
+    lv_anim_set_delay(&a_ty, 780);
+    lv_anim_set_duration(&a_ty, 460);
+    lv_anim_set_path_cb(&a_ty, lv_anim_path_ease_out);
+    lv_anim_start(&a_ty);
+
+    lv_obj_t *rule = lv_obj_create(boot_stage_);
+    lv_obj_remove_style_all(rule);
+    lv_obj_set_size(rule, 2, 3);
+    lv_obj_set_style_radius(rule, 2, 0);
+    lv_obj_set_style_bg_color(rule, lv_color_hex(0x39BEF7), 0);
+    lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, 0);
+    lv_obj_align(rule, LV_ALIGN_CENTER, 0, 44);
+
+    lv_anim_t a_rule;
+    lv_anim_init(&a_rule);
+    lv_anim_set_var(&a_rule, rule);
+    lv_anim_set_exec_cb(&a_rule, [](void *obj, int32_t v) {
+        lv_obj_set_width(static_cast<lv_obj_t *>(obj), v);
+    });
+    lv_anim_set_values(&a_rule, 2, 60);
+    lv_anim_set_delay(&a_rule, 960);
+    lv_anim_set_duration(&a_rule, 420);
+    lv_anim_set_path_cb(&a_rule, lv_anim_path_ease_out);
+    lv_anim_start(&a_rule);
+
+    lv_obj_t *author = lv_label_create(boot_stage_);
+    lv_obj_set_style_text_font(author, &font_ui_20, 0);
+    lv_obj_set_style_text_color(author, lv_color_hex(0x94A8BF), 0);
+    lv_label_set_text(author, "by guok0324");
+    lv_obj_align(author, LV_ALIGN_CENTER, 0, 68);
+    lv_obj_set_style_opa(author, LV_OPA_TRANSP, 0);
+
+    lv_anim_t a_aopa;
+    lv_anim_init(&a_aopa);
+    lv_anim_set_var(&a_aopa, author);
+    lv_anim_set_exec_cb(&a_aopa, [](void *obj, int32_t v) {
+        lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
+    });
+    lv_anim_set_values(&a_aopa, 0, LV_OPA_COVER);
+    lv_anim_set_delay(&a_aopa, 1080);
+    lv_anim_set_duration(&a_aopa, 450);
+    lv_anim_start(&a_aopa);
+
+    lv_obj_t *ver = lv_label_create(boot_stage_);
+    lv_obj_set_style_text_font(ver, &font_ui_14, 0);
+    lv_obj_set_style_text_color(ver, lv_color_hex(0x526A85), 0);
+    const std::string ver_str = "Watch OS v" + watch_config::firmware_version();
+    lv_label_set_text(ver, ver_str.c_str());
+    lv_obj_align(ver, LV_ALIGN_CENTER, 0, 98);
+    lv_obj_set_style_opa(ver, LV_OPA_TRANSP, 0);
+
+    lv_anim_t a_vopa;
+    lv_anim_init(&a_vopa);
+    lv_anim_set_var(&a_vopa, ver);
+    lv_anim_set_exec_cb(&a_vopa, [](void *obj, int32_t v) {
+        lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
+    });
+    lv_anim_set_values(&a_vopa, 0, LV_OPA_COVER);
+    lv_anim_set_delay(&a_vopa, 1220);
+    lv_anim_set_duration(&a_vopa, 400);
+    lv_anim_start(&a_vopa);
+
+    /* Fade stage cleanly to black at 2350ms, then hand over display to Emote at 2720ms */
+    lv_anim_t a_exit;
+    lv_anim_init(&a_exit);
+    lv_anim_set_var(&a_exit, boot_stage_);
+    lv_anim_set_exec_cb(&a_exit, [](void *obj, int32_t v) {
+        lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
+    });
+    lv_anim_set_values(&a_exit, LV_OPA_COVER, 0);
+    lv_anim_set_delay(&a_exit, 2350);
+    lv_anim_set_duration(&a_exit, 320);
+    lv_anim_start(&a_exit);
+
+    lv_timer_t *done_tm = lv_timer_create([](lv_timer_t *tm) {
+        auto *self = static_cast<Display *>(lv_timer_get_user_data(tm));
+        lv_timer_delete(tm);
+        if (self) {
+            self->finish_boot_splash();
+        }
+    }, 2720, this);
+    if (done_tm) {
+        lv_timer_set_repeat_count(done_tm, 1);
+    }
+}
+
+void Display::finish_boot_splash()
+{
+    if (boot_overlay_ != nullptr) {
+        lv_obj_delete(boot_overlay_);
+        boot_overlay_ = nullptr;
+        boot_stage_ = nullptr;
+    }
+    boot_splash_active_.store(false, std::memory_order_release);
+    const auto target = static_cast<DrawSource>(deferred_post_boot_source_.load(std::memory_order_acquire));
+    set_active_source_role(target);
 }
 
 bool Display::start_display_service()
@@ -514,6 +847,12 @@ bool Display::set_active_source_role(DrawSource source, std::function<void()> on
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
+    /* While the LVGL boot animation is playing, defer switching away to Emote/Video */
+    if (boot_splash_active_.load(std::memory_order_acquire) && source != DrawSource::Lvgl) {
+        deferred_post_boot_source_.store(static_cast<uint8_t>(source), std::memory_order_release);
+        return true;
+    }
+
     std::string source_role;
     switch (source) {
     case DrawSource::Lvgl:
@@ -707,7 +1046,7 @@ void Display::queue_gesture(const GestureInfo &info)
 
 void Display::handle_gesture(const GestureInfo &info)
 {
-    if (!ui_state_machine_) {
+    if (!ui_state_machine_ || boot_splash_active_.load(std::memory_order_acquire)) {
         return;
     }
     if (info.event_type == GestureEventType::Press) {

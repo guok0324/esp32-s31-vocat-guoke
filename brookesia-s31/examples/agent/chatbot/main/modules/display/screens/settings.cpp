@@ -597,6 +597,16 @@ void ScreenSettings::build_ui()
 
     create_group_title(list, "更多");
     card = create_card(list);
+    create_row(card, ICON_DISPLAY, "系统更新", C_GREEN, [](lv_event_t *event) {
+        if (!Display::get_instance().is_click_allowed()) {
+            return;
+        }
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
+        if (self) {
+            self->show_page(Page::Ota);
+        }
+    }, this, &label_ota_value_);
+    create_separator(card);
     create_row(card, ICON_INFO, "关于本机", C_PURPLE, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) {
             return;
@@ -923,11 +933,150 @@ void ScreenSettings::build_ui()
         self->refresh_cloud_and_about();
     }, LV_EVENT_CLICKED, this);
 
-    /* ---------------- about & OTA update page ---------------- */
+    /* ---------------- phone-style system OTA update page ---------------- */
+    page_ota_ = create_page(root_);
+    lv_obj_set_flex_flow(page_ota_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(page_ota_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(page_ota_, 10, 0);
+    lv_obj_set_style_pad_bottom(page_ota_, 52, 0);
+    lv_obj_add_event_cb(page_ota_, [](lv_event_t *) {
+        Display::get_instance().notify_scroll_activity();
+    }, LV_EVENT_SCROLL, nullptr);
+
+    create_sub_header(page_ota_, "系统更新");
+
+    /* 1. Version hero card (width 244px strictly inside R_safe=172 top chord 257.6px) */
+    ota_hero_card_ = lv_obj_create(page_ota_);
+    watch_ui::apply_theme_card(ota_hero_card_, false);
+    lv_obj_set_size(ota_hero_card_, 244, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_ver(ota_hero_card_, 12, 0);
+    lv_obj_set_style_pad_hor(ota_hero_card_, 12, 0);
+    lv_obj_set_flex_flow(ota_hero_card_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(ota_hero_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(ota_hero_card_, 4, 0);
+    lv_obj_remove_flag(ota_hero_card_, LV_OBJ_FLAG_SCROLLABLE);
+    themed_rows_.push_back(ota_hero_card_);
+
+    label_ota_badge_ = lv_label_create(ota_hero_card_);
+    lv_obj_set_style_text_font(label_ota_badge_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(label_ota_badge_, col(watch_ui::theme().accent), 0);
+    lv_label_set_text(label_ota_badge_, "VoCat Watch OS");
+
+    label_ota_ver_ = lv_label_create(ota_hero_card_);
+    lv_obj_set_style_text_font(label_ota_ver_, &font_ui_20, 0);
+    lv_obj_set_style_text_color(label_ota_ver_, col(watch_ui::theme().text), 0);
+    lv_label_set_text(label_ota_ver_, "正在检查更新…");
+
+    label_ota_meta_ = lv_label_create(ota_hero_card_);
+    lv_obj_set_width(label_ota_meta_, 216);
+    lv_label_set_long_mode(label_ota_meta_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(label_ota_meta_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(label_ota_meta_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(label_ota_meta_, col(watch_ui::theme().text_sub), 0);
+    lv_label_set_text(label_ota_meta_, "");
+
+    /* 2. Changelog / release notes card */
+    ota_notes_card_ = lv_obj_create(page_ota_);
+    watch_ui::apply_theme_card(ota_notes_card_, false);
+    lv_obj_set_size(ota_notes_card_, 244, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_ver(ota_notes_card_, 10, 0);
+    lv_obj_set_style_pad_hor(ota_notes_card_, 12, 0);
+    lv_obj_set_flex_flow(ota_notes_card_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(ota_notes_card_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_gap(ota_notes_card_, 5, 0);
+    lv_obj_remove_flag(ota_notes_card_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ota_notes_card_, LV_OBJ_FLAG_HIDDEN);
+    themed_rows_.push_back(ota_notes_card_);
+
+    label_ota_notes_cap_ = lv_label_create(ota_notes_card_);
+    lv_obj_set_style_text_font(label_ota_notes_cap_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(label_ota_notes_cap_, col(watch_ui::theme().accent), 0);
+    lv_label_set_text(label_ota_notes_cap_, "更新内容");
+
+    label_ota_notes_ = lv_label_create(ota_notes_card_);
+    lv_obj_set_width(label_ota_notes_, 218);
+    lv_label_set_long_mode(label_ota_notes_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(label_ota_notes_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(label_ota_notes_, col(watch_ui::theme().text_sub), 0);
+    lv_label_set_text(label_ota_notes_, "");
+
+    /* 3. Progress & action card */
+    about_ota_card_ = lv_obj_create(page_ota_);
+    watch_ui::apply_theme_card(about_ota_card_, false);
+    lv_obj_set_size(about_ota_card_, 244, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_ver(about_ota_card_, 12, 0);
+    lv_obj_set_style_pad_hor(about_ota_card_, 12, 0);
+    lv_obj_set_flex_flow(about_ota_card_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(about_ota_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_gap(about_ota_card_, 8, 0);
+    lv_obj_remove_flag(about_ota_card_, LV_OBJ_FLAG_SCROLLABLE);
+    themed_rows_.push_back(about_ota_card_);
+
+    label_about_ota_ = lv_label_create(about_ota_card_);
+    lv_obj_set_width(label_about_ota_, 218);
+    lv_label_set_long_mode(label_about_ota_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(label_about_ota_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(label_about_ota_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(label_about_ota_, col(watch_ui::theme().text_sub), 0);
+    lv_label_set_text(label_about_ota_, "点击下方按钮检测新版本");
+
+    bar_about_ota_ = lv_bar_create(about_ota_card_);
+    lv_obj_set_size(bar_about_ota_, 202, 10);
+    lv_obj_set_style_radius(bar_about_ota_, 5, LV_PART_MAIN);
+    lv_obj_set_style_radius(bar_about_ota_, 5, LV_PART_INDICATOR);
+    lv_bar_set_range(bar_about_ota_, 0, 100);
+    lv_bar_set_value(bar_about_ota_, 0, LV_ANIM_OFF);
+    lv_obj_add_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
+
+    label_ota_bg_hint_ = lv_label_create(about_ota_card_);
+    lv_obj_set_width(label_ota_bg_hint_, 216);
+    lv_label_set_long_mode(label_ota_bg_hint_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(label_ota_bg_hint_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(label_ota_bg_hint_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(label_ota_bg_hint_, col(watch_ui::theme().text_sub), 0);
+    lv_label_set_text(label_ota_bg_hint_, "退出页面仍会在后台继续下载");
+    lv_obj_add_flag(label_ota_bg_hint_, LV_OBJ_FLAG_HIDDEN);
+
+    btn_about_ota_ = lv_obj_create(about_ota_card_);
+    style_reset(btn_about_ota_);
+    lv_obj_set_size(btn_about_ota_, 196, 48);
+    lv_obj_set_style_radius(btn_about_ota_, 24, 0);
+    lv_obj_set_style_bg_opa(btn_about_ota_, LV_OPA_COVER, 0);
+    lv_obj_add_flag(btn_about_ota_, LV_OBJ_FLAG_CLICKABLE);
+    label_about_ota_btn_ = lv_label_create(btn_about_ota_);
+    lv_obj_set_style_text_font(label_about_ota_btn_, &font_ui_20, 0);
+    lv_label_set_text(label_about_ota_btn_, "检查更新");
+    lv_obj_center(label_about_ota_btn_);
+    lv_obj_add_event_cb(btn_about_ota_, [](lv_event_t *event) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
+        if (!self) return;
+        const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
+        if (cs.ota_ready_to_install || cs.ota_stage == watch_cloud::OtaStage::ReadyReboot) {
+            watch_cloud::CloudClient::get_instance().confirm_and_install_ota();
+            self->refresh_cloud_and_about();
+            return;
+        }
+        /* OTA strictly requires MicroSD card; retry mount in case user just inserted one */
+        if (!storage::sd_ready() && !storage::mount()) {
+            self->refresh_cloud_and_about();
+            return;
+        }
+        if (cs.ota_stage == watch_cloud::OtaStage::Available && cs.ota_has_update) {
+            watch_cloud::CloudClient::get_instance().start_ota_async();
+        } else if (cs.ota_stage != watch_cloud::OtaStage::Downloading &&
+                   cs.ota_stage != watch_cloud::OtaStage::Verifying &&
+                   cs.ota_stage != watch_cloud::OtaStage::Checking) {
+            watch_cloud::CloudClient::get_instance().check_ota_async();
+        }
+        self->refresh_cloud_and_about();
+    }, LV_EVENT_CLICKED, this);
+
+    /* ---------------- about device page ---------------- */
     page_about_ = create_page(root_);
     lv_obj_set_flex_flow(page_about_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(page_about_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(page_about_, 10, 0);
+    lv_obj_set_style_pad_gap(page_about_, 12, 0);
     lv_obj_set_style_pad_bottom(page_about_, 48, 0);
     lv_obj_add_event_cb(page_about_, [](lv_event_t *) {
         Display::get_instance().notify_scroll_activity();
@@ -953,59 +1102,20 @@ void ScreenSettings::build_ui()
     lv_label_set_text(label_about_detail_, "");
     lv_obj_center(label_about_detail_);
 
-    about_ota_card_ = lv_obj_create(page_about_);
-    watch_ui::apply_theme_card(about_ota_card_, false);
-    lv_obj_set_size(about_ota_card_, 244, LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_ver(about_ota_card_, 12, 0);
-    lv_obj_set_style_pad_hor(about_ota_card_, 12, 0);
-    lv_obj_set_flex_flow(about_ota_card_, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(about_ota_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(about_ota_card_, 8, 0);
-    lv_obj_remove_flag(about_ota_card_, LV_OBJ_FLAG_SCROLLABLE);
-    themed_rows_.push_back(about_ota_card_);
-
-    label_about_ota_ = lv_label_create(about_ota_card_);
-    lv_obj_set_width(label_about_ota_, 218);
-    lv_label_set_long_mode(label_about_ota_, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_align(label_about_ota_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_font(label_about_ota_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(label_about_ota_, col(watch_ui::theme().text_sub), 0);
-    lv_label_set_text(label_about_ota_, "系统更新 · 点击检测云端版本");
-
-    bar_about_ota_ = lv_bar_create(about_ota_card_);
-    lv_obj_set_size(bar_about_ota_, 196, 8);
-    lv_bar_set_range(bar_about_ota_, 0, 100);
-    lv_bar_set_value(bar_about_ota_, 0, LV_ANIM_OFF);
-    lv_obj_add_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
-
-    btn_about_ota_ = lv_obj_create(about_ota_card_);
-    style_reset(btn_about_ota_);
-    lv_obj_set_size(btn_about_ota_, 190, 48);
-    lv_obj_set_style_radius(btn_about_ota_, 24, 0);
-    lv_obj_set_style_bg_opa(btn_about_ota_, LV_OPA_COVER, 0);
-    lv_obj_add_flag(btn_about_ota_, LV_OBJ_FLAG_CLICKABLE);
-    label_about_ota_btn_ = lv_label_create(btn_about_ota_);
-    lv_obj_set_style_text_font(label_about_ota_btn_, &font_ui_20, 0);
-    lv_label_set_text(label_about_ota_btn_, "检查更新");
-    lv_obj_center(label_about_ota_btn_);
-    lv_obj_add_event_cb(btn_about_ota_, [](lv_event_t *event) {
+    btn_about_goto_ota_ = lv_obj_create(page_about_);
+    style_reset(btn_about_goto_ota_);
+    lv_obj_set_size(btn_about_goto_ota_, 196, 48);
+    lv_obj_set_style_radius(btn_about_goto_ota_, 24, 0);
+    lv_obj_set_style_bg_opa(btn_about_goto_ota_, LV_OPA_COVER, 0);
+    lv_obj_add_flag(btn_about_goto_ota_, LV_OBJ_FLAG_CLICKABLE);
+    label_about_goto_ota_ = lv_label_create(btn_about_goto_ota_);
+    lv_obj_set_style_text_font(label_about_goto_ota_, &font_ui_20, 0);
+    lv_label_set_text(label_about_goto_ota_, "前往系统更新");
+    lv_obj_center(label_about_goto_ota_);
+    lv_obj_add_event_cb(btn_about_goto_ota_, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) return;
         auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
-        if (!self) return;
-        /* OTA strictly requires MicroSD card; retry mount in case user just inserted one */
-        if (!storage::sd_ready() && !storage::mount()) {
-            self->refresh_cloud_and_about();
-            return;
-        }
-        const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
-        if (cs.ota_stage == watch_cloud::OtaStage::Available && cs.ota_has_update) {
-            watch_cloud::CloudClient::get_instance().start_ota_async();
-        } else if (cs.ota_stage != watch_cloud::OtaStage::Downloading &&
-                   cs.ota_stage != watch_cloud::OtaStage::Verifying &&
-                   cs.ota_stage != watch_cloud::OtaStage::Checking) {
-            watch_cloud::CloudClient::get_instance().check_ota_async();
-        }
-        self->refresh_cloud_and_about();
+        if (self) self->show_page(Page::Ota);
     }, LV_EVENT_CLICKED, this);
 
     show_page(Page::Main);
@@ -1047,7 +1157,15 @@ void ScreenSettings::apply_theme_styles()
     if (label_cloud_cid_val_) lv_obj_set_style_text_color(label_cloud_cid_val_, col(t.accent), 0);
     if (label_cloud_status_) lv_obj_set_style_text_color(label_cloud_status_, col(t.text_sub), 0);
     if (label_about_detail_) lv_obj_set_style_text_color(label_about_detail_, col(t.text), 0);
+    if (label_ota_badge_) lv_obj_set_style_text_color(label_ota_badge_, col(t.accent), 0);
+    if (label_ota_ver_) lv_obj_set_style_text_color(label_ota_ver_, col(t.text), 0);
+    if (label_ota_meta_) lv_obj_set_style_text_color(label_ota_meta_, col(t.text_sub), 0);
+    if (label_ota_notes_cap_) lv_obj_set_style_text_color(label_ota_notes_cap_, col(t.accent), 0);
+    if (label_ota_notes_) lv_obj_set_style_text_color(label_ota_notes_, col(t.text_sub), 0);
+    if (label_ota_bg_hint_) lv_obj_set_style_text_color(label_ota_bg_hint_, col(t.text_sub), 0);
     if (label_about_ota_) lv_obj_set_style_text_color(label_about_ota_, col(t.text_sub), 0);
+    if (btn_about_goto_ota_) lv_obj_set_style_bg_color(btn_about_goto_ota_, col(t.accent), 0);
+    if (label_about_goto_ota_) lv_obj_set_style_text_color(label_about_goto_ota_, col(t.accent_fg), 0);
     if (bar_about_ota_) {
         lv_obj_set_style_bg_color(bar_about_ota_, col(t.track), LV_PART_MAIN);
         lv_obj_set_style_bg_color(bar_about_ota_, col(t.accent), LV_PART_INDICATOR);
@@ -1089,10 +1207,13 @@ void ScreenSettings::destroy_ui()
         lv_obj_delete(root_);
         root_ = nullptr;
     }
-    page_main_ = page_theme_ = page_cloud_ = page_wifi_ = page_bluetooth_ = page_sound_ = page_display_ = page_about_ = nullptr;
-    label_theme_value_ = label_cloud_value_ = label_wifi_value_ = label_bt_value_ = label_sound_value_ = label_display_value_ = nullptr;
+    page_main_ = page_theme_ = page_cloud_ = page_wifi_ = page_bluetooth_ = page_sound_ = page_display_ = page_ota_ = page_about_ = nullptr;
+    label_theme_value_ = label_cloud_value_ = label_wifi_value_ = label_bt_value_ = label_sound_value_ = label_display_value_ = label_ota_value_ = nullptr;
     cloud_id_card_ = label_cloud_cid_cap_ = label_cloud_cid_val_ = label_cloud_status_ = btn_cloud_action_ = label_cloud_btn_ = nullptr;
-    about_ota_card_ = label_about_ota_ = bar_about_ota_ = btn_about_ota_ = label_about_ota_btn_ = nullptr;
+    ota_hero_card_ = label_ota_badge_ = label_ota_ver_ = label_ota_meta_ = nullptr;
+    ota_notes_card_ = label_ota_notes_cap_ = label_ota_notes_ = nullptr;
+    about_ota_card_ = label_about_ota_ = bar_about_ota_ = label_ota_bg_hint_ = btn_about_ota_ = label_about_ota_btn_ = nullptr;
+    btn_about_goto_ota_ = label_about_goto_ota_ = nullptr;
     for (int i = 0; i < 3; ++i) {
         theme_cards_[i] = nullptr;
         theme_checks_[i] = nullptr;
@@ -1121,6 +1242,7 @@ void ScreenSettings::show_page(Page page)
         {Page::Bluetooth, &page_bluetooth_},
         {Page::Sound, &page_sound_},
         {Page::Display, &page_display_},
+        {Page::Ota, &page_ota_},
         {Page::About, &page_about_},
     };
     for (auto &entry : entries) {
@@ -1141,7 +1263,13 @@ void ScreenSettings::show_page(Page page)
     refresh_value_labels();
     if (page == Page::Theme) {
         refresh_theme_cards();
-    } else if (page == Page::Cloud || page == Page::About) {
+    } else if (page == Page::Cloud || page == Page::Ota || page == Page::About) {
+        if (page == Page::Ota) {
+            const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
+            if (cs.ota_stage == watch_cloud::OtaStage::Idle) {
+                watch_cloud::CloudClient::get_instance().check_ota_async();
+            }
+        }
         refresh_cloud_and_about();
     } else if (page == Page::Wifi) {
         refresh_wifi_state();
@@ -1183,59 +1311,126 @@ void ScreenSettings::refresh_cloud_and_about()
         lv_label_set_text(label_cloud_status_, st.c_str());
     }
 
-    if (current_page_ == Page::About && label_about_detail_) {
-        const std::string fw = watch_config::firmware_version();
-        const std::string did = watch_config::permanent_device_id();
-        std::string text =
-            "VoCat Watch OS  v" + fw + "\n"
-            "设备号: " + did + "\n"
-            "作者: " + std::string(watch_cloud::kAuthorName) + "\n"
-            "GitHub: guok0324/\nesp32-s31-vocat-guoke\n"
-            "ESP32-S31 · IDF " + std::string(esp_get_idf_version());
-        lv_label_set_text(label_about_detail_, text.c_str());
+    const std::string fw = watch_config::firmware_version();
 
-        if (label_about_ota_ && bar_about_ota_ && btn_about_ota_ && label_about_ota_btn_) {
-            const bool sd_ok = storage::sd_ready();
-            const bool show_bar = (cs.ota_stage == watch_cloud::OtaStage::Downloading ||
-                                   cs.ota_stage == watch_cloud::OtaStage::Verifying ||
-                                   cs.ota_stage == watch_cloud::OtaStage::ReadyReboot);
-            if (show_bar) {
-                lv_obj_remove_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
-                lv_bar_set_value(bar_about_ota_, cs.ota_progress, LV_ANIM_OFF);
+    if (label_ota_value_) {
+        if (cs.ota_ready_to_install || cs.ota_stage == watch_cloud::OtaStage::ReadyReboot) {
+            lv_label_set_text(label_ota_value_, "待重启");
+        } else if (cs.ota_stage == watch_cloud::OtaStage::Downloading || cs.ota_stage == watch_cloud::OtaStage::Verifying) {
+            char pbuf[16];
+            snprintf(pbuf, sizeof(pbuf), "%d%%", cs.ota_progress);
+            lv_label_set_text(label_ota_value_, pbuf);
+        } else if (cs.ota_has_update && cs.ota_stage == watch_cloud::OtaStage::Available) {
+            lv_label_set_text(label_ota_value_, "有新版");
+        } else {
+            std::string vtag = "v" + fw;
+            lv_label_set_text(label_ota_value_, vtag.c_str());
+        }
+    }
+
+    if (current_page_ == Page::Ota && label_ota_ver_ && label_ota_meta_ &&
+        label_about_ota_ && bar_about_ota_ && btn_about_ota_ && label_about_ota_btn_) {
+        const bool sd_ok = storage::sd_ready();
+        const bool is_downloading = (cs.ota_stage == watch_cloud::OtaStage::Downloading ||
+                                     cs.ota_stage == watch_cloud::OtaStage::Verifying);
+        const bool is_ready = cs.ota_ready_to_install || (cs.ota_stage == watch_cloud::OtaStage::ReadyReboot);
+
+        if (cs.ota_has_update && !cs.latest_version.empty()) {
+            std::string vhdr = "新版本 v" + cs.latest_version;
+            lv_label_set_text(label_ota_ver_, vhdr.c_str());
+            char mbuf[96];
+            if (cs.ota_total_bytes > 0) {
+                snprintf(mbuf, sizeof(mbuf), "当前 v%s · 大小 %.1f MB · %s",
+                         fw.c_str(), static_cast<double>(cs.ota_total_bytes) / 1048576.0,
+                         cs.ota_channel.c_str());
             } else {
-                lv_obj_add_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
+                snprintf(mbuf, sizeof(mbuf), "当前 v%s · 渠道 %s", fw.c_str(), cs.ota_channel.c_str());
             }
+            lv_label_set_text(label_ota_meta_, mbuf);
+        } else {
+            std::string vhdr = "VoCat OS v" + fw;
+            lv_label_set_text(label_ota_ver_, vhdr.c_str());
+            std::string mtxt = (cs.ota_stage == watch_cloud::OtaStage::UpToDate)
+                ? ("已是最新版本 · " + cs.ota_channel)
+                : ("订阅渠道: " + cs.ota_channel);
+            lv_label_set_text(label_ota_meta_, mtxt.c_str());
+        }
 
-            if (!sd_ok && !show_bar) {
-                lv_obj_set_style_text_color(label_about_ota_, col(t.warn), 0);
-                lv_label_set_text(label_about_ota_,
-                                  "未检测到 SD 卡 · 无法无线 OTA\n请前往 xiaozhi.yqreal.top 网页烧录");
-                lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
-                lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
-                lv_label_set_text(label_about_ota_btn_, "无卡 · 网页刷机");
+        if (ota_notes_card_ && label_ota_notes_) {
+            if (cs.ota_has_update && !cs.changelog.empty()) {
+                lv_obj_remove_flag(ota_notes_card_, LV_OBJ_FLAG_HIDDEN);
+                lv_label_set_text(label_ota_notes_, cs.changelog.c_str());
             } else {
-                lv_obj_set_style_text_color(label_about_ota_, col(t.text_sub), 0);
-                const std::string ota_txt = cs.ota_status.empty()
-                    ? ("当前 v" + fw + " (" + cs.ota_channel + ")")
-                    : cs.ota_status;
-                lv_label_set_text(label_about_ota_, ota_txt.c_str());
-
-                if (cs.ota_stage == watch_cloud::OtaStage::Available && cs.ota_has_update) {
-                    lv_obj_set_style_bg_color(btn_about_ota_, col(t.success), 0);
-                    lv_obj_set_style_text_color(label_about_ota_btn_, col(0x041A0C), 0);
-                    std::string btxt = "升级 v" + cs.latest_version;
-                    lv_label_set_text(label_about_ota_btn_, btxt.c_str());
-                } else if (cs.ota_stage == watch_cloud::OtaStage::Checking || show_bar) {
-                    lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
-                    lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
-                    lv_label_set_text(label_about_ota_btn_, show_bar ? "升级中…" : "检测中…");
-                } else {
-                    lv_obj_set_style_bg_color(btn_about_ota_, col(t.accent), 0);
-                    lv_obj_set_style_text_color(label_about_ota_btn_, col(t.accent_fg), 0);
-                    lv_label_set_text(label_about_ota_btn_, "检查更新");
-                }
+                lv_obj_add_flag(ota_notes_card_, LV_OBJ_FLAG_HIDDEN);
             }
         }
+
+        if (is_downloading || is_ready) {
+            lv_obj_remove_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
+            lv_bar_set_value(bar_about_ota_, is_ready ? 100 : cs.ota_progress, LV_ANIM_OFF);
+        } else {
+            lv_obj_add_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        if (label_ota_bg_hint_) {
+            if (is_downloading) {
+                lv_obj_remove_flag(label_ota_bg_hint_, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(label_ota_bg_hint_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+
+        if (!sd_ok && !is_downloading && !is_ready) {
+            lv_obj_set_style_text_color(label_about_ota_, col(t.warn), 0);
+            lv_label_set_text(label_about_ota_,
+                              "未检测到 SD 卡 · 无法无线 OTA\n请前往 xiaozhi.yqreal.top 网页烧录");
+            lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
+            lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
+            lv_label_set_text(label_about_ota_btn_, "无卡 · 网页刷机");
+        } else if (is_ready) {
+            lv_obj_set_style_text_color(label_about_ota_, col(t.success), 0);
+            lv_label_set_text(label_about_ota_, "新固件已下载校验通过\n点击立即重启安装 (保留配置)");
+            lv_obj_set_style_bg_color(btn_about_ota_, col(t.success), 0);
+            lv_obj_set_style_text_color(label_about_ota_btn_, col(0x041A0C), 0);
+            lv_label_set_text(label_about_ota_btn_, "立即重启安装");
+        } else if (is_downloading) {
+            lv_obj_set_style_text_color(label_about_ota_, col(t.accent), 0);
+            lv_label_set_text(label_about_ota_, cs.ota_status.empty() ? "正在后台下载…" : cs.ota_status.c_str());
+            lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
+            lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
+            char ptxt[24];
+            snprintf(ptxt, sizeof(ptxt), "下载中 %d%%", cs.ota_progress);
+            lv_label_set_text(label_about_ota_btn_, ptxt);
+        } else if (cs.ota_stage == watch_cloud::OtaStage::Checking) {
+            lv_obj_set_style_text_color(label_about_ota_, col(t.text_sub), 0);
+            lv_label_set_text(label_about_ota_, "正在连接云端检测新版本…");
+            lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
+            lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
+            lv_label_set_text(label_about_ota_btn_, "检测中…");
+        } else if (cs.ota_stage == watch_cloud::OtaStage::Available && cs.ota_has_update) {
+            lv_obj_set_style_text_color(label_about_ota_, col(t.text_sub), 0);
+            lv_label_set_text(label_about_ota_, "支持后台下载 · 完成后提示重启");
+            lv_obj_set_style_bg_color(btn_about_ota_, col(t.success), 0);
+            lv_obj_set_style_text_color(label_about_ota_btn_, col(0x041A0C), 0);
+            lv_label_set_text(label_about_ota_btn_, "下载并更新");
+        } else {
+            lv_obj_set_style_text_color(label_about_ota_, col(t.text_sub), 0);
+            lv_label_set_text(label_about_ota_, cs.ota_status.empty() ? "点击下方按钮检测云端版本" : cs.ota_status.c_str());
+            lv_obj_set_style_bg_color(btn_about_ota_, col(t.accent), 0);
+            lv_obj_set_style_text_color(label_about_ota_btn_, col(t.accent_fg), 0);
+            lv_label_set_text(label_about_ota_btn_, "检查更新");
+        }
+    }
+
+    if (current_page_ == Page::About && label_about_detail_) {
+        const std::string did = watch_config::permanent_device_id();
+        std::string text =
+            "ESP32-S31 VoCat\n"
+            "Watch OS v" + fw + "\n"
+            "设备号: " + did + "\n"
+            "作者: " + std::string(watch_cloud::kAuthorName) + "\n"
+            "GitHub: guok0324/\nesp32-s31-vocat-guoke";
+        lv_label_set_text(label_about_detail_, text.c_str());
     }
 }
 
