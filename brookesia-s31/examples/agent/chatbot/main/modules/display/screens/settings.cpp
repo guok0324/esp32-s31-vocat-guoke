@@ -66,9 +66,9 @@ constexpr uint32_t C_PURPLE = watch_ui::C_PURPLE;
 
 constexpr int SCR_W = 360;
 constexpr int SCR_H = 360;
-constexpr int COL_X = 36;
-constexpr int COL_W = 288;
-constexpr int ROW_H = 54;
+constexpr int COL_X = 57;
+constexpr int COL_W = 246;
+constexpr int ROW_H = 52;
 constexpr int CARD_R = 18;
 constexpr int ICON_D = 32;
 
@@ -209,6 +209,7 @@ bool ScreenSettings::on_enter(const std::string &from_state, const std::string &
         "Failed to activate LVGL display source"
     );
     lv_screen_load(root_);
+    orbital_ring_.start_spin(false);
     watch_ui::slide_in_y(start_page == Page::Bluetooth ? page_bluetooth_ : page_main_, 16, 180);
 
     if (refresh_timer_ == nullptr) {
@@ -255,6 +256,7 @@ bool ScreenSettings::on_exit(const std::string &to_state, const std::string &act
         lv_timer_delete(refresh_timer_);
         refresh_timer_ = nullptr;
     }
+    orbital_ring_.stop_spin();
 
     lv_screen_load(init_screen_);
 
@@ -364,17 +366,17 @@ lv_obj_t *ScreenSettings::create_row(lv_obj_t *parent, const char *symbol, const
     auto *label = lv_label_create(row);
     lv_label_set_text(label, text);
     lv_obj_set_style_text_color(label, col(C_TEXT), 0);
-    lv_obj_set_style_text_font(label, &font_ui_20, 0);
-    lv_obj_align(label, LV_ALIGN_LEFT_MID, 56, 0);
+    lv_obj_set_style_text_font(label, &font_ui_14, 0);
+    lv_obj_align(label, LV_ALIGN_LEFT_MID, 54, 0);
 
     auto *value = lv_label_create(row);
     lv_label_set_text(value, "");
-    lv_obj_set_width(value, 96);
+    lv_obj_set_width(value, 86);
     lv_label_set_long_mode(value, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_align(value, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_color(value, col(C_DIM), 0);
     lv_obj_set_style_text_font(value, &font_ui_14, 0);
-    lv_obj_align(value, LV_ALIGN_RIGHT_MID, -32, 0);
+    lv_obj_align(value, LV_ALIGN_RIGHT_MID, -28, 0);
     if (value_label) {
         *value_label = value;
     }
@@ -383,7 +385,7 @@ lv_obj_t *ScreenSettings::create_row(lv_obj_t *parent, const char *symbol, const
     lv_label_set_text(chev, ICON_CHEV_R);
     lv_obj_set_style_text_color(chev, col(C_DIM), 0);
     lv_obj_set_style_text_font(chev, &font_icons, 0);
-    lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -14, 0);
+    lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -10, 0);
 
     return row;
 }
@@ -399,15 +401,15 @@ lv_obj_t *ScreenSettings::create_sub_header(lv_obj_t *parent, const char *title)
 {
     auto *header = lv_obj_create(parent);
     style_reset(header);
-    lv_obj_set_size(header, SCR_W, 56);
+    lv_obj_set_size(header, SCR_W, 64);
 
     auto *back = lv_obj_create(header);
     style_reset(back);
-    lv_obj_set_size(back, 36, 36);
-    lv_obj_set_style_radius(back, 18, 0);
-    lv_obj_set_style_bg_color(back, col(C_CARD), 0);
+    lv_obj_set_size(back, 34, 34);
+    lv_obj_set_style_radius(back, 17, 0);
+    lv_obj_set_style_bg_color(back, col(watch_ui::theme().surface), 0);
     lv_obj_set_style_bg_opa(back, LV_OPA_COVER, 0);
-    lv_obj_align(back, LV_ALIGN_LEFT_MID, 22, 0);
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 68, 28);
     lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(back, [](lv_event_t *event) {
         auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
@@ -430,7 +432,7 @@ lv_obj_t *ScreenSettings::create_sub_header(lv_obj_t *parent, const char *title)
     lv_label_set_text(label, title);
     lv_obj_set_style_text_color(label, col(C_TEXT), 0);
     lv_obj_set_style_text_font(label, &font_ui_20, 0);
-    lv_obj_center(label);
+    lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 34);
 
     return header;
 }
@@ -502,15 +504,15 @@ void ScreenSettings::build_ui()
     lv_obj_remove_flag(page_main_, LV_OBJ_FLAG_SCROLLABLE);
 
     auto *title = lv_label_create(page_main_);
-    lv_label_set_text(title, "设置");
+    lv_label_set_text(title, "系统设置");
     lv_obj_set_style_text_color(title, col(C_TEXT), 0);
     lv_obj_set_style_text_font(title, &font_ui_20, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 26);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 34);
 
     auto *list = lv_obj_create(page_main_);
     style_reset(list);
-    lv_obj_set_size(list, SCR_W, 280);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 62);
+    lv_obj_set_size(list, SCR_W, 256);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 66);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_gap(list, 0, 0);
@@ -877,48 +879,50 @@ void ScreenSettings::build_ui()
         }
     }, LV_EVENT_CLICKED, this);
 
-    /* ---------------- cloud bind page ---------------- */
+    /* ---------------- cloud bind page (SOLID filled Hero ID card — zero hollow border!) ---------------- */
     page_cloud_ = create_page(root_);
     lv_obj_remove_flag(page_cloud_, LV_OBJ_FLAG_SCROLLABLE);
     create_sub_header(page_cloud_, "云端绑定");
 
     cloud_id_card_ = lv_obj_create(page_cloud_);
-    watch_ui::apply_theme_card(cloud_id_card_, false);
-    lv_obj_set_size(cloud_id_card_, 252, LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_ver(cloud_id_card_, 12, 0);
+    lv_obj_remove_style_all(cloud_id_card_);
+    watch_ui::apply_solid_accent_card(cloud_id_card_, false, 20);
+    lv_obj_set_size(cloud_id_card_, 244, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_ver(cloud_id_card_, 14, 0);
     lv_obj_set_style_pad_hor(cloud_id_card_, 14, 0);
     lv_obj_set_flex_flow(cloud_id_card_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(cloud_id_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_gap(cloud_id_card_, 10, 0);
-    lv_obj_align(cloud_id_card_, LV_ALIGN_TOP_MID, 0, 74);
+    lv_obj_align(cloud_id_card_, LV_ALIGN_TOP_MID, 0, 76);
     lv_obj_remove_flag(cloud_id_card_, LV_OBJ_FLAG_SCROLLABLE);
 
     label_cloud_cid_cap_ = lv_label_create(cloud_id_card_);
     lv_obj_set_style_text_font(label_cloud_cid_cap_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(label_cloud_cid_cap_, col(watch_ui::theme().text_sub), 0);
+    lv_obj_set_style_text_color(label_cloud_cid_cap_, col(watch_ui::theme().accent_fg), 0);
+    lv_obj_set_style_text_opa(label_cloud_cid_cap_, LV_OPA_80, 0);
     lv_label_set_text(label_cloud_cid_cap_, "设备号 · xiaozhi.yqreal.top");
 
     label_cloud_cid_val_ = lv_label_create(cloud_id_card_);
     lv_obj_set_style_text_font(label_cloud_cid_val_, &font_ui_20, 0);
-    lv_obj_set_style_text_color(label_cloud_cid_val_, col(watch_ui::theme().accent), 0);
+    lv_obj_set_style_text_color(label_cloud_cid_val_, col(watch_ui::theme().accent_fg), 0);
     const std::string perm_id = watch_config::permanent_device_id();
     lv_label_set_text(label_cloud_cid_val_, perm_id.c_str());
 
     label_cloud_status_ = lv_label_create(page_cloud_);
-    lv_obj_set_width(label_cloud_status_, 244);
+    lv_obj_set_width(label_cloud_status_, 236);
     lv_label_set_long_mode(label_cloud_status_, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(label_cloud_status_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(label_cloud_status_, &font_ui_14, 0);
     lv_obj_set_style_text_color(label_cloud_status_, col(watch_ui::theme().text_sub), 0);
     lv_label_set_text(label_cloud_status_, "正在获取云端状态…");
-    lv_obj_align(label_cloud_status_, LV_ALIGN_TOP_MID, 0, 174);
+    lv_obj_align(label_cloud_status_, LV_ALIGN_TOP_MID, 0, 178);
 
     btn_cloud_action_ = lv_obj_create(page_cloud_);
     style_reset(btn_cloud_action_);
-    lv_obj_set_size(btn_cloud_action_, 196, 50);
-    lv_obj_set_style_radius(btn_cloud_action_, 25, 0);
+    lv_obj_set_size(btn_cloud_action_, 188, 46);
+    lv_obj_set_style_radius(btn_cloud_action_, 23, 0);
     lv_obj_set_style_bg_opa(btn_cloud_action_, LV_OPA_COVER, 0);
-    lv_obj_align(btn_cloud_action_, LV_ALIGN_TOP_MID, 0, 236);
+    lv_obj_align(btn_cloud_action_, LV_ALIGN_TOP_MID, 0, 238);
     lv_obj_add_flag(btn_cloud_action_, LV_OBJ_FLAG_CLICKABLE);
     label_cloud_btn_ = lv_label_create(btn_cloud_action_);
     lv_obj_set_style_text_font(label_cloud_btn_, &font_ui_20, 0);
@@ -948,34 +952,36 @@ void ScreenSettings::build_ui()
 
     create_sub_header(page_ota_, "系统更新");
 
-    /* 1. Version hero card (width 244px strictly inside R_safe=172 top chord 257.6px) */
+    /* 1. SOLID Accent Version Hero Card (ZERO hollow green border!) */
     ota_hero_card_ = lv_obj_create(page_ota_);
-    watch_ui::apply_theme_card(ota_hero_card_, false);
-    lv_obj_set_size(ota_hero_card_, 244, LV_SIZE_CONTENT);
+    lv_obj_remove_style_all(ota_hero_card_);
+    watch_ui::apply_solid_accent_card(ota_hero_card_, false, 20);
+    lv_obj_set_size(ota_hero_card_, 238, LV_SIZE_CONTENT);
     lv_obj_set_style_pad_ver(ota_hero_card_, 12, 0);
     lv_obj_set_style_pad_hor(ota_hero_card_, 12, 0);
     lv_obj_set_flex_flow(ota_hero_card_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(ota_hero_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_gap(ota_hero_card_, 4, 0);
     lv_obj_remove_flag(ota_hero_card_, LV_OBJ_FLAG_SCROLLABLE);
-    themed_rows_.push_back(ota_hero_card_);
 
     label_ota_badge_ = lv_label_create(ota_hero_card_);
     lv_obj_set_style_text_font(label_ota_badge_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(label_ota_badge_, col(watch_ui::theme().accent), 0);
+    lv_obj_set_style_text_color(label_ota_badge_, col(watch_ui::theme().accent_fg), 0);
+    lv_obj_set_style_text_opa(label_ota_badge_, LV_OPA_80, 0);
     lv_label_set_text(label_ota_badge_, "VoCat Watch OS");
 
     label_ota_ver_ = lv_label_create(ota_hero_card_);
     lv_obj_set_style_text_font(label_ota_ver_, &font_ui_20, 0);
-    lv_obj_set_style_text_color(label_ota_ver_, col(watch_ui::theme().text), 0);
+    lv_obj_set_style_text_color(label_ota_ver_, col(watch_ui::theme().accent_fg), 0);
     lv_label_set_text(label_ota_ver_, "正在检查更新…");
 
     label_ota_meta_ = lv_label_create(ota_hero_card_);
-    lv_obj_set_width(label_ota_meta_, 216);
+    lv_obj_set_width(label_ota_meta_, 210);
     lv_label_set_long_mode(label_ota_meta_, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(label_ota_meta_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(label_ota_meta_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(label_ota_meta_, col(watch_ui::theme().text_sub), 0);
+    lv_obj_set_style_text_color(label_ota_meta_, col(watch_ui::theme().accent_fg), 0);
+    lv_obj_set_style_text_opa(label_ota_meta_, LV_OPA_80, 0);
     lv_label_set_text(label_ota_meta_, "");
 
     /* 2. Changelog / release notes card */
@@ -1121,6 +1127,9 @@ void ScreenSettings::build_ui()
         if (self) self->show_page(Page::Ota);
     }, LV_EVENT_CLICKED, this);
 
+    /* Signature Watch OS v4.0 rotating orbital ring (becomes live OTA progress arc on Page::Ota!) */
+    orbital_ring_.attach(root_, 344, 3);
+
     show_page(Page::Main);
     apply_theme_styles();
 }
@@ -1130,6 +1139,7 @@ void ScreenSettings::apply_theme_styles()
     if (!root_) return;
     const auto &t = watch_ui::theme();
     watch_ui::apply_screen_bg(root_);
+    orbital_ring_.restyle();
     for (auto *pg : themed_pages_) {
         if (pg) watch_ui::apply_screen_bg(pg);
     }
@@ -1137,10 +1147,7 @@ void ScreenSettings::apply_theme_styles()
         if (row) {
             lv_obj_set_style_bg_color(row, col(t.surface), 0);
             lv_obj_set_style_bg_color(row, col(t.surface_press), LV_STATE_PRESSED);
-            lv_obj_set_style_border_width(row, t.card_border_w, 0);
-            if (t.card_border_w > 0) {
-                lv_obj_set_style_border_color(row, col(t.card_border_col), 0);
-            }
+            lv_obj_set_style_border_width(row, 0, 0);
         }
     }
     if (slider_sound_) {
@@ -1152,17 +1159,16 @@ void ScreenSettings::apply_theme_styles()
         lv_obj_set_style_bg_color(slider_display_, col(t.warn), LV_PART_INDICATOR);
     }
     if (cloud_id_card_) {
-        watch_ui::apply_theme_card(cloud_id_card_, false);
-        lv_obj_set_style_border_width(cloud_id_card_, 1, 0);
-        lv_obj_set_style_border_color(cloud_id_card_, col(t.accent), 0);
+        watch_ui::apply_solid_accent_card(cloud_id_card_, false, 20);
     }
-    if (label_cloud_cid_cap_) lv_obj_set_style_text_color(label_cloud_cid_cap_, col(t.text_sub), 0);
-    if (label_cloud_cid_val_) lv_obj_set_style_text_color(label_cloud_cid_val_, col(t.accent), 0);
+    if (label_cloud_cid_cap_) lv_obj_set_style_text_color(label_cloud_cid_cap_, col(t.accent_fg), 0);
+    if (label_cloud_cid_val_) lv_obj_set_style_text_color(label_cloud_cid_val_, col(t.accent_fg), 0);
     if (label_cloud_status_) lv_obj_set_style_text_color(label_cloud_status_, col(t.text_sub), 0);
     if (label_about_detail_) lv_obj_set_style_text_color(label_about_detail_, col(t.text), 0);
-    if (label_ota_badge_) lv_obj_set_style_text_color(label_ota_badge_, col(t.accent), 0);
-    if (label_ota_ver_) lv_obj_set_style_text_color(label_ota_ver_, col(t.text), 0);
-    if (label_ota_meta_) lv_obj_set_style_text_color(label_ota_meta_, col(t.text_sub), 0);
+    if (ota_hero_card_) watch_ui::apply_solid_accent_card(ota_hero_card_, false, 20);
+    if (label_ota_badge_) lv_obj_set_style_text_color(label_ota_badge_, col(t.accent_fg), 0);
+    if (label_ota_ver_) lv_obj_set_style_text_color(label_ota_ver_, col(t.accent_fg), 0);
+    if (label_ota_meta_) lv_obj_set_style_text_color(label_ota_meta_, col(t.accent_fg), 0);
     if (label_ota_notes_cap_) lv_obj_set_style_text_color(label_ota_notes_cap_, col(t.accent), 0);
     if (label_ota_notes_) lv_obj_set_style_text_color(label_ota_notes_, col(t.text_sub), 0);
     if (label_ota_bg_hint_) lv_obj_set_style_text_color(label_ota_bg_hint_, col(t.text_sub), 0);
@@ -1185,8 +1191,8 @@ void ScreenSettings::refresh_theme_cards()
         const auto &p = watch_ui::palette_for(i);
         const bool sel = (i == cur);
         if (theme_cards_[i]) {
-            lv_obj_set_style_border_width(theme_cards_[i], sel ? 2 : 1, 0);
-            lv_obj_set_style_border_color(theme_cards_[i], col(sel ? p.accent : p.rim), 0);
+            lv_obj_set_style_bg_color(theme_cards_[i], col(sel ? p.surface_hi : p.surface), 0);
+            lv_obj_set_style_border_width(theme_cards_[i], 0, 0);
         }
         if (theme_checks_[i]) {
             lv_obj_set_style_bg_color(theme_checks_[i], col(sel ? p.accent : p.track), 0);
@@ -1206,6 +1212,7 @@ void ScreenSettings::refresh_theme_cards()
 
 void ScreenSettings::destroy_ui()
 {
+    orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -1260,6 +1267,13 @@ void ScreenSettings::show_page(Page page)
             }
         } else {
             lv_obj_add_flag(*entry.object, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (orbital_ring_.arc) {
+        lv_obj_move_foreground(orbital_ring_.arc);
+        if (page != Page::Ota) {
+            orbital_ring_.color_override = 0;
+            orbital_ring_.start_spin(false);
         }
     }
 
@@ -1371,8 +1385,11 @@ void ScreenSettings::refresh_cloud_and_about()
         if (is_downloading || is_ready) {
             lv_obj_remove_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
             lv_bar_set_value(bar_about_ota_, is_ready ? 100 : cs.ota_progress, LV_ANIM_OFF);
+            orbital_ring_.set_progress(is_ready ? 100 : cs.ota_progress, is_ready ? t.success : t.accent);
         } else {
             lv_obj_add_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
+            orbital_ring_.color_override = 0;
+            orbital_ring_.start_spin(false);
         }
 
         if (label_ota_bg_hint_) {

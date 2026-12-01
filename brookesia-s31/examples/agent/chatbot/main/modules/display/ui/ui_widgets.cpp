@@ -155,6 +155,262 @@ void style_capsule_slider(lv_obj_t *slider, uint32_t fill_hex)
     lv_obj_set_style_pad_all(slider, 0, LV_PART_KNOB);
 }
 
+void apply_solid_accent_card(lv_obj_t *obj, bool use_alt, int radius_override)
+{
+    if (!obj) return;
+    const auto &t = theme();
+    const uint32_t fill = use_alt ? t.accent_alt : t.accent;
+    lv_obj_set_style_bg_grad_dir(obj, LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_bg_color(obj, lv_col(fill), 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_set_style_radius(obj, radius_override >= 0 ? radius_override : t.card_radius, 0);
+    lv_obj_set_style_border_width(obj, 0, 0);
+    lv_obj_set_style_shadow_width(obj, 0, 0);
+}
+
+lv_obj_t *create_accent_stripe(lv_obj_t *parent, int height, uint32_t color_hex, int x)
+{
+    lv_obj_t *bar = lv_obj_create(parent);
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_size(bar, 4, height);
+    lv_obj_set_style_radius(bar, 2, 0);
+    lv_obj_set_style_bg_color(bar, lv_col(color_hex), 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_align(bar, LV_ALIGN_LEFT_MID, x, 0);
+    lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+    return bar;
+}
+
+lv_obj_t *create_solid_pill(lv_obj_t *parent, const char *text, uint32_t bg_hex, uint32_t fg_hex,
+                            int w, int h, lv_obj_t **label_out)
+{
+    lv_obj_t *pill = lv_obj_create(parent);
+    lv_obj_remove_style_all(pill);
+    lv_obj_set_size(pill, w, h);
+    lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(pill, lv_col(bg_hex), 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(pill, 0, 0);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lbl = lv_label_create(pill);
+    lv_obj_set_style_text_font(lbl, &font_ui_14, 0);
+    lv_obj_set_style_text_color(lbl, lv_col(fg_hex), 0);
+    lv_label_set_text(lbl, text ? text : "");
+    lv_obj_center(lbl);
+    if (label_out) *label_out = lbl;
+    return pill;
+}
+
+namespace {
+
+void orbital_rot_exec_cb(void *var, int32_t v)
+{
+    lv_arc_set_rotation(static_cast<lv_obj_t *>(var), static_cast<uint32_t>(v % 360));
+}
+
+void eq_height_exec_cb(void *var, int32_t v)
+{
+    lv_obj_set_height(static_cast<lv_obj_t *>(var), v);
+}
+
+} // namespace
+
+void OrbitalRing::attach(lv_obj_t *parent, int diameter, int width)
+{
+    destroy();
+    if (!parent) return;
+
+    arc = lv_arc_create(parent);
+    lv_obj_remove_style_all(arc);
+    lv_obj_set_size(arc, diameter, diameter);
+    lv_obj_center(arc);
+    lv_arc_set_mode(arc, LV_ARC_MODE_NORMAL);
+    lv_arc_set_bg_angles(arc, 0, 360);
+    lv_arc_set_rotation(arc, 270);
+    lv_arc_set_angles(arc, 0, 68);
+    lv_obj_set_style_arc_width(arc, width, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(arc, width, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(arc, true, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(arc, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(arc, 0, LV_PART_KNOB);
+    lv_obj_remove_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(arc, LV_OBJ_FLAG_SCROLLABLE);
+    restyle();
+}
+
+void OrbitalRing::restyle()
+{
+    if (!arc) return;
+    const auto &t = theme();
+    lv_obj_set_style_arc_color(arc, lv_col(t.rim), LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(arc, LV_OPA_50, LV_PART_MAIN);
+    const uint32_t ind = color_override ? color_override : t.accent;
+    lv_obj_set_style_arc_color(arc, lv_col(ind), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(arc, LV_OPA_COVER, LV_PART_INDICATOR);
+}
+
+void OrbitalRing::start_spin(bool fast)
+{
+    if (!arc) return;
+    if (spinning && !progress_mode && fast_spin == fast) {
+        return;
+    }
+    stop_spin();
+    progress_mode = false;
+    spinning = true;
+    fast_spin = fast;
+    lv_arc_set_angles(arc, 0, 68);
+    restyle();
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, arc);
+    lv_anim_set_exec_cb(&a, orbital_rot_exec_cb);
+    lv_anim_set_values(&a, 0, 360);
+    lv_anim_set_time(&a, fast ? 4800 : 10000);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_set_path_cb(&a, lv_anim_path_linear);
+    lv_anim_start(&a);
+}
+
+void OrbitalRing::stop_spin()
+{
+    if (arc) {
+        lv_anim_delete(arc, orbital_rot_exec_cb);
+    }
+    spinning = false;
+}
+
+void OrbitalRing::set_progress(int pct, uint32_t color_override_hex)
+{
+    if (!arc) return;
+    stop_spin();
+    progress_mode = true;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    progress_pct = pct;
+    color_override = color_override_hex;
+    lv_arc_set_rotation(arc, 270);
+    const int deg = (pct * 360) / 100;
+    lv_arc_set_angles(arc, 0, deg > 0 ? deg : 1);
+    restyle();
+}
+
+void OrbitalRing::destroy()
+{
+    stop_spin();
+    arc = nullptr;
+    progress_mode = false;
+    color_override = 0;
+}
+
+void KineticEq::create(lv_obj_t *parent, int bar_count, int bar_width, int bar_gap, int max_height)
+{
+    destroy();
+    if (!parent) return;
+    count = bar_count < 1 ? 1 : (bar_count > kMaxBars ? kMaxBars : bar_count);
+    bar_w = bar_width;
+    gap = bar_gap;
+    max_h = max_height;
+
+    const int total_w = count * bar_w + (count - 1) * gap;
+    wrap = lv_obj_create(parent);
+    lv_obj_remove_style_all(wrap);
+    lv_obj_set_size(wrap, total_w, max_h);
+    lv_obj_remove_flag(wrap, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(wrap, LV_OBJ_FLAG_SCROLLABLE);
+
+    static constexpr int kRestPct[kMaxBars] = {44, 30, 38, 32, 48};
+    for (int i = 0; i < count; ++i) {
+        bars[i] = lv_obj_create(wrap);
+        lv_obj_remove_style_all(bars[i]);
+        const int rest_h = (max_h * kRestPct[i % kMaxBars]) / 100;
+        lv_obj_set_size(bars[i], bar_w, rest_h < 4 ? 4 : rest_h);
+        lv_obj_set_style_radius(bars[i], bar_w / 2, 0);
+        lv_obj_set_style_bg_opa(bars[i], LV_OPA_COVER, 0);
+        lv_obj_align(bars[i], LV_ALIGN_BOTTOM_LEFT, i * (bar_w + gap), 0);
+        lv_obj_remove_flag(bars[i], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(bars[i], LV_OBJ_FLAG_SCROLLABLE);
+    }
+    restyle();
+}
+
+void KineticEq::restyle()
+{
+    const auto &t = theme();
+    const int mid = count / 2;
+    for (int i = 0; i < count; ++i) {
+        if (!bars[i]) continue;
+        const uint32_t c = (i == mid) ? t.accent_alt : t.accent;
+        lv_obj_set_style_bg_color(bars[i], lv_col(c), 0);
+        lv_obj_set_style_bg_opa(bars[i], active ? LV_OPA_COVER : LV_OPA_60, 0);
+    }
+}
+
+void KineticEq::set_playing(bool playing)
+{
+    if (!wrap) return;
+    if (playing == active && playing) {
+        return;
+    }
+    stop();
+    active = playing;
+    restyle();
+
+    static constexpr int kLowPct[kMaxBars]  = {26, 20, 22, 24, 28};
+    static constexpr int kHighPct[kMaxBars] = {82, 58, 96, 68, 90};
+    static constexpr uint32_t kDurMs[kMaxBars]   = {460, 390, 520, 420, 490};
+    static constexpr uint32_t kDelayMs[kMaxBars] = {0, 120, 230, 340, 80};
+    static constexpr int kRestPct[kMaxBars] = {44, 30, 38, 32, 48};
+
+    for (int i = 0; i < count; ++i) {
+        if (!bars[i]) continue;
+        if (!playing) {
+            const int rh = (max_h * kRestPct[i % kMaxBars]) / 100;
+            lv_obj_set_height(bars[i], rh < 4 ? 4 : rh);
+            continue;
+        }
+        int lo = (max_h * kLowPct[i % kMaxBars]) / 100;
+        int hi = (max_h * kHighPct[i % kMaxBars]) / 100;
+        if (lo < 4) lo = 4;
+        if (hi < lo + 4) hi = lo + 4;
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, bars[i]);
+        lv_anim_set_exec_cb(&a, eq_height_exec_cb);
+        lv_anim_set_values(&a, lo, hi);
+        lv_anim_set_time(&a, kDurMs[i % kMaxBars]);
+        lv_anim_set_playback_time(&a, kDurMs[i % kMaxBars]);
+        lv_anim_set_delay(&a, kDelayMs[i % kMaxBars]);
+        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+        lv_anim_start(&a);
+    }
+}
+
+void KineticEq::stop()
+{
+    for (int i = 0; i < count; ++i) {
+        if (bars[i]) {
+            lv_anim_delete(bars[i], eq_height_exec_cb);
+        }
+    }
+    active = false;
+}
+
+void KineticEq::destroy()
+{
+    stop();
+    wrap = nullptr;
+    for (int i = 0; i < kMaxBars; ++i) {
+        bars[i] = nullptr;
+    }
+}
+
 void style_seek_slider(lv_obj_t *slider, uint32_t fill_hex)
 {
     if (!slider) return;

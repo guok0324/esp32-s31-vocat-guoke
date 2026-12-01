@@ -11,6 +11,7 @@
 
 #include "lvgl.h"
 #include "brookesia/lib_utils/state_base.hpp"
+#include "modules/display/ui/ui_widgets.hpp"
 #include "common.hpp"
 
 class ScreenNotifications : public esp_brookesia::lib_utils::StateBase {
@@ -51,7 +52,9 @@ private:
     lv_obj_t *empty_txt_ = nullptr;
     lv_obj_t *list_ = nullptr;
 
-    /* Flagship Now-Playing Card with solid filled music disc + seekable progress slider */
+    /* Flagship Now-Playing Card with live 3-bar KineticEq + seekable progress slider */
+    watch_ui::OrbitalRing orbital_ring_{};
+    watch_ui::KineticEq music_eq_{};
     lv_obj_t *music_card_ = nullptr;
     lv_obj_t *music_disc_ = nullptr;
     lv_obj_t *music_disc_ico_ = nullptr;

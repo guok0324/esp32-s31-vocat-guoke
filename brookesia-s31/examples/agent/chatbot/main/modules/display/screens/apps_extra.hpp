@@ -16,6 +16,7 @@
 #include "brookesia/lib_utils/state_base.hpp"
 #include "brookesia/service_manager/event/registry.hpp"
 #include "common.hpp"
+#include "modules/display/ui/ui_widgets.hpp"
 
 class ScreenMusic : public esp_brookesia::lib_utils::StateBase {
 public:
@@ -28,6 +29,7 @@ public:
     bool on_exit(const std::string &to_state, const std::string &action) override;
     bool is_subview_open() const { return view_ != View::Player || vol_popup_open_; }
     void handle_back();
+    void handle_swipe_left();
 
 private:
     enum class Mode : uint8_t {
@@ -41,6 +43,13 @@ private:
         SearchResult = 2,
         KeyboardFallback = 3,
         LocalList = 4,
+        Extension = 5,
+    };
+
+    enum class ExtTab : uint8_t {
+        Volume = 0,
+        Search = 1,
+        Playlist = 2,
     };
 
     struct Track {
@@ -63,15 +72,18 @@ private:
 
     void build_ui();
     void build_player_view();
+    void build_ext_view();
     void build_vol_overlay();
     void build_handwriting_view();
     void build_result_view();
     void build_keyboard_view();
     void build_local_list_view();
     void destroy_ui();
+    void apply_theme_styles();
 
     void set_mode(Mode m, bool user_initiated = true);
     void set_view(View v);
+    void set_ext_tab(ExtTab tab);
     void set_vol_popup(bool open);
     void scan_tracks();
     void rebuild_local_list();
@@ -110,11 +122,36 @@ private:
 
     /* Sub-views */
     lv_obj_t *player_view_ = nullptr;
+    lv_obj_t *ext_view_ = nullptr;
     lv_obj_t *hw_view_ = nullptr;
     lv_obj_t *res_view_ = nullptr;
     lv_obj_t *kb_view_ = nullptr;
     lv_obj_t *local_view_ = nullptr;
     lv_obj_t *vol_overlay_ = nullptr;
+
+    /* Orbital Kinetic v4.0 primitives */
+    watch_ui::OrbitalRing orbital_ring_{};
+    watch_ui::KineticEq eq_{};
+    lv_obj_t *prev_btn_ = nullptr;
+    lv_obj_t *next_btn_ = nullptr;
+    lv_obj_t *swipe_cue_ = nullptr;
+    lv_obj_t *player_dot0_ = nullptr;
+    lv_obj_t *player_dot1_ = nullptr;
+
+    /* Left-swipe Extension view widgets (Volume | Search | Playlist) */
+    ExtTab ext_tab_ = ExtTab::Playlist;
+    lv_obj_t *ext_seg_ = nullptr;
+    lv_obj_t *ext_tab_btns_[3]{};
+    lv_obj_t *ext_panes_[3]{};
+    lv_obj_t *ext_vol_pct_ = nullptr;
+    lv_obj_t *ext_vol_slider_ = nullptr;
+    lv_obj_t *ext_vol_minus_ = nullptr;
+    lv_obj_t *ext_vol_plus_ = nullptr;
+    lv_obj_t *ext_search_res_btn_ = nullptr;
+    lv_obj_t *ext_search_res_lbl_ = nullptr;
+    lv_obj_t *ext_dot0_ = nullptr;
+    lv_obj_t *ext_dot1_ = nullptr;
+    uint32_t theme_listener_ = 0;
 
     /* Top-right persistent download progress badge */
     lv_obj_t *dl_badge_ = nullptr;
@@ -259,6 +296,7 @@ private:
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
     lv_obj_t *panel_ = nullptr;
+    watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *arc_ = nullptr;
     lv_obj_t *tab_sw_ = nullptr;
     lv_obj_t *tab_cd_ = nullptr;
@@ -268,6 +306,7 @@ private:
     lv_obj_t *preset_label_ = nullptr;
     lv_obj_t *start_btn_ = nullptr;
     lv_obj_t *start_label_ = nullptr;
+    lv_obj_t *reset_btn_ = nullptr;
     lv_timer_t *timer_ = nullptr;
 
     bool is_countdown_ = false;

@@ -293,16 +293,18 @@ void show_ota_ready_modal(const std::string &ver, size_t bytes)
         lv_obj_add_flag(s_ota_ready_overlay, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_remove_flag(s_ota_ready_overlay, LV_OBJ_FLAG_SCROLLABLE);
 
-        /* Top pill strictly inside W_safe(34)=168px */
+        /* Top solid success pill (ZERO hollow outline) */
         lv_obj_t *pill = lv_obj_create(s_ota_ready_overlay);
-        watch_ui::apply_theme_card(pill, true);
-        lv_obj_set_size(pill, 154, 30);
+        lv_obj_remove_style_all(pill);
+        lv_obj_set_size(pill, 148, 30);
         lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
-        lv_obj_align(pill, LV_ALIGN_TOP_MID, 0, 28);
+        lv_obj_set_style_bg_color(pill, lv_color_hex(t.success), 0);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+        lv_obj_align(pill, LV_ALIGN_TOP_MID, 0, 32);
         lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_t *pl = lv_label_create(pill);
         lv_obj_set_style_text_font(pl, &font_ui_14, 0);
-        lv_obj_set_style_text_color(pl, lv_color_hex(t.success), 0);
+        lv_obj_set_style_text_color(pl, lv_color_hex(0x041A0C), 0);
         lv_label_set_text(pl, "系统更新就绪");
         lv_obj_center(pl);
 
@@ -311,14 +313,13 @@ void show_ota_ready_modal(const std::string &ver, size_t bytes)
         lv_obj_set_style_text_color(ver_lbl, lv_color_hex(t.text), 0);
         std::string vtxt = "VoCat OS v" + ver;
         lv_label_set_text(ver_lbl, vtxt.c_str());
-        lv_obj_align(ver_lbl, LV_ALIGN_TOP_MID, 0, 72);
+        lv_obj_align(ver_lbl, LV_ALIGN_TOP_MID, 0, 74);
 
         lv_obj_t *card = lv_obj_create(s_ota_ready_overlay);
-        watch_ui::apply_theme_card(card, false);
-        lv_obj_set_size(card, 240, 92);
-        lv_obj_set_style_border_width(card, 1, 0);
-        lv_obj_set_style_border_color(card, lv_color_hex(t.success), 0);
-        lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 108);
+        lv_obj_remove_style_all(card);
+        watch_ui::apply_theme_card(card, true, 20);
+        lv_obj_set_size(card, 236, 92);
+        lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 110);
         lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *desc = lv_label_create(card);
@@ -424,24 +425,24 @@ void show_bind_confirm_overlay(const std::string &req_id, const std::string &use
         lv_label_set_text(user_lbl, utxt.c_str());
         lv_obj_align(user_lbl, LV_ALIGN_TOP_MID, 0, 68);
 
-        /* 4-digit confirm code card (ASCII digits only in font_ui_28) */
+        /* 4-digit confirm code SOLID accent card (ZERO wireframe border!) */
         lv_obj_t *code_card = lv_obj_create(s_bind_overlay);
-        watch_ui::apply_theme_card(code_card, false);
+        lv_obj_remove_style_all(code_card);
+        watch_ui::apply_solid_accent_card(code_card, false, 20);
         lv_obj_set_size(code_card, 196, 68);
-        lv_obj_set_style_border_width(code_card, 2, 0);
-        lv_obj_set_style_border_color(code_card, lv_color_hex(t.accent), 0);
         lv_obj_align(code_card, LV_ALIGN_TOP_MID, 0, 106);
         lv_obj_remove_flag(code_card, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *code_lbl = lv_label_create(code_card);
         lv_obj_set_style_text_font(code_lbl, &font_ui_28, 0);
-        lv_obj_set_style_text_color(code_lbl, lv_color_hex(t.accent), 0);
+        lv_obj_set_style_text_color(code_lbl, lv_color_hex(t.accent_fg), 0);
         lv_label_set_text(code_lbl, code.c_str());
         lv_obj_align(code_lbl, LV_ALIGN_TOP_MID, 0, 6);
 
         lv_obj_t *hint_lbl = lv_label_create(code_card);
         lv_obj_set_style_text_font(hint_lbl, &font_ui_14, 0);
-        lv_obj_set_style_text_color(hint_lbl, lv_color_hex(t.text_sub), 0);
+        lv_obj_set_style_text_color(hint_lbl, lv_color_hex(t.accent_fg), 0);
+        lv_obj_set_style_text_opa(hint_lbl, LV_OPA_80, 0);
         lv_label_set_text(hint_lbl, "请核对网页确认码");
         lv_obj_align(hint_lbl, LV_ALIGN_BOTTOM_MID, 0, -5);
 
@@ -554,27 +555,28 @@ void maybe_show_first_boot_guide()
         lv_label_set_text(sub, "访问 xiaozhi.yqreal.top\n输入下方设备号即可远程管理");
         lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 70);
 
+        /* SOLID Accent Hero Device-ID Card (ZERO wireframe green border!) */
         lv_obj_t *id_card = lv_obj_create(s_guide_overlay);
-        watch_ui::apply_theme_card(id_card, false);
-        lv_obj_set_size(id_card, 260, LV_SIZE_CONTENT);
-        lv_obj_set_style_pad_ver(id_card, 12, 0);
+        lv_obj_remove_style_all(id_card);
+        watch_ui::apply_solid_accent_card(id_card, false, 20);
+        lv_obj_set_size(id_card, 248, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_ver(id_card, 14, 0);
         lv_obj_set_style_pad_hor(id_card, 14, 0);
         lv_obj_set_flex_flow(id_card, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_align(id_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_gap(id_card, 10, 0);
-        lv_obj_set_style_border_width(id_card, 1, 0);
-        lv_obj_set_style_border_color(id_card, lv_color_hex(t.accent), 0);
         lv_obj_align(id_card, LV_ALIGN_TOP_MID, 0, 114);
         lv_obj_remove_flag(id_card, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *id_cap = lv_label_create(id_card);
         lv_obj_set_style_text_font(id_cap, &font_ui_14, 0);
-        lv_obj_set_style_text_color(id_cap, lv_color_hex(t.text_sub), 0);
+        lv_obj_set_style_text_color(id_cap, lv_color_hex(t.accent_fg), 0);
+        lv_obj_set_style_text_opa(id_cap, LV_OPA_80, 0);
         lv_label_set_text(id_cap, "设备号");
 
         lv_obj_t *id_val = lv_label_create(id_card);
         lv_obj_set_style_text_font(id_val, &font_ui_20, 0);
-        lv_obj_set_style_text_color(id_val, lv_color_hex(t.accent), 0);
+        lv_obj_set_style_text_color(id_val, lv_color_hex(t.accent_fg), 0);
         const std::string dev_id = watch_config::permanent_device_id();
         lv_label_set_text(id_val, dev_id.c_str());
 
@@ -582,18 +584,16 @@ void maybe_show_first_boot_guide()
         lv_obj_set_style_text_font(note, &font_ui_14, 0);
         lv_obj_set_style_text_color(note, lv_color_hex(t.text_sub), 0);
         lv_label_set_text(note, "稍后可在 设置-云端绑定 开启");
-        lv_obj_align(note, LV_ALIGN_TOP_MID, 0, 206);
+        lv_obj_align(note, LV_ALIGN_TOP_MID, 0, 208);
 
         lv_obj_t *skip_btn = lv_obj_create(s_guide_overlay);
         lv_obj_remove_style_all(skip_btn);
-        lv_obj_set_size(skip_btn, 180, 50);
-        lv_obj_set_style_radius(skip_btn, 25, 0);
-        lv_obj_set_style_bg_color(skip_btn, lv_color_hex(t.surface), 0);
+        lv_obj_set_size(skip_btn, 180, 48);
+        lv_obj_set_style_radius(skip_btn, 24, 0);
+        lv_obj_set_style_bg_color(skip_btn, lv_color_hex(t.surface_hi), 0);
         lv_obj_set_style_bg_opa(skip_btn, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(skip_btn, lv_color_hex(t.surface_press), LV_STATE_PRESSED);
-        lv_obj_set_style_border_width(skip_btn, 1, 0);
-        lv_obj_set_style_border_color(skip_btn, lv_color_hex(t.rim), 0);
-        lv_obj_align(skip_btn, LV_ALIGN_TOP_MID, 0, 240);
+        lv_obj_align(skip_btn, LV_ALIGN_TOP_MID, 0, 242);
         lv_obj_add_flag(skip_btn, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_remove_flag(skip_btn, LV_OBJ_FLAG_SCROLLABLE);
 

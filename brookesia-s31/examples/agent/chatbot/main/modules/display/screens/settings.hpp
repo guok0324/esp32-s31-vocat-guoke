@@ -11,6 +11,7 @@
 #include "lvgl.h"
 #include "brookesia/lib_utils/state_base.hpp"
 #include "brookesia/service_manager/event/registry.hpp"
+#include "modules/display/ui/ui_widgets.hpp"
 #include "common.hpp"
 
 class ScreenSettings : public esp_brookesia::lib_utils::StateBase {
@@ -102,6 +103,7 @@ private:
 
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
+    watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *page_main_ = nullptr;
     lv_obj_t *page_theme_ = nullptr;
     lv_obj_t *page_cloud_ = nullptr;

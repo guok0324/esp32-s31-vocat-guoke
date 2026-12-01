@@ -40,6 +40,54 @@ lv_obj_t *create_solid_icon_disc(lv_obj_t *parent, int diameter, uint32_t bg_hex
 /* Wide capsule slider (Brightness / Volume in Control Center). */
 void style_capsule_slider(lv_obj_t *slider, uint32_t fill_hex);
 
+/* Solid accent-filled card/row (high-contrast solid fill, zero wireframe outline). */
+void apply_solid_accent_card(lv_obj_t *obj, bool use_alt = false, int radius_override = -1);
+
+/* Sleek 4px vertical solid status stripe anchored inside left edge of a solid card. */
+lv_obj_t *create_accent_stripe(lv_obj_t *parent, int height, uint32_t color_hex, int x = 10);
+
+/* Solid filled rounded pill button / badge (zero border). */
+lv_obj_t *create_solid_pill(lv_obj_t *parent, const char *text, uint32_t bg_hex, uint32_t fg_hex,
+                            int w, int h, lv_obj_t **label_out = nullptr);
+
+/* Signature Watch OS v4.0 rotating perimeter orbital arc (344x344, R=172).
+ * Supports both continuous comet rotation and 0..100% ring progress mode.
+ * Always stops animations on stop_spin()/destroy() so off-screen pages burn 0% CPU. */
+struct OrbitalRing {
+    lv_obj_t *arc = nullptr;
+    bool spinning = false;
+    bool fast_spin = false;
+    bool progress_mode = false;
+    int progress_pct = 0;
+    uint32_t color_override = 0;
+
+    void attach(lv_obj_t *parent, int diameter = 344, int width = 3);
+    void restyle();
+    void start_spin(bool fast = false);
+    void stop_spin();
+    void set_progress(int pct, uint32_t color_override_hex = 0);
+    void destroy();
+};
+
+/* Solid kinetic audio equalizer (5-bar main Music hero or 3-bar mini MinusOne/Notifications). */
+struct KineticEq {
+    static constexpr int kMaxBars = 5;
+    lv_obj_t *wrap = nullptr;
+    lv_obj_t *bars[kMaxBars] = {};
+    int count = 5;
+    int bar_w = 12;
+    int gap = 9;
+    int max_h = 52;
+    bool active = false;
+
+    void create(lv_obj_t *parent, int bar_count = 5, int bar_width = 12,
+                int bar_gap = 9, int max_height = 52);
+    void restyle();
+    void set_playing(bool playing);
+    void stop();
+    void destroy();
+};
+
 /* Sleek seekable media progress slider (Notifications Music Card / Video / Music). */
 void style_seek_slider(lv_obj_t *slider, uint32_t fill_hex);
 

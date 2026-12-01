@@ -15,6 +15,7 @@
 #include "lvgl.h"
 #include "brookesia/lib_utils/state_base.hpp"
 #include "modules/display/ui/media_decoder.hpp"
+#include "modules/display/ui/ui_widgets.hpp"
 #include "common.hpp"
 
 /*
@@ -94,6 +95,7 @@ private:
 
     /* ---- Grid Preview View ---- */
     lv_obj_t *grid_view_ = nullptr;
+    watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *grid_scroll_ = nullptr;
     lv_obj_t *grid_pill_ = nullptr;
     lv_obj_t *grid_pill_lbl_ = nullptr;

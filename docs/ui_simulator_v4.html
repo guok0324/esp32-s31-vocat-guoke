@@ -1,0 +1,1507 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VoCat S31 Watch OS v4.0 · Orbital Kinetic 1:1 圆屏交互模拟器</title>
+<style>
+  :root {
+    /* Light Studio Workbench Palette */
+    --wb-bg: #F4F6FA;
+    --wb-surface: #FFFFFF;
+    --wb-subtle: #EDF1F7;
+    --wb-border: rgba(15, 23, 42, 0.08);
+    --wb-border-hi: rgba(15, 23, 42, 0.16);
+    --wb-text: #0F172A;
+    --wb-sub: #475569;
+    --wb-muted: #64748B;
+    --wb-accent: #0071E3;
+    --wb-shadow: 0 10px 30px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+    /* Active Watch RGB565-Quantized Tokens (overwritten by theme JS) */
+    --w-bg: #080B10;
+    --w-surface: #141A24;
+    --w-surface-hi: #1D2634;
+    --w-track: #1C2533;
+    --w-rim: #263549;
+    --w-text: #F7FAFF;
+    --w-sub: #8C9BA5;
+    --w-accent: #39BEF7;
+    --w-accent-fg: #04131C;
+    --w-accent-dim: rgba(57, 190, 247, 0.16);
+    --w-accent2: #21C65A;
+    --w-warn: #F7B631;
+    --w-danger: #F7455A;
+    --w-glow: rgba(57, 190, 247, 0.42);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100vh;
+    background: radial-gradient(900px 420px at 18% -10%, rgba(0, 113, 227, 0.07), transparent 65%),
+                radial-gradient(760px 380px at 86% 0%, rgba(13, 148, 136, 0.06), transparent 60%),
+                var(--wb-bg);
+    color: var(--wb-text);
+    font-family: "PingFang SC", "SF Pro Display", "Microsoft YaHei UI", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font-family: inherit; cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--wb-accent); outline-offset: 2px; }
+  .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  /* ================= TOP HEADER ================= */
+  .topbar {
+    position: sticky; top: 0; z-index: 40;
+    height: 60px; padding: 0 24px;
+    background: rgba(244, 246, 250, 0.86);
+    backdrop-filter: saturate(180%) blur(16px);
+    border-bottom: 1px solid var(--wb-border);
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  .tb-brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 15px; letter-spacing: -0.02em; }
+  .tb-pill {
+    font-size: 11.5px; font-weight: 700; padding: 3px 10px; border-radius: 999px;
+    background: rgba(0, 113, 227, 0.10); color: var(--wb-accent);
+  }
+  .tb-actions { display: flex; align-items: center; gap: 8px; }
+  .wb-btn {
+    height: 34px; padding: 0 14px; border-radius: 999px;
+    border: 1px solid var(--wb-border-hi); background: var(--wb-surface); color: var(--wb-text);
+    font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;
+    transition: background-color 150ms, border-color 150ms, transform 120ms;
+  }
+  .wb-btn:hover { background: var(--wb-subtle); transform: translateY(-1px); }
+  .wb-btn.active { background: var(--wb-text); border-color: var(--wb-text); color: #FFFFFF; }
+
+  /* ================= WORKBENCH LAYOUT ================= */
+  .workbench {
+    max-width: 1340px; margin: 0 auto; padding: 24px 20px 44px;
+    display: grid; grid-template-columns: 280px 460px minmax(280px, 1fr); gap: 24px; align-items: start;
+  }
+  .workbench.gallery-mode {
+    grid-template-columns: 1fr; max-width: 1440px;
+  }
+  @media (max-width: 1120px) {
+    .workbench { grid-template-columns: 1fr; justify-items: center; }
+    .panel { width: 100%; max-width: 480px; }
+  }
+
+  .panel {
+    background: var(--wb-surface); border: 1px solid var(--wb-border);
+    border-radius: 20px; padding: 18px; box-shadow: var(--wb-shadow);
+  }
+  .panel h2 { margin: 0 0 10px; font-size: 14px; font-weight: 800; letter-spacing: -0.01em; display: flex; justify-content: space-between; align-items: center; }
+  .sec-cap { font-size: 11.5px; font-weight: 700; color: var(--wb-muted); margin: 14px 0 8px; }
+  .sec-cap:first-of-type { margin-top: 2px; }
+
+  /* Theme Selector */
+  .theme-list { display: flex; flex-direction: column; gap: 6px; }
+  .theme-item {
+    width: 100%; text-align: left; padding: 9px 11px; border-radius: 12px;
+    border: 1px solid var(--wb-border); background: var(--wb-bg); color: var(--wb-text);
+    display: flex; align-items: center; gap: 10px; transition: border-color 160ms, background-color 160ms;
+  }
+  .theme-item:hover { border-color: var(--wb-border-hi); }
+  .theme-item.active { background: #FFFFFF; border-color: var(--wb-accent); box-shadow: 0 0 0 1px var(--wb-accent); }
+  .dots { display: flex; gap: 4px; flex-shrink: 0; }
+  .dots i { display: block; width: 12px; height: 12px; border-radius: 50%; border: 1px solid rgba(15, 23, 42, 0.22); }
+  .theme-item strong { display: block; font-size: 13px; line-height: 1.25; }
+  .theme-item span { display: block; font-size: 11px; color: var(--wb-muted); margin-top: 2px; }
+
+  /* Screen Selector Grid */
+  .scr-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+  .scr-chip {
+    padding: 8px 10px; border-radius: 10px; font-size: 12.5px; font-weight: 600;
+    border: 1px solid var(--wb-border); background: var(--wb-bg); color: var(--wb-sub);
+    text-align: center; transition: background-color 140ms, border-color 140ms, color 140ms;
+  }
+  .scr-chip:hover { color: var(--wb-text); border-color: var(--wb-border-hi); }
+  .scr-chip.active { background: var(--wb-text); border-color: var(--wb-text); color: #FFFFFF; }
+
+  .opt-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 7px 0; border-bottom: 1px solid var(--wb-border); font-size: 12.5px; color: var(--wb-sub);
+  }
+  .opt-row:last-child { border-bottom: 0; }
+  .opt-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--wb-accent); }
+
+  /* ================= PHYSICAL 360x360 VOCAT S31 HARDWARE ================= */
+  .stage-col { display: flex; flex-direction: column; align-items: center; gap: 16px; }
+  .stage-meta {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: center;
+    font-size: 12.5px; color: var(--wb-sub);
+  }
+  .stage-badge {
+    padding: 4px 11px; border-radius: 999px; background: #FFFFFF; border: 1px solid var(--wb-border);
+    font-weight: 600; color: var(--wb-text); box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+  }
+
+  .hw-wrap {
+    position: relative; width: 426px; height: 486px;
+    display: flex; align-items: flex-end; justify-content: center;
+    user-select: none; -webkit-user-select: none;
+  }
+  .hw-cam {
+    position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+    width: 96px; height: 92px; border-radius: 50%;
+    background: linear-gradient(145deg, #FFFFFF 0%, #EEF2F7 70%, #D9E2EE 100%);
+    border: 1.5px solid rgba(15, 23, 42, 0.08);
+    box-shadow: 0 10px 22px rgba(15, 23, 42, 0.12), inset 0 3px 4px #FFFFFF;
+    display: grid; place-items: center; z-index: 4;
+  }
+  .hw-cam::before, .hw-cam::after {
+    content: ""; position: absolute; top: -6px; width: 24px; height: 26px;
+    background: linear-gradient(145deg, #FFFFFF, #E5ECF5);
+    border: 1px solid rgba(15, 23, 42, 0.07); z-index: -1;
+  }
+  .hw-cam::before { left: 8px; border-radius: 70% 30% 40% 50%; transform: rotate(-18deg); }
+  .hw-cam::after { right: 8px; border-radius: 30% 70% 50% 40%; transform: rotate(18deg); }
+  .hw-lens {
+    width: 44px; height: 44px; border-radius: 50%;
+    background: radial-gradient(circle at 36% 34%, #3B82F6 0%, #1E293B 42%, #05080F 85%);
+    border: 4px solid #263142; position: relative;
+    box-shadow: inset 0 0 10px rgba(56, 189, 248, 0.45);
+  }
+  .hw-lens::after {
+    content: ""; position: absolute; top: 7px; left: 9px; width: 8px; height: 8px;
+    border-radius: 50%; background: rgba(255, 255, 255, 0.78);
+  }
+  .hw-ear {
+    position: absolute; top: 68px; width: 90px; height: 90px;
+    background: linear-gradient(150deg, #FFFFFF 0%, #E7EEF7 100%);
+    border: 1.5px solid rgba(15, 23, 42, 0.08);
+    box-shadow: inset 0 3px 5px #FFFFFF, 0 10px 20px rgba(15, 23, 42, 0.08);
+    z-index: 1;
+  }
+  .hw-ear-l { left: 26px; border-radius: 20px 68px 20px 68px; transform: rotate(-14deg); }
+  .hw-ear-r { right: 26px; border-radius: 68px 20px 68px 68px; transform: rotate(14deg); }
+
+  .hw-body {
+    position: relative; z-index: 2;
+    width: 410px; height: 410px; border-radius: 50%;
+    background: linear-gradient(145deg, #FFFFFF 0%, #F3F6FB 55%, #DAE2ED 100%);
+    border: 1.5px solid rgba(15, 23, 42, 0.09);
+    box-shadow: 0 28px 56px rgba(15, 23, 42, 0.16), inset 0 4px 8px #FFFFFF, inset 0 -8px 16px rgba(148, 163, 184, 0.24);
+    display: grid; place-items: center;
+  }
+  .hw-bezel {
+    width: 376px; height: 376px; border-radius: 50%;
+    background: #06080C; padding: 8px;
+    box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.9), 0 1px 0 rgba(255, 255, 255, 0.85);
+    display: grid; place-items: center;
+  }
+
+  /* EXACT 1:1 360x360 ROUND LCD VIEWPORT */
+  .lcd {
+    position: relative; width: 360px; height: 360px;
+    border-radius: 50%; overflow: hidden;
+    background: var(--w-bg); color: var(--w-text);
+    touch-action: none; cursor: grab;
+    transition: background-color 280ms var(--ease);
+  }
+  .lcd:active { cursor: grabbing; }
+  .lcd-content {
+    position: absolute; inset: 0; width: 360px; height: 360px;
+    transition: transform 240ms var(--ease), opacity 200ms var(--ease);
+  }
+  .lcd-glare {
+    position: absolute; inset: 0; border-radius: 50%; pointer-events: none; z-index: 30;
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.065) 0%, transparent 42%);
+  }
+
+  /* Safe Circle & Hitbox Debug Overlay */
+  .debug-svg {
+    position: absolute; inset: 0; width: 360px; height: 360px; pointer-events: none; z-index: 40;
+    display: none;
+  }
+  .lcd.show-debug .debug-svg { display: block; }
+  .lcd.show-debug [data-hit] { outline: 1px dashed rgba(34, 197, 94, 0.72); outline-offset: -1px; }
+
+  /* ================= SIGNATURE ORBITAL KINETIC PRIMITIVES ================= */
+  @keyframes orbitSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @keyframes orbitSpinRev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
+  @keyframes eqBounce {
+    0%, 100% { transform: scaleY(0.28); }
+    50% { transform: scaleY(1); }
+  }
+  @keyframes eyeBlink {
+    0%, 44%, 52%, 94%, 100% { transform: scaleY(1); }
+    48%, 97% { transform: scaleY(0.10); }
+  }
+  @keyframes pulseDot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.8); }
+  }
+  @keyframes slideInRight { from { opacity: 0.4; transform: translateX(26px); } to { opacity: 1; transform: translateX(0); } }
+  @keyframes slideInLeft { from { opacity: 0.4; transform: translateX(-26px); } to { opacity: 1; transform: translateX(0); } }
+  @keyframes slideInUp { from { opacity: 0.4; transform: translateY(22px); } to { opacity: 1; transform: translateY(0); } }
+
+  .anim-r { animation: slideInRight 210ms var(--ease) both; }
+  .anim-l { animation: slideInLeft 210ms var(--ease) both; }
+  .anim-u { animation: slideInUp 210ms var(--ease) both; }
+
+  /* Signature Living Orbital Ring (340x340 inside R_safe=172) */
+  .orb-ring-svg {
+    position: absolute; inset: 0; width: 360px; height: 360px; pointer-events: none; z-index: 2;
+  }
+  .orb-spin { transform-origin: 180px 180px; animation: orbitSpin 11s linear infinite; }
+  .orb-spin-fast { transform-origin: 180px 180px; animation: orbitSpin 5.5s linear infinite; }
+  .orb-spin-rev { transform-origin: 180px 180px; animation: orbitSpinRev 16s linear infinite; }
+  .paused .orb-spin, .paused .orb-spin-fast { animation-play-state: paused; }
+
+  /* Common Watch Elements (strictly inside R_safe=172) */
+  .w-page {
+    position: relative; width: 360px; height: 360px; z-index: 5;
+    display: flex; flex-direction: column; align-items: center;
+  }
+  .w-top-pill {
+    margin-top: 28px; height: 26px; padding: 0 13px; border-radius: 999px;
+    background: var(--w-surface); border: 0;
+    color: var(--w-text); font-size: 12.5px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  }
+  .w-top-pill.accent { color: var(--w-accent-fg); background: var(--w-accent); }
+  .w-title { margin: 36px 0 0; font-size: 17px; font-weight: 700; color: var(--w-text); letter-spacing: -0.01em; flex-shrink: 0; }
+  .w-page-dots {
+    position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 7px; align-items: center; z-index: 12;
+  }
+  .w-dot {
+    width: 6px; height: 6px; border-radius: 999px; background: var(--w-rim); border: 0; padding: 0;
+    transition: width 180ms var(--ease), background-color 180ms;
+  }
+  .w-dot.on { width: 18px; background: var(--w-accent); }
+
+  /* Kinetic 5-Bar Equalizer (User's Favorite Music Motif!) */
+  .w-eq {
+    display: flex; align-items: flex-end; justify-content: center; gap: 9px; height: 56px;
+  }
+  .w-eq span {
+    display: block; width: 12px; height: 100%; border-radius: 6px;
+    background: var(--w-accent); transform-origin: bottom;
+    animation: eqBounce 880ms ease-in-out infinite;
+  }
+  .w-eq span:nth-child(1) { height: 78%; animation-delay: 0ms; }
+  .w-eq span:nth-child(2) { height: 54%; animation-delay: 140ms; }
+  .w-eq span:nth-child(3) { height: 42%; animation-delay: 260ms; background: var(--w-accent2); }
+  .w-eq span:nth-child(4) { height: 66%; animation-delay: 380ms; }
+  .w-eq span:nth-child(5) { height: 92%; animation-delay: 500ms; }
+  .w-eq.is-paused span { animation: none; transform: scaleY(0.32); opacity: 0.55; transition: transform 240ms, opacity 240ms; }
+
+  .w-eq-mini { display: flex; align-items: flex-end; gap: 3px; height: 18px; }
+  .w-eq-mini span {
+    display: block; width: 3.5px; height: 100%; border-radius: 2px; background: var(--w-accent);
+    transform-origin: bottom; animation: eqBounce 800ms ease-in-out infinite;
+  }
+  .w-eq-mini span:nth-child(2) { animation-delay: 160ms; background: var(--w-accent2); }
+  .w-eq-mini span:nth-child(3) { animation-delay: 320ms; }
+  .w-eq-mini.is-paused span { animation: none; transform: scaleY(0.35); opacity: 0.5; }
+
+  /* Music Capsule Progress & Transport */
+  .w-prog-wrap { width: 220px; display: flex; flex-direction: column; gap: 6px; }
+  .w-prog-bar {
+    position: relative; width: 100%; height: 8px; border-radius: 99px;
+    background: var(--w-track); overflow: hidden; cursor: pointer;
+  }
+  .w-prog-fill {
+    height: 100%; border-radius: 99px; background: var(--w-accent); transition: width 160ms;
+  }
+  .w-prog-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--w-sub); }
+  .w-transport { display: flex; align-items: center; justify-content: center; gap: 20px; }
+  .w-tbtn {
+    width: 48px; height: 48px; border-radius: 50%;
+    border: 0; background: var(--w-surface); color: var(--w-text);
+    display: grid; place-items: center; transition: transform 100ms, background-color 140ms;
+  }
+  .w-tbtn:active { transform: scale(0.93); background: var(--w-surface-hi); }
+  .w-tbtn.play {
+    width: 58px; height: 58px; border: 0;
+    background: var(--w-accent); color: var(--w-accent-fg);
+    box-shadow: 0 0 22px var(--w-glow);
+  }
+  .w-swipe-cue {
+    position: absolute; right: 22px; top: 50%; transform: translateY(-50%);
+    width: 20px; height: 48px; border-radius: 10px;
+    background: var(--w-surface); border: 0;
+    color: var(--w-sub); display: grid; place-items: center; padding: 0;
+  }
+  .w-swipe-cue:hover { color: var(--w-accent); background: var(--w-surface-hi); }
+
+  /* Weather Thermal 5-Bar Capsule Strip (User's Favorite Weather Motif!) */
+  .w-thermal {
+    display: flex; align-items: flex-end; justify-content: center; gap: 11px; height: 52px; margin: 10px 0 12px;
+  }
+  .w-thermal span {
+    display: block; width: 13px; border-radius: 7px; background: var(--w-accent);
+    transition: height 260ms var(--ease);
+  }
+  .w-thermal span.dim { opacity: 0.48; }
+  .w-thermal span.peak { background: var(--w-text); box-shadow: 0 0 14px rgba(255, 255, 255, 0.35); }
+
+  /* Chord-Fitted Watch Scroll Area (strictly inside r=164 inner orbital safe chord!) */
+  .w-scroll {
+    width: 226px; max-height: 216px; overflow-y: auto; padding: 4px 0 28px;
+    display: flex; flex-direction: column; gap: 7px;
+    scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 84%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 84%, transparent 100%);
+  }
+  .w-scroll::-webkit-scrollbar { display: none; }
+  .w-row {
+    position: relative; width: 100%; min-height: 46px; padding: 8px 12px; border-radius: 15px;
+    background: var(--w-surface); border: 0;
+    color: var(--w-text); display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    text-align: left; flex-shrink: 0;
+    transition: background-color 120ms, transform 100ms;
+  }
+  .w-row:active { transform: scale(0.98); background: var(--w-surface-hi); }
+  .w-row.elev { background: var(--w-surface-hi); }
+  /* SOLID filled accent card (zero wireframe green outline!) */
+  .w-row.solid-accent { background: var(--w-accent); color: var(--w-accent-fg); }
+  .w-row.solid-accent .w-row-title { color: var(--w-accent-fg); font-weight: 700; }
+  .w-row.solid-accent .w-row-sub { color: var(--w-accent-fg); opacity: 0.78; }
+  .w-row.solid-accent .w-eq-mini span { background: var(--w-accent-fg); }
+  .w-row.has-stripe { padding-left: 20px; }
+  .w-stripe {
+    position: absolute; left: 9px; top: 50%; transform: translateY(-50%);
+    width: 4px; height: 32px; border-radius: 2px; background: var(--w-accent);
+  }
+  .w-ico-disc {
+    width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0;
+    display: grid; place-items: center; color: #FFFFFF;
+  }
+  .w-row-title { font-size: 14px; font-weight: 600; color: var(--w-text); line-height: 1.25; }
+  .w-row-sub { font-size: 12px; color: var(--w-sub); margin-top: 2px; line-height: 1.3; }
+
+  .w-pill-btn {
+    height: 44px; padding: 0 20px; border-radius: 22px; border: 0;
+    background: var(--w-surface-hi); color: var(--w-text); font-size: 14px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .w-pill-btn.accent { background: var(--w-accent); color: var(--w-accent-fg); }
+  .w-pill-btn.danger { background: var(--w-danger); color: #FFFFFF; }
+
+  /* Segmented Mini Switch inside Watch (solid borderless!) */
+  .w-seg {
+    display: inline-flex; gap: 4px; padding: 3px; border-radius: 999px;
+    background: var(--w-surface); border: 0;
+  }
+  .w-seg button {
+    height: 30px; padding: 0 13px; border-radius: 999px; border: 0;
+    background: transparent; color: var(--w-sub); font-size: 13px; font-weight: 600;
+  }
+  .w-seg button.on { background: var(--w-accent); color: var(--w-accent-fg); }
+
+  /* Control Center Tiles (solid borderless!) */
+  .cc-grid { display: grid; grid-template-columns: repeat(3, 64px); gap: 8px; margin: 8px 0; }
+  .cc-tile {
+    width: 64px; height: 54px; border-radius: 18px;
+    border: 0; background: var(--w-surface); color: var(--w-sub);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    font-size: 11.5px; font-weight: 600; transition: background-color 140ms, color 140ms;
+  }
+  .cc-tile.on { background: var(--w-accent); color: var(--w-accent-fg); }
+  .cc-slider-row {
+    width: 214px; display: flex; align-items: center; gap: 8px;
+    padding: 5px 11px; border-radius: 14px; background: var(--w-surface); border: 0;
+  }
+  .cc-slider-row.narrow { width: 188px; }
+  .cc-slider-row input[type="range"] { flex: 1; min-width: 0; accent-color: var(--w-accent); margin: 0; }
+
+  /* Launcher Constellation Grid */
+  .app-grid { display: grid; grid-template-columns: repeat(3, 66px); gap: 6px 8px; justify-content: center; }
+  .app-ico {
+    width: 66px; padding: 3px 0; border-radius: 16px; border: 0; background: transparent;
+    color: var(--w-text); display: flex; flex-direction: column; align-items: center; gap: 4px;
+  }
+  .app-ico-ball {
+    width: 46px; height: 46px; border-radius: 16px;
+    background: var(--w-surface-hi); border: 1.5px solid var(--w-rim);
+    display: grid; place-items: center; color: var(--w-accent);
+    transition: transform 140ms, background-color 140ms, border-color 140ms;
+  }
+  .app-ico:hover .app-ico-ball { border-color: var(--w-accent); transform: scale(1.06); }
+  .app-ico span { font-size: 12px; color: var(--w-text); font-weight: 600; }
+
+  /* Toggle Switch */
+  .w-switch {
+    width: 44px; height: 26px; border-radius: 13px; border: 0; padding: 3px;
+    background: var(--w-track); display: flex; align-items: center; transition: background-color 160ms;
+  }
+  .w-switch i {
+    display: block; width: 20px; height: 20px; border-radius: 50%; background: #FFFFFF;
+    transition: transform 160ms var(--ease);
+  }
+  .w-switch.on { background: var(--w-accent); }
+  .w-switch.on i { transform: translateX(18px); }
+
+  /* 2048 Board */
+  .g2048 {
+    width: 216px; height: 216px; padding: 6px; border-radius: 18px;
+    background: var(--w-surface); border: 1px solid var(--w-rim);
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+  }
+  .g2048 div {
+    border-radius: 10px; display: grid; place-items: center;
+    font-size: 16px; font-weight: 800; background: var(--w-track); color: var(--w-text);
+  }
+
+  /* Global OTA Ready Modal inside Watch */
+  .w-modal {
+    position: absolute; inset: 0; z-index: 25; background: rgba(6, 9, 14, 0.94);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 36px; text-align: center; gap: 12px;
+  }
+
+  /* Gesture Quick Pad below Watch */
+  .gesture-bar {
+    display: flex; gap: 6px; flex-wrap: wrap; justify-content: center;
+  }
+
+  /* Right Spec Panel */
+  .spec-box { font-size: 13px; color: var(--wb-sub); line-height: 1.7; }
+  .spec-box ul { margin: 8px 0 0; padding-left: 18px; }
+  .spec-box li { margin-bottom: 6px; }
+  .spec-box strong { color: var(--wb-text); }
+  .spec-card {
+    margin-top: 12px; padding: 12px 14px; border-radius: 14px;
+    background: var(--wb-bg); border: 1px solid var(--wb-border); font-size: 12.5px;
+  }
+
+  /* ================= GALLERY ALL-SCREENS WALL ================= */
+  .gallery-wall { display: none; }
+  .workbench.gallery-mode .side-left,
+  .workbench.gallery-mode .stage-col,
+  .workbench.gallery-mode .side-right { display: none; }
+  .workbench.gallery-mode .gallery-wall { display: block; }
+  .gal-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 22px;
+  }
+  .gal-card {
+    background: var(--wb-surface); border: 1px solid var(--wb-border);
+    border-radius: 22px; padding: 18px; box-shadow: var(--wb-shadow);
+    display: flex; flex-direction: column; align-items: center; gap: 12px;
+    cursor: pointer; transition: transform 200ms var(--ease), border-color 200ms;
+  }
+  .gal-card:hover { transform: translateY(-4px); border-color: var(--wb-accent); }
+  .gal-thumb {
+    width: 216px; height: 216px; border-radius: 50%; overflow: hidden;
+    background: #06080C; padding: 4px; box-shadow: 0 12px 26px rgba(15, 23, 42, 0.16);
+    position: relative;
+  }
+  .gal-scale {
+    width: 360px; height: 360px; transform: scale(0.5778); transform-origin: top left;
+    border-radius: 50%; overflow: hidden; background: var(--w-bg); color: var(--w-text);
+    pointer-events: none;
+  }
+  .gal-label { text-align: center; }
+  .gal-label strong { display: block; font-size: 14px; color: var(--wb-text); }
+  .gal-label span { display: block; font-size: 12px; color: var(--wb-muted); margin-top: 2px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .orb-spin, .orb-spin-fast, .orb-spin-rev, .w-eq span, .w-eq-mini span { animation: none !important; }
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="tb-brand">
+      <span>VoCat S31 · Orbital Kinetic OS v4.0</span>
+      <span class="tb-pill">1:1 360×360 圆屏交互模拟器</span>
+    </div>
+    <div class="tb-actions">
+      <button type="button" class="wb-btn active" id="btnModeSingle">1:1 实机交互</button>
+      <button type="button" class="wb-btn" id="btnModeGallery">全界面一览墙 (16 屏)</button>
+    </div>
+  </header>
+
+  <main class="workbench" id="workbench">
+    <!-- LEFT: Theme + Screen Directory -->
+    <aside class="panel side-left">
+      <h2>视觉主题与页面目录</h2>
+      <div class="sec-cap">三套 RGB565 主题（实时切换）</div>
+      <div class="theme-list" id="themeList"></div>
+
+      <div class="sec-cap">全套圆屏页面（支持在表盘拖拽滑动）</div>
+      <div class="scr-grid" id="screenGrid"></div>
+
+      <div class="sec-cap">模拟状态与硬件边界检查</div>
+      <div class="opt-row">
+        <label for="chkPlaying">音乐播放中（开启动效频谱）</label>
+        <input type="checkbox" id="chkPlaying" checked />
+      </div>
+      <div class="opt-row">
+        <label for="chkBound">云端已绑定状态</label>
+        <input type="checkbox" id="chkBound" checked />
+      </div>
+      <div class="opt-row">
+        <label for="chkDebug">显示 R=172 安全圆 &amp; 48px 触控区</label>
+        <input type="checkbox" id="chkDebug" />
+      </div>
+    </aside>
+
+    <!-- CENTER: 1:1 Physical 360x360 VoCat S31 Watch -->
+    <section class="stage-col">
+      <div class="stage-meta">
+        <span class="stage-badge" id="stageTitle">音乐 · 主播控</span>
+        <span id="stageHint">支持鼠标/触屏在表盘内左滑、右滑、上滑、下滑</span>
+      </div>
+
+      <div class="hw-wrap">
+        <div class="hw-cam" aria-hidden="true"><div class="hw-lens"></div></div>
+        <div class="hw-ear hw-ear-l" aria-hidden="true"></div>
+        <div class="hw-ear hw-ear-r" aria-hidden="true"></div>
+        <div class="hw-body">
+          <div class="hw-bezel">
+            <div class="lcd" id="watchLcd" role="application" aria-label="VoCat S31 360x360 圆屏模拟区域">
+              <div class="lcd-content" id="watchScreen"></div>
+              <div class="lcd-glare" aria-hidden="true"></div>
+              <svg class="debug-svg" viewBox="0 0 360 360" aria-hidden="true">
+                <circle cx="180" cy="180" r="179" fill="none" stroke="#EF4444" stroke-width="1" stroke-dasharray="4 4" />
+                <circle cx="180" cy="180" r="172" fill="none" stroke="#22C55E" stroke-width="1.2" stroke-dasharray="6 4" />
+                <rect x="53" y="53" width="254" height="254" fill="none" stroke="rgba(56,189,248,0.45)" stroke-width="1" stroke-dasharray="3 3" />
+              </svg>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gesture-bar">
+        <button type="button" class="wb-btn" id="btnGestLeft">← 模拟左滑</button>
+        <button type="button" class="wb-btn" id="btnGestRight">模拟右滑 →</button>
+        <button type="button" class="wb-btn" id="btnGestUp">↑ 上滑</button>
+        <button type="button" class="wb-btn" id="btnGestDown">↓ 下滑</button>
+        <button type="button" class="wb-btn" id="btnGoHome">回到表情首页</button>
+      </div>
+    </section>
+
+    <!-- RIGHT: Design Notes & ESP32-S31 Budget -->
+    <aside class="panel side-right">
+      <h2>当前页面设计说明 <span class="mono" style="font-size:11.5px;color:var(--wb-muted);">360×360 RGB565</span></h2>
+      <div class="spec-box" id="specBox"></div>
+      <div class="spec-card">
+        <strong>ESP32-S31 LVGL 9.5 实机性能保障：</strong>
+        <ul style="margin:6px 0 0;padding-left:16px;color:var(--wb-sub);line-height:1.65;">
+          <li>外圈旋转光轨采用单个 <code>lv_arc</code>（340×340，线宽 2.5px）局部脏区刷新，避免全屏合成卡顿。</li>
+          <li>音乐 5 柱频谱与天气 5 柱温差胶囊均用纯色圆角 <code>lv_obj</code> 高度动画，零透明叠加与模糊消耗。</li>
+          <li>所有主控按钮 ≥ <code>48×48px</code>，所有列表宽 ≤ <code>254px</code> 严格落在 <code>R_safe=172</code> 内切安全弦内。</li>
+        </ul>
+      </div>
+    </aside>
+
+    <!-- FULL GALLERY MODE -->
+    <section class="gallery-wall" id="galleryWall">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:18px;">
+        <div>
+          <h2 style="margin:0;font-size:20px;font-weight:800;">Orbital Kinetic OS v4.0 · 全套界面一览（点击任意表盘进入 1:1 交互）</h2>
+          <p style="margin:4px 0 0;font-size:13.5px;color:var(--wb-sub);">可在下方切换三套 RGB565 主题，一次性审阅所有页面的统一星环动效与极简信息层级</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;" id="galThemeBtns"></div>
+      </div>
+      <div class="gal-grid" id="galGrid"></div>
+    </section>
+  </main>
+
+<script>
+const THEMES = [
+  {
+    id: 0, name: '玄黑精密表盘', sub: '深邃表镜 · 冰电蓝焦点',
+    bg: '#080B10', surface: '#141A24', surfaceHi: '#1D2634', track: '#1B2432', rim: '#27384D',
+    text: '#F7FAFF', subText: '#8C9BA5', accent: '#39BEF7', accentFg: '#04131C',
+    accentDim: 'rgba(57,190,247,0.16)', accent2: '#21C65A', glow: 'rgba(57,190,247,0.42)',
+    swatches: ['#080B10', '#39BEF7', '#21C65A'],
+  },
+  {
+    id: 1, name: '星夜萌宠拟物', sub: '柔润夜幕 · 冰薄荷与蜜桃橙',
+    bg: '#0E111A', surface: '#181E2D', surfaceHi: '#222B3F', track: '#1E2538', rim: '#2E3A54',
+    text: '#F7FAFF', subText: '#97A5BA', accent: '#4AD2C6', accentFg: '#051B19',
+    accentDim: 'rgba(74,210,198,0.16)', accent2: '#FF8A5A', glow: 'rgba(74,210,198,0.42)',
+    swatches: ['#0E111A', '#4AD2C6', '#FF8A5A'],
+  },
+  {
+    id: 2, name: '瑞士极简几何', sub: '纯黑表盘 · 国际信号橙',
+    bg: '#0A0A0A', surface: '#161616', surfaceHi: '#222222', track: '#202020', rim: '#333333',
+    text: '#FFFFFF', subText: '#9A9A9A', accent: '#FF5500', accentFg: '#FFFFFF',
+    accentDim: 'rgba(255,85,0,0.18)', accent2: '#FFFFFF', glow: 'rgba(255,85,0,0.40)',
+    swatches: ['#0A0A0A', '#FF5500', '#FFFFFF'],
+  },
+];
+
+const IC = {
+  prev: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>`,
+  next: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M16 6h2v12h-2zM6 18l8.5-6L6 6z"/></svg>`,
+  play: `<svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`,
+  pause: `<svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>`,
+  chevR: `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><polyline points="9 18 15 12 9 6"/></svg>`,
+  chevL: `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg>`,
+  wifi: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>`,
+  bt: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6.5 6.5 17.5 17.5 12 23 12 1 17.5 6.5 6.5 17.5"/></svg>`,
+  vol: `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`,
+  mute: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`,
+  sun: `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>`,
+  moon: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`,
+  gear: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  cloud: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>`,
+  music: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
+  cam: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`,
+  img: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`,
+  alarm: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="12" cy="13" r="8"/><polyline points="12 9 12 13 15 15"/><path d="M5 3 2 6m20 0-3-3"/></svg>`,
+  timer: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="10" y1="2" x2="14" y2="2"/><circle cx="12" cy="14" r="8"/><line x1="12" y1="14" x2="15" y2="11"/></svg>`,
+  grid: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
+  chat: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
+  search: `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`,
+  folder: `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
+  refresh: `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
+  bell: `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>`,
+  trash: `<svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`,
+};
+
+const CITIES = [
+  { name: '长沙', cond: '晴 · 空气优', temp: 24, hi: 27, lo: 18, bars: [42, 68, 96, 62, 36], hum: '48%', uv: '适中', feel: '25°', wind: '东南风 2级',
+    hourly: [['现在',24,10],['14时',26,0],['16时',27,5],['18时',25,10],['20时',22,15],['22时',20,5]],
+    daily: [['今天','晴',18,27],['明天','多云',17,25],['后天','小雨',15,21]] },
+  { name: '上海', cond: '多云 · 微风', temp: 21, hi: 23, lo: 15, bars: [52, 76, 92, 70, 46], hum: '62%', uv: '较弱', feel: '20°', wind: '东风 3级',
+    hourly: [['现在',21,15],['14时',23,10],['16时',22,20],['18时',20,25],['20时',18,15],['22时',16,10]],
+    daily: [['今天','多云',15,23],['明天','晴转云',14,24],['后天','阵雨',13,19]] },
+  { name: '北京', cond: '晴朗 · 干爽', temp: 16, hi: 19, lo: 7, bars: [34, 62, 95, 58, 30], hum: '31%', uv: '中等', feel: '15°', wind: '北风 3级',
+    hourly: [['现在',16,0],['14时',19,0],['16时',18,0],['18时',14,0],['20时',11,0],['22时',9,0]],
+    daily: [['今天','晴',7,19],['明天','晴',6,20],['后天','多云',8,18]] },
+];
+
+const PLAYLIST = [
+  { title: '星夜漫步 · Lo-Fi', artist: '在线曲库 · 网易云', dur: '03:42' },
+  { title: '晴天', artist: '周杰伦 · 在线点播', dur: '04:29' },
+  { title: '夜曲 (SD 本地)', artist: 'MicroSD 曲库', dur: '03:46' },
+  { title: '起风了', artist: '买辣椒也用券 · 网易云', dur: '05:25' },
+];
+
+const SCREENS = [
+  { id: 'music', label: '音乐 · 主屏' },
+  { id: 'music_ext', label: '音乐 · 左滑扩展' },
+  { id: 'weather', label: '天气 · 实况主屏' },
+  { id: 'weather_more', label: '天气 · 预报详情' },
+  { id: 'notifications', label: '通知中心' },
+  { id: 'control', label: '控制中心' },
+  { id: 'emote', label: '表情首页' },
+  { id: 'minus_one', label: '负一屏' },
+  { id: 'launcher', label: '应用桌面' },
+  { id: 'alarm', label: '闹钟' },
+  { id: 'timer', label: '计时器' },
+  { id: 'camera', label: '相机 / 监控' },
+  { id: 'album', label: '统一相册' },
+  { id: 'settings', label: '系统设置' },
+  { id: 'ota', label: '系统更新 OTA' },
+  { id: 'boot', label: '开机动画' },
+];
+
+const st = {
+  themeId: 1, // Default to Starry Mint & Peach (matching user's Music screenshot!)
+  screen: 'music',
+  galleryMode: false,
+  playing: true,
+  trackIdx: 0,
+  progress: 54,
+  volume: 65,
+  brightness: 78,
+  musicSubTab: 'list', // 'vol' | 'search' | 'list'
+  searchQuery: '周杰伦',
+  cityIdx: 0,
+  weatherSubPage: 0, // 0=hourly, 1=daily+life
+  bound: true,
+  debug: false,
+  cc: { wifi: true, bt: true, mute: false, dnd: false },
+  notifs: [
+    { id: 1, src: '云端提醒', time: '刚刚', title: '下班记得带伞', body: '晚间 20:00 后局部有短时阵雨' },
+    { id: 2, src: '系统更新', time: '10分钟前', title: 'Watch OS v4.0 可用', body: '全新星环动效音乐与天气界面' },
+    { id: 3, src: '闹钟', time: '07:30', title: '早安打卡', body: '已自动开启今日天气简报' },
+  ],
+  alarms: [
+    { id: 1, time: '07:30', label: '工作日 · 每天', on: true },
+    { id: 2, time: '13:45', label: '午休小憩', on: true },
+    { id: 3, time: '22:30', label: '睡前提醒', on: false },
+  ],
+  timerSec: 300,
+  timerRunning: true,
+  albumFilter: 'all',
+  settingsPage: 'main', // 'main' | 'cloud' | 'about' | 'theme'
+  otaState: 'avail', // 'avail' | 'dl' | 'ready'
+  otaPct: 0,
+  otaModal: false,
+  camMode: 'photo',
+  lastAnim: '',
+};
+
+function nowHM() {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function applyTheme(id) {
+  st.themeId = id;
+  const t = THEMES[id];
+  const r = document.documentElement.style;
+  r.setProperty('--w-bg', t.bg);
+  r.setProperty('--w-surface', t.surface);
+  r.setProperty('--w-surface-hi', t.surfaceHi);
+  r.setProperty('--w-track', t.track);
+  r.setProperty('--w-rim', t.rim);
+  r.setProperty('--w-text', t.text);
+  r.setProperty('--w-sub', t.subText);
+  r.setProperty('--w-accent', t.accent);
+  r.setProperty('--w-accent-fg', t.accentFg);
+  r.setProperty('--w-accent-dim', t.accentDim);
+  r.setProperty('--w-accent2', t.accent2);
+  r.setProperty('--w-glow', t.glow);
+  renderAll();
+}
+
+/* Signature Orbital Perimeter Ring SVG */
+function orbitalSvg(opts = {}) {
+  const { fast = false, progress = null, paused = false, secondary = true } = opts;
+  const r1 = 169, r2 = 161;
+  const c1 = 2 * Math.PI * r1;
+  if (progress !== null) {
+    const dash = Math.max(4, (progress / 100) * c1);
+    return `
+      <svg class="orb-ring-svg" viewBox="0 0 360 360" aria-hidden="true">
+        <circle cx="180" cy="180" r="${r1}" fill="none" stroke="var(--w-rim)" stroke-width="2" opacity="0.55" />
+        <circle cx="180" cy="180" r="${r1}" fill="none" stroke="var(--w-accent)" stroke-width="3.5" stroke-linecap="round"
+          stroke-dasharray="${dash.toFixed(1)} ${c1.toFixed(1)}" transform="rotate(-90 180 180)" />
+      </svg>`;
+  }
+  return `
+    <svg class="orb-ring-svg ${paused ? 'paused' : ''}" viewBox="0 0 360 360" aria-hidden="true">
+      <circle cx="180" cy="180" r="${r1}" fill="none" stroke="var(--w-rim)" stroke-width="1.4" opacity="0.55" />
+      <g class="${fast ? 'orb-spin-fast' : 'orb-spin'}">
+        <circle cx="180" cy="180" r="${r1}" fill="none" stroke="var(--w-accent)" stroke-width="2.6" stroke-linecap="round"
+          stroke-dasharray="165 920" />
+        <circle cx="180" cy="180" r="${r1}" fill="none" stroke="var(--w-accent)" stroke-width="1.2" opacity="0.35"
+          stroke-dasharray="85 990" stroke-dashoffset="-490" />
+      </g>
+      ${secondary ? `
+      <g class="orb-spin-rev">
+        <circle cx="180" cy="180" r="${r2}" fill="none" stroke="var(--w-accent2)" stroke-width="1.2" opacity="0.28"
+          stroke-dasharray="110 920" />
+      </g>` : ''}
+    </svg>`;
+}
+
+/* ================= SCREEN RENDERERS ================= */
+function renderScreenHtml(scrId) {
+  const tr = PLAYLIST[st.trackIdx];
+  const city = CITIES[st.cityIdx];
+  const clock = nowHM();
+
+  if (scrId === 'music') {
+    return `
+      ${orbitalSvg({ fast: st.playing, paused: !st.playing })}
+      <div class="w-page" style="justify-content:center;padding-bottom:14px;">
+        <div class="w-top-pill" style="margin-top:0;margin-bottom:14px;">${tr.artist}</div>
+        <div style="font-size:21px;font-weight:800;color:var(--w-text);max-width:240px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;">
+          ${tr.title}
+        </div>
+        <div class="w-eq ${st.playing ? '' : 'is-paused'}" style="margin:20px 0 18px;" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <div class="w-prog-wrap" style="margin-bottom:20px;">
+          <div class="w-prog-bar" id="wMusicProg" data-hit><div class="w-prog-fill" style="width:${st.progress}%"></div></div>
+          <div class="w-prog-meta mono"><span>02:01</span><span>${tr.dur}</span></div>
+        </div>
+        <div class="w-transport">
+          <button type="button" class="w-tbtn" data-act="m_prev" data-hit aria-label="上一首">${IC.prev}</button>
+          <button type="button" class="w-tbtn play" data-act="m_toggle" data-hit aria-label="播放或暂停">${st.playing ? IC.pause : IC.play}</button>
+          <button type="button" class="w-tbtn" data-act="m_next" data-hit aria-label="下一首">${IC.next}</button>
+        </div>
+        <button type="button" class="w-swipe-cue" data-act="go_music_ext" data-hit title="左滑打开音量、搜歌与歌单" aria-label="左滑打开音量、搜歌与歌单">${IC.chevR}</button>
+        <div class="w-page-dots">
+          <button type="button" class="w-dot on" data-act="go_music" aria-label="音乐主界面"></button>
+          <button type="button" class="w-dot" data-act="go_music_ext" aria-label="音量搜歌与歌单"></button>
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'music_ext') {
+    return `
+      ${orbitalSvg({ fast: false })}
+      <div class="w-page">
+        <div style="margin-top:32px;margin-bottom:8px;" class="w-seg">
+          <button type="button" class="${st.musicSubTab === 'vol' ? 'on' : ''}" data-act="mtab_vol" data-hit>音量</button>
+          <button type="button" class="${st.musicSubTab === 'search' ? 'on' : ''}" data-act="mtab_search" data-hit>搜歌</button>
+          <button type="button" class="${st.musicSubTab === 'list' ? 'on' : ''}" data-act="mtab_list" data-hit>歌单</button>
+        </div>
+        ${st.musicSubTab === 'vol' ? `
+          <div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;width:238px;padding-bottom:32px;">
+            <div class="mono" style="font-size:44px;font-weight:800;color:var(--w-accent);">${st.volume}%</div>
+            <div class="cc-slider-row" style="width:236px;" data-hit>
+              <span style="color:var(--w-accent);">${IC.vol}</span>
+              <input type="range" min="0" max="100" value="${st.volume}" id="wMusicVol" />
+            </div>
+            <div style="display:flex;gap:10px;">
+              <button type="button" class="w-pill-btn" data-act="vol_down" data-hit>音量 -</button>
+              <button type="button" class="w-pill-btn accent" data-act="vol_up" data-hit>音量 +</button>
+            </div>
+            <div style="font-size:12.5px;color:var(--w-sub);">右滑返回极简主播控</div>
+          </div>
+        ` : st.musicSubTab === 'search' ? `
+          <div class="w-scroll">
+            <div class="w-row" style="min-height:46px;padding:8px 12px;" data-hit>
+              <span style="color:var(--w-accent);">${IC.search}</span>
+              <span style="flex:1;font-size:14px;">${st.searchQuery}</span>
+              <span style="font-size:12px;color:var(--w-accent);font-weight:700;">jkapi</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center;">
+              ${['周杰伦', 'Lo-Fi', '林俊杰', '轻音乐'].map(k => `
+                <button type="button" class="w-pill-btn" style="height:32px;padding:0 12px;font-size:12.5px;" data-act="q_${k}" data-hit>${k}</button>
+              `).join('')}
+            </div>
+            ${PLAYLIST.slice(0, 3).map((p, idx) => `
+              <button type="button" class="w-row ${idx === st.trackIdx ? 'solid-accent' : ''}" data-act="play_${idx}" data-hit>
+                <div><div class="w-row-title">${p.title}</div><div class="w-row-sub">${p.artist}</div></div>
+                <span style="font-size:12px;font-weight:700;">${idx === st.trackIdx ? '播放中' : '播放'}</span>
+              </button>
+            `).join('')}
+          </div>
+        ` : `
+          <div class="w-scroll">
+            ${PLAYLIST.map((p, idx) => `
+              <button type="button" class="w-row ${idx === st.trackIdx ? 'solid-accent' : ''}" data-act="play_${idx}" data-hit>
+                <div style="min-width:0;flex:1;">
+                  <div class="w-row-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${p.title}</div>
+                  <div class="w-row-sub">${idx === st.trackIdx ? (st.playing ? '正在播放' : '已暂停') : p.artist} · ${p.dur}</div>
+                </div>
+                ${idx === st.trackIdx ? `<div class="w-eq-mini ${st.playing ? '' : 'is-paused'}"><span></span><span></span><span></span></div>` : `<span style="color:var(--w-sub);">${IC.play}</span>`}
+              </button>
+            `).join('')}
+          </div>
+        `}
+        <div class="w-page-dots">
+          <button type="button" class="w-dot" data-act="go_music" aria-label="音乐主界面"></button>
+          <button type="button" class="w-dot on" data-act="go_music_ext" aria-label="音量搜歌与歌单"></button>
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'weather') {
+    return `
+      ${orbitalSvg({ fast: false })}
+      <div class="w-page" style="justify-content:center;padding-bottom:10px;">
+        <button type="button" class="w-top-pill" style="margin:0 0 12px;" data-act="next_city" data-hit>
+          <span>${city.name}</span><span style="font-size:11px;opacity:0.75;">切换 ▾</span>
+        </button>
+        <div style="font-size:16px;font-weight:700;color:var(--w-accent);letter-spacing:0.03em;">${city.cond}</div>
+        <div class="mono" style="font-size:74px;font-weight:800;line-height:1.02;margin:6px 0 4px;letter-spacing:-0.03em;text-align:center;">
+          <span style="position:relative;display:inline-block;">${city.temp}<span style="position:absolute;left:100%;top:3px;font-size:44px;font-weight:700;margin-left:2px;">°</span></span>
+        </div>
+        <div class="w-thermal" aria-hidden="true">
+          ${city.bars.map((h, i) => `<span class="${i === 2 ? 'peak' : (i === 0 || i === 4 ? 'dim' : '')}" style="height:${h}%"></span>`).join('')}
+        </div>
+        <div style="font-size:15px;color:var(--w-sub);font-weight:600;">最高 ${city.hi}° · 最低 ${city.lo}°</div>
+        <div style="font-size:12px;color:var(--w-sub);opacity:0.75;margin-top:8px;">湿度 ${city.hum} · ${city.wind}</div>
+        <button type="button" class="w-swipe-cue" data-act="go_weather_more" data-hit title="左滑查看逐小时与多天预报" aria-label="左滑查看预报详情">${IC.chevR}</button>
+        <div class="w-page-dots">
+          <button type="button" class="w-dot on" data-act="go_weather" aria-label="天气实况"></button>
+          <button type="button" class="w-dot" data-act="go_weather_more" aria-label="预报详情"></button>
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'weather_more') {
+    return `
+      ${orbitalSvg({ fast: false })}
+      <div class="w-page">
+        <div style="margin-top:32px;margin-bottom:8px;" class="w-seg">
+          <button type="button" class="${st.weatherSubPage === 0 ? 'on' : ''}" data-act="wtab_0" data-hit>逐小时</button>
+          <button type="button" class="${st.weatherSubPage === 1 ? 'on' : ''}" data-act="wtab_1" data-hit>多天与指数</button>
+        </div>
+        ${st.weatherSubPage === 0 ? `
+          <div style="width:224px;display:flex;flex-direction:column;gap:8px;padding-top:2px;">
+            <div style="display:flex;justify-content:space-between;align-items:flex-end;height:118px;padding:10px 8px;border-radius:16px;background:var(--w-surface);border:1px solid var(--w-rim);">
+              ${city.hourly.map(([t, deg, rain], idx) => `
+                <div style="display:flex;flex-direction:column;align-items:center;gap:5px;flex:1;">
+                  <span class="mono" style="font-size:12px;font-weight:700;color:${idx === 2 ? 'var(--w-accent)' : 'var(--w-text)'};">${deg}°</span>
+                  <span style="width:10px;height:${Math.max(18, (deg - 6) * 2.4)}px;border-radius:5px;background:${idx === 2 ? 'var(--w-text)' : 'var(--w-accent)'};opacity:${idx === 0 || idx === 5 ? 0.55 : 1};"></span>
+                  <span style="font-size:11px;color:var(--w-sub);">${t}</span>
+                </div>
+              `).join('')}
+            </div>
+            <div class="w-row" style="min-height:46px;">
+              <div><div class="w-row-title">${city.name} · 彩云 v2.6</div><div class="w-row-sub">体感 ${city.feel} · ${city.wind}</div></div>
+              <button type="button" class="w-pill-btn" style="height:34px;padding:0 12px;font-size:12px;" data-act="next_city" data-hit>切城</button>
+            </div>
+          </div>
+        ` : `
+          <div class="w-scroll">
+            ${city.daily.map(([day, cond, lo, hi]) => `
+              <div class="w-row" style="min-height:46px;padding:8px 14px;">
+                <span style="font-weight:700;width:44px;">${day}</span>
+                <span style="color:var(--w-accent);font-size:13px;flex:1;">${cond}</span>
+                <span class="mono" style="font-size:13px;color:var(--w-sub);">${lo}° / <strong style="color:var(--w-text);">${hi}°</strong></span>
+              </div>
+            `).join('')}
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <div class="w-row" style="min-height:46px;flex-direction:column;align-items:flex-start;gap:2px;"><span class="w-row-sub">湿度</span><strong class="mono">${city.hum}</strong></div>
+              <div class="w-row" style="min-height:46px;flex-direction:column;align-items:flex-start;gap:2px;"><span class="w-row-sub">紫外线</span><strong>${city.uv}</strong></div>
+            </div>
+          </div>
+        `}
+        <div class="w-page-dots">
+          <button type="button" class="w-dot" data-act="go_weather" aria-label="天气实况"></button>
+          <button type="button" class="w-dot on" data-act="go_weather_more" aria-label="预报详情"></button>
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'notifications') {
+    return `
+      ${orbitalSvg({ fast: false })}
+      <div class="w-page">
+        <div class="w-top-pill" style="margin-bottom:8px;">${IC.bell} 通知中心 · <strong style="color:var(--w-accent);">${st.notifs.length}</strong></div>
+        <div class="w-scroll">
+          <!-- Elevated Borderless Solid Media Control Card with Live 3-Bar KineticEq -->
+          <div class="w-row elev" style="flex-direction:column;align-items:stretch;gap:8px;padding:11px 13px;" data-hit>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <div style="width:34px;height:34px;border-radius:50%;background:var(--w-surface);display:grid;place-items:center;flex-shrink:0;">
+                <div class="w-eq-mini ${st.playing ? '' : 'is-paused'}"><span></span><span></span><span></span></div>
+              </div>
+              <div style="flex:1;min-width:0;">
+                <div class="w-row-title" style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${tr.title}</div>
+                <div class="w-row-sub" style="color:var(--w-accent);">${st.playing ? '正在播放' : '已暂停 · 点击续播'}</div>
+              </div>
+              <button type="button" class="w-tbtn" style="width:36px;height:36px;background:var(--w-accent);color:var(--w-accent-fg);border:0;" data-act="m_toggle" data-hit aria-label="播放暂停">${st.playing ? IC.pause : IC.play}</button>
+              <button type="button" class="w-tbtn" style="width:32px;height:32px;background:var(--w-surface);" data-act="m_next" data-hit aria-label="下一首">${IC.next}</button>
+            </div>
+            <div class="w-prog-bar" style="height:5px;"><div class="w-prog-fill" style="width:${st.progress}%"></div></div>
+          </div>
+          ${st.notifs.length === 0 ? `
+            <div style="text-align:center;padding:28px 12px;color:var(--w-sub);font-size:14px;">暂无新通知<br/><span style="font-size:12px;opacity:0.75;">云端提醒与闹钟消息会显示在此</span></div>
+          ` : st.notifs.map((n, idx) => `
+            <div class="w-row has-stripe" style="flex-direction:column;align-items:stretch;gap:3px;" data-act="del_n_${n.id}" data-hit>
+              <span class="w-stripe" style="background:${idx === 0 ? 'var(--w-accent)' : (idx === 1 ? 'var(--w-accent2)' : 'var(--w-warn)')};"></span>
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span style="font-size:11.5px;font-weight:700;color:var(--w-accent);">${n.src}</span>
+                <span style="font-size:11px;color:var(--w-sub);">${n.time}</span>
+              </div>
+              <div class="w-row-title" style="font-size:14px;">${n.title}</div>
+              <div class="w-row-sub">${n.body}</div>
+            </div>
+          `).join('')}
+          ${st.notifs.length > 0 ? `<button type="button" class="w-pill-btn" style="width:152px;height:38px;align-self:center;margin-top:4px;" data-act="clear_notifs" data-hit>${IC.trash} 全部清空</button>` : ''}
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'control') {
+    return `
+      ${orbitalSvg({ progress: 86 })}
+      <div class="w-page">
+        <div class="w-top-pill accent" style="margin-bottom:6px;">电量 86% · Wi-Fi 6</div>
+        <div class="cc-grid">
+          <button type="button" class="cc-tile ${st.cc.wifi ? 'on' : ''}" data-act="cc_wifi" data-hit>${IC.wifi}<span>Wi-Fi</span></button>
+          <button type="button" class="cc-tile ${st.cc.bt ? 'on' : ''}" data-act="cc_bt" data-hit>${IC.bt}<span>蓝牙</span></button>
+          <button type="button" class="cc-tile ${st.cc.mute ? 'on' : ''}" data-act="cc_mute" data-hit>${IC.mute}<span>静音</span></button>
+          <button type="button" class="cc-tile ${st.cc.dnd ? 'on' : ''}" data-act="cc_dnd" data-hit>${IC.moon}<span>勿扰</span></button>
+          <button type="button" class="cc-tile" data-act="go_weather" data-hit>${IC.cloud}<span>天气</span></button>
+          <button type="button" class="cc-tile" data-act="go_settings" data-hit>${IC.gear}<span>设置</span></button>
+        </div>
+        <div style="display:flex;flex-direction:column;align-items:center;gap:7px;margin-top:4px;">
+          <div class="cc-slider-row" data-hit><span style="color:var(--w-accent);">${IC.sun}</span><input type="range" min="10" max="100" value="${st.brightness}" id="wBright" /><span class="mono" style="font-size:11.5px;width:32px;text-align:right;">${st.brightness}%</span></div>
+          <div class="cc-slider-row narrow" data-hit><span style="color:var(--w-accent2);">${IC.vol}</span><input type="range" min="0" max="100" value="${st.volume}" id="wVolCc" /><span class="mono" style="font-size:11.5px;width:32px;text-align:right;">${st.volume}%</span></div>
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'emote') {
+    return `
+      ${orbitalSvg({ fast: false })}
+      <div class="w-page" style="justify-content:center;">
+        <div style="display:flex;gap:38px;margin-bottom:14px;" aria-hidden="true">
+          <span style="width:32px;height:46px;border-radius:16px;background:var(--w-accent);box-shadow:0 0 24px var(--w-glow);animation:eyeBlink 4.2s ease-in-out infinite;"></span>
+          <span style="width:32px;height:46px;border-radius:16px;background:var(--w-accent);box-shadow:0 0 24px var(--w-glow);animation:eyeBlink 4.2s ease-in-out infinite;"></span>
+        </div>
+        <div style="width:28px;height:13px;border-bottom:3.5px solid var(--w-accent);border-radius:0 0 20px 20px;margin-bottom:16px;opacity:0.9;"></div>
+        <div class="mono" style="font-size:26px;font-weight:800;letter-spacing:0.04em;">${clock}</div>
+        ${st.playing ? `
+          <button type="button" class="w-top-pill accent" style="margin-top:12px;padding:0 16px;" data-act="go_music" data-hit>
+            <span class="w-eq-mini" style="height:12px;"><span></span><span></span><span></span></span>
+            <span>${tr.title}</span>
+          </button>
+        ` : `<div style="font-size:13px;color:var(--w-sub);margin-top:10px;">你好小智 · 语音待命中</div>`}
+      </div>`;
+  }
+
+  if (scrId === 'minus_one') {
+    return `
+      ${orbitalSvg({ fast: false })}
+      <div class="w-page">
+        <div class="w-top-pill" style="margin-bottom:8px;">${clock} · 负一屏</div>
+        <div class="w-scroll">
+          <!-- Classic Weather Hero Card (kept original per user!) -->
+          <button type="button" class="w-row" style="background:linear-gradient(135deg,#18496B,#102C4A);padding:12px 14px;" data-act="go_weather" data-hit>
+            <div>
+              <div style="font-size:12px;color:#CBE8FF;font-weight:700;">${city.name} · ${city.cond}</div>
+              <div class="w-row-sub" style="color:#E2F2FF;margin-top:4px;">${city.lo}° ~ ${city.hi}°C</div>
+            </div>
+            <div class="mono" style="font-size:32px;font-weight:800;color:#FFFFFF;">${city.temp}°</div>
+          </button>
+          <!-- Classic Stacked Music Card upgraded with Live 3-Bar KineticEq -->
+          <div class="w-row elev" style="flex-direction:column;align-items:stretch;gap:8px;padding:10px 13px;" data-hit>
+            <div style="display:flex;align-items:center;gap:9px;">
+              <div style="width:32px;height:32px;border-radius:50%;background:var(--w-surface);display:grid;place-items:center;flex-shrink:0;">
+                <div class="w-eq-mini ${st.playing ? '' : 'is-paused'}"><span></span><span></span><span></span></div>
+              </div>
+              <div style="flex:1;min-width:0;" data-act="go_music"><div class="w-row-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${tr.title}</div><div class="w-row-sub">${st.playing ? '播放中' : '已暂停'}</div></div>
+              <button type="button" class="w-tbtn" style="width:34px;height:34px;background:var(--w-accent2);color:#100800;" data-act="m_toggle">${st.playing ? IC.pause : IC.play}</button>
+            </div>
+          </div>
+          <!-- Classic Alarm Card -->
+          <button type="button" class="w-row" data-act="go_alarm" data-hit>
+            <div><div class="mono" style="font-size:20px;font-weight:800;">07:30</div><div class="w-row-sub">工作日 · 闹钟</div></div>
+            <span class="w-ico-disc" style="background:#F7B631;color:#100800;">${IC.alarm}</span>
+          </button>
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'launcher') {
+    const apps = [
+      ['music', '音乐', '在线与本地播放', '#FF8A5A', IC.music],
+      ['weather', '天气', '彩云多天实况', '#39BEF7', IC.cloud],
+      ['camera', '相机', '拍照录像监控', '#21C65A', IC.cam],
+      ['album', '相册', '照片与录像集', '#A58AF7', IC.img],
+      ['alarm', '闹钟', '每日定时提醒', '#F7B631', IC.alarm],
+      ['timer', '计时', '秒表与倒计时', '#4AD2C6', IC.timer],
+      ['settings', '设置', '主题绑定与更新', '#64748B', IC.gear],
+    ];
+    return `
+      ${orbitalSvg({ fast: false })}
+      <div class="w-page">
+        <div class="w-top-pill" style="margin-bottom:8px;">${clock} · 应用列表</div>
+        <div class="w-scroll">
+          ${apps.map(([id, name, sub, col, icon], idx) => `
+            <button type="button" class="w-row ${idx === 1 ? 'elev' : ''}" style="border-radius:26px;padding:7px 12px;" data-act="go_${id}" data-hit>
+              <span class="w-ico-disc" style="background:${col};">${icon}</span>
+              <div style="flex:1;min-width:0;"><div class="w-row-title">${name}</div><div class="w-row-sub">${sub}</div></div>
+              <span style="color:var(--w-sub);">${IC.chevR}</span>
+            </button>
+          `).join('')}
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'alarm') {
+    return `
+      ${orbitalSvg({ fast: false })}
+      <div class="w-page">
+        <div class="w-title" style="margin-bottom:8px;">闹钟</div>
+        <div class="w-scroll" style="max-height:172px;padding-bottom:14px;">
+          ${st.alarms.map(a => `
+            <div class="w-row has-stripe ${a.on ? 'elev' : ''}">
+              <span class="w-stripe" style="background:${a.on ? 'var(--w-accent)' : 'var(--w-rim)'};"></span>
+              <div>
+                <div class="mono" style="font-size:22px;font-weight:800;color:${a.on ? 'var(--w-text)' : 'var(--w-sub)'};">${a.time}</div>
+                <div class="w-row-sub">${a.label}</div>
+              </div>
+              <button type="button" class="w-switch ${a.on ? 'on' : ''}" data-act="tog_al_${a.id}" data-hit aria-label="开关闹钟"><i></i></button>
+            </div>
+          `).join('')}
+        </div>
+        <button type="button" class="w-pill-btn accent" style="width:148px;height:40px;margin-top:8px;" data-act="add_alarm" data-hit>+ 新建闹钟</button>
+      </div>`;
+  }
+
+  if (scrId === 'timer') {
+    const mm = String(Math.floor(st.timerSec / 60)).padStart(2, '0');
+    const ss = String(st.timerSec % 60).padStart(2, '0');
+    const pct = Math.round((st.timerSec / 300) * 100);
+    return `
+      ${orbitalSvg({ progress: pct })}
+      <div class="w-page" style="justify-content:center;gap:16px;">
+        <div class="w-top-pill accent" style="margin:0;">倒计时轨道</div>
+        <div class="mono" style="font-size:56px;font-weight:800;letter-spacing:0.03em;line-height:1;">${mm}:${ss}</div>
+        <div style="display:flex;gap:8px;">
+          ${[[60,'1分'],[300,'5分'],[900,'15分']].map(([s,l]) => `
+            <button type="button" class="w-pill-btn" style="height:34px;padding:0 14px;font-size:13px;" data-act="tset_${s}" data-hit>${l}</button>
+          `).join('')}
+        </div>
+        <div style="display:flex;gap:14px;">
+          <button type="button" class="w-pill-btn" data-act="t_reset" data-hit>重置</button>
+          <button type="button" class="w-pill-btn accent" data-act="t_toggle" data-hit>${st.timerRunning ? '暂停' : '开始'}</button>
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'camera') {
+    return `
+      ${orbitalSvg({ progress: st.camMode === 'video' ? 100 : null, fast: false })}
+      <div class="w-page" style="justify-content:space-between;padding:34px 0 38px;background:radial-gradient(circle at 50% 42%, #1E2D40 0%, #090E16 74%);">
+        <div class="w-top-pill" style="margin:0;background:rgba(10,14,22,0.75);">
+          <span style="width:7px;height:7px;border-radius:50%;background:${st.camMode === 'video' ? '#EF4444' : 'var(--w-accent)'};animation:pulseDot 1.3s infinite;"></span>
+          <span>${st.camMode === 'video' ? '云端监控 / 录像中' : '相机取景 · 360×360'}</span>
+        </div>
+        <div style="width:118px;height:118px;border-radius:24px;border:1.5px dashed rgba(255,255,255,0.32);display:grid;place-items:center;color:var(--w-accent);opacity:0.85;">${IC.cam}</div>
+        <div style="display:flex;align-items:center;gap:12px;">
+          <button type="button" class="w-pill-btn" style="height:36px;padding:0 12px;font-size:12px;" data-act="go_album" data-hit>相册</button>
+          <button type="button" class="w-tbtn play" style="width:54px;height:54px;background:${st.camMode === 'video' ? '#EF4444' : '#FFFFFF'};color:#0A0E16;" data-act="cam_shutter" data-hit aria-label="快门">
+            <span style="width:18px;height:18px;border-radius:${st.camMode === 'video' ? '4px' : '50%'};background:${st.camMode === 'video' ? '#FFFFFF' : 'var(--w-accent)'};"></span>
+          </button>
+          <button type="button" class="w-pill-btn" style="height:36px;padding:0 12px;font-size:12px;" data-act="cam_mode" data-hit>${st.camMode === 'photo' ? '切录像' : '切拍照'}</button>
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'album') {
+    const items = [
+      { t: 'photo', lbl: '12-01 照片', col: '#1D4ED8' },
+      { t: 'video', lbl: '00:14 录像', col: '#0F766E' },
+      { t: 'photo', lbl: '11-30 照片', col: '#C2410C' },
+      { t: 'video', lbl: '00:08 录像', col: '#6D28D9' },
+    ].filter(x => st.albumFilter === 'all' || x.t === st.albumFilter);
+    return `
+      ${orbitalSvg({ fast: false })}
+      <div class="w-page">
+        <div style="margin-top:32px;margin-bottom:10px;" class="w-seg">
+          <button type="button" class="${st.albumFilter === 'all' ? 'on' : ''}" data-act="af_all" data-hit>全部</button>
+          <button type="button" class="${st.albumFilter === 'photo' ? 'on' : ''}" data-act="af_photo" data-hit>照片</button>
+          <button type="button" class="${st.albumFilter === 'video' ? 'on' : ''}" data-act="af_video" data-hit>录像</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;width:210px;">
+          ${items.map(it => `
+            <div style="height:82px;border-radius:14px;background:linear-gradient(145deg, ${it.col}55, var(--w-surface));border:1px solid var(--w-rim);padding:9px;display:flex;flex-direction:column;justify-content:space-between;" data-hit>
+              <span style="color:var(--w-text);">${it.t === 'video' ? IC.cam : IC.img}</span>
+              <span style="font-size:11.5px;font-weight:600;color:var(--w-text);">${it.lbl}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'settings') {
+    if (st.settingsPage === 'cloud') {
+      return `
+        ${orbitalSvg({ fast: false })}
+        <div class="w-page" style="justify-content:center;gap:14px;">
+          <div class="w-title" style="margin:0;">云端绑定</div>
+          <div class="w-row solid-accent" style="width:236px;flex-direction:column;align-items:center;gap:6px;padding:14px;border-radius:20px;">
+            <span style="font-size:12px;font-weight:700;opacity:0.8;">设备号 · xiaozhi.yqreal.top</span>
+            <span class="mono" style="font-size:17.5px;font-weight:800;">VC-XXXX-XXXX-XXXX</span>
+          </div>
+          <div style="font-size:13px;color:var(--w-sub);text-align:center;">
+            ${st.bound ? '云端在线 · 已绑定账号 yqreal' : '云端在线 · 等待网页输入设备号'}
+          </div>
+          <div style="display:flex;gap:10px;">
+            <button type="button" class="w-pill-btn" data-act="sp_main" data-hit>返回</button>
+            <button type="button" class="w-pill-btn ${st.bound ? 'danger' : 'accent'}" data-act="tog_bound" data-hit>${st.bound ? '解除绑定' : '模拟绑定'}</button>
+          </div>
+        </div>`;
+    }
+    return `
+      ${orbitalSvg({ fast: false })}
+      <div class="w-page">
+        <div class="w-title" style="margin-bottom:8px;">系统设置</div>
+        <div class="w-scroll">
+          <button type="button" class="w-row" style="border-radius:22px;padding:7px 11px;" data-act="cycle_theme" data-hit>
+            <span class="w-ico-disc" style="background:#39BEF7;">${IC.sun}</span>
+            <div style="flex:1;min-width:0;"><div class="w-row-title">主题风格</div><div class="w-row-sub">${THEMES[st.themeId].short || THEMES[st.themeId].name}</div></div>
+            <span style="color:var(--w-sub);">${IC.chevR}</span>
+          </button>
+          <button type="button" class="w-row" style="border-radius:22px;padding:7px 11px;" data-act="sp_cloud" data-hit>
+            <span class="w-ico-disc" style="background:#0D9488;">${IC.wifi}</span>
+            <div style="flex:1;min-width:0;"><div class="w-row-title">云端绑定</div><div class="w-row-sub">${st.bound ? '已绑定 · 在线' : '未绑定'}</div></div>
+            <span style="color:var(--w-sub);">${IC.chevR}</span>
+          </button>
+          <button type="button" class="w-row elev" style="border-radius:22px;padding:7px 11px;" data-act="go_ota" data-hit>
+            <span class="w-ico-disc" style="background:#21C65A;">${IC.refresh}</span>
+            <div style="flex:1;min-width:0;"><div class="w-row-title">系统更新</div><div class="w-row-sub" style="color:var(--w-accent);">发现新版 v4.0.0</div></div>
+            <span style="color:var(--w-accent);">${IC.chevR}</span>
+          </button>
+          <button type="button" class="w-row" style="border-radius:22px;padding:7px 11px;" data-act="go_control" data-hit>
+            <span class="w-ico-disc" style="background:#F7B631;color:#100800;">${IC.vol}</span>
+            <div style="flex:1;min-width:0;"><div class="w-row-title">声音与亮度</div><div class="w-row-sub">音量 ${st.volume}% · 亮度 ${st.brightness}%</div></div>
+            <span style="color:var(--w-sub);">${IC.chevR}</span>
+          </button>
+        </div>
+      </div>`;
+  }
+
+  if (scrId === 'ota') {
+    const pct = st.otaState === 'dl' ? st.otaPct : (st.otaState === 'ready' ? 100 : 12);
+    return `
+      ${orbitalSvg({ progress: st.otaState === 'avail' ? null : pct, fast: st.otaState === 'dl' })}
+      <div class="w-page">
+        <div class="w-title" style="margin-bottom:8px;">系统更新</div>
+        <div class="w-scroll" style="max-height:172px;padding-bottom:8px;-webkit-mask-image:none;mask-image:none;">
+          <div class="w-row solid-accent" style="flex-direction:column;align-items:center;text-align:center;gap:2px;padding:8px 10px;border-radius:18px;">
+            <span style="font-size:11.5px;font-weight:700;opacity:0.82;">${st.otaState === 'ready' ? '下载校验完成 · 待重启' : (st.otaState === 'dl' ? `后台下载中 ${st.otaPct}%` : '发现新版本')}</span>
+            <strong class="mono" style="font-size:21px;line-height:1.15;">v4.0.0</strong>
+            <span style="font-size:11.5px;opacity:0.82;">当前 v3.2.3 · 安装包 10.4 MB</span>
+          </div>
+          <div class="w-row" style="flex-direction:column;align-items:flex-start;gap:3px;padding:7px 11px;">
+            <span style="font-size:11.5px;font-weight:700;color:var(--w-accent);">更新内容</span>
+            <div class="w-row-sub" style="color:var(--w-text);line-height:1.45;margin-top:0;">
+              1. 全新星环动效音乐与左滑扩展<br/>
+              2. 极简星环天气与多天预报详情<br/>
+              3. 全局实心高质感卡片与防抖修复
+            </div>
+          </div>
+        </div>
+        <button type="button" class="w-pill-btn accent" style="width:166px;height:40px;margin-top:8px;" data-act="ota_go" data-hit>
+          ${st.otaState === 'ready' ? '立即重启安装' : (st.otaState === 'dl' ? `下载中 ${st.otaPct}%…` : '下载并更新')}
+        </button>
+        ${st.otaModal ? `
+          <div class="w-modal">
+            <div style="font-size:13px;font-weight:700;color:var(--w-accent);">系统更新就绪</div>
+            <div class="mono" style="font-size:24px;font-weight:800;">v4.0.0</div>
+            <div style="font-size:13px;color:var(--w-sub);line-height:1.55;">已在后台完成校验，是否立即重启更新？（升级后自动清理安装包）</div>
+            <div style="display:flex;gap:12px;margin-top:8px;">
+              <button type="button" class="w-pill-btn" data-act="ota_later" data-hit>稍后</button>
+              <button type="button" class="w-pill-btn accent" data-act="ota_later" data-hit>立即重启</button>
+            </div>
+          </div>
+        ` : ''}
+      </div>`;
+  }
+
+  /* boot */
+  return `
+    ${orbitalSvg({ fast: true })}
+    <div class="w-page" style="justify-content:center;gap:10px;">
+      <div style="width:68px;height:60px;border-radius:26px;background:var(--w-surface-hi);display:flex;align-items:center;justify-content:center;gap:14px;">
+        <span style="width:9px;height:18px;border-radius:5px;background:var(--w-accent);animation:eyeBlink 3.6s infinite;"></span>
+        <span style="width:9px;height:18px;border-radius:5px;background:var(--w-accent);animation:eyeBlink 3.6s infinite;"></span>
+      </div>
+      <div style="font-size:24px;font-weight:800;letter-spacing:-0.02em;margin-top:6px;">ESP32-S31 VoCat</div>
+      <div style="width:58px;height:3px;border-radius:2px;background:var(--w-accent);"></div>
+      <div style="font-size:16px;color:var(--w-sub);font-weight:600;">by guok0324</div>
+      <div class="mono" style="font-size:12.5px;color:var(--w-sub);opacity:0.92;">Watch OS v4.0.0</div>
+    </div>`;
+}
+
+const SPECS = {
+  music: `<strong>音乐 · 极简星环主屏（按你的构想设计）</strong><ul><li>外圈随播放状态流畅旋转的星环光轨（暂停时平滑静止）。</li><li>中心留出充沛呼吸感：歌名 + <strong>5 柱动态音频频谱</strong> + 细长胶囊进度条 + 底部大尺寸 <code>上一首 / 播放暂停 / 下一首</code> 控键。</li><li><strong>往左滑动（或点右侧指示条）</strong>即丝滑进入扩展页，收纳音量调节、在线搜歌与歌单，主屏零杂乱。</li></ul>`,
+  music_ext: `<strong>音乐 · 左滑扩展页（音量 / 搜歌 / 歌单）</strong><ul><li>将所有高频但偏功能性的操作集中到第二页：顶部三段胶囊秒切「音量」「搜歌」「歌单」。</li><li>歌单中当前曲目带迷你 3 柱动态频谱，点击曲目立即切歌；右滑即返回极简主播控页。</li></ul>`,
+  weather: `<strong>天气 · 星环实况主屏</strong><ul><li>延续你喜欢的极简大数字 + 5 柱温差胶囊 + 旋转星环语言，顶部城市胶囊点按即可切换多城市。</li><li>底部补充湿度与风力，<strong>左滑或点底部圆点</strong>可直达完整的 48 小时逐小时柱图、未来 3 天预报与生活指数。</li></ul>`,
+  weather_more: `<strong>天气 · 逐小时 / 多天 / 生活指数全功能页</strong><ul><li>完整保留彩云天气 v2.6 全部能力：逐小时温度柱状趋势图、未来 3 天温差列表与湿度/紫外线/体感/风力生活指数。</li><li>所有列表与卡片严格收敛在 <code>254px</code> 安全弦内，圆屏边缘零裁切。</li></ul>`,
+  notifications: `<strong>通知中心 · 星环重构版</strong><ul><li>顶部保留迷你 3 柱动效频谱媒体播控卡（支持暂停后常驻续播与切歌）。</li><li>下方采用高对比圆角通知卡（来源高亮 + 时间 + 清晰两行正文），点击单条可消除，底部居中一键清空。</li></ul>`,
+  control: `<strong>控制中心 · 外圈电量环</strong><ul><li>直接将外圈星环化作 <strong>86% 实时电量进度环</strong>，省去额外占空间的电量卡片。</li><li>中间 2×3 高触控效率开关砖（68×64px），下方双胶囊滑条分别调节亮度与音量。</li></ul>`,
+  emote: `<strong>表情首页 · 桌面灵动伴侣</strong><ul><li>大尺寸眨眼发光双眼配合缓慢呼吸的外圈星环；后台放歌时底部自动浮现迷你频谱胶囊，点按直达音乐主屏。</li><li>四向手势直达：<code>↑ 控制中心</code> · <code>↓ 通知中心</code> · <code>→ 负一屏</code> · <code>← 应用桌面</code>。</li></ul>`,
+  minus_one: `<strong>负一屏 · 速览卡片堆叠</strong><ul><li>顶部天气卡片直接复用星环天气的迷你温差胶囊，下方串联音乐播控、下个闹钟与系统状态。</li></ul>`,
+  launcher: `<strong>应用桌面 · 3×3 星环图标阵</strong><ul><li>统一单线条矢量图标（告别杂乱系统 Emoji），9 个 50px 圆角图标均衡落在 <code>R_safe=172</code> 内切圆中。</li></ul>`,
+  alarm: `<strong>闹钟 · 高对比开关列表</strong><ul><li>醒目的等宽时间数字 + 顺滑主题色开关，底部居中新建按钮。</li></ul>`,
+  timer: `<strong>计时器 · 外圈倒计时轨道</strong><ul><li>外圈星环直接映射倒计时剩余比例，中央超大等宽读数，单手即可点按 1/5/15 分钟预设。</li></ul>`,
+  camera: `<strong>相机 &amp; 云端监控取景</strong><ul><li>全圆视窗配合虚线对焦框，录像或云端远程监控时顶部红点呼吸闪烁。</li></ul>`,
+  album: `<strong>统一相册 · 照片与录像混排</strong><ul><li>顶部三段筛选胶囊（全部 / 照片 / 录像），下方 2×2 卡片安全居中展示。</li></ul>`,
+  settings: `<strong>系统设置 · 统一星环语言</strong><ul><li>包含「主题风格」「云端绑定（已加大设备号间距并改为简洁设备号）」「系统更新」与「关于本机」全部入口。</li></ul>`,
+  ota: `<strong>手机级系统更新 · 后台静默下载</strong><ul><li>点击「下载并更新」可现场预览外圈环形进度条动画，下载完成后自动弹出全局「系统更新就绪」重启确认框。</li></ul>`,
+  boot: `<strong>零花屏定制开机动画</strong><ul><li>纯黑清帧亮屏 → 双轨旋转光环 + 眨眼猫耳徽章 → 浮现 <code>ESP32-S31 VoCat / by guok0324</code>。</li></ul>`,
+};
+
+function goScreen(id, anim = '') {
+  st.screen = id;
+  st.lastAnim = anim;
+  if (id === 'settings') st.settingsPage = 'main';
+  renderWatch();
+  renderSidebars();
+}
+
+function renderSidebars() {
+  document.getElementById('themeList').innerHTML = THEMES.map(t => `
+    <button type="button" class="theme-item ${t.id === st.themeId ? 'active' : ''}" data-th="${t.id}">
+      <span class="dots">${t.swatches.map(c => `<i style="background:${c}"></i>`).join('')}</span>
+      <span><strong>${t.name}</strong><span>${t.sub}</span></span>
+    </button>
+  `).join('');
+  document.querySelectorAll('[data-th]').forEach(b => b.onclick = () => applyTheme(Number(b.dataset.th)));
+
+  document.getElementById('screenGrid').innerHTML = SCREENS.map(s => `
+    <button type="button" class="scr-chip ${s.id === st.screen ? 'active' : ''}" data-scr="${s.id}">${s.label}</button>
+  `).join('');
+  document.querySelectorAll('[data-scr]').forEach(b => b.onclick = () => goScreen(b.dataset.scr, 'anim-u'));
+
+  const curMeta = SCREENS.find(s => s.id === st.screen);
+  document.getElementById('stageTitle').textContent = curMeta ? curMeta.label : st.screen;
+  document.getElementById('specBox').innerHTML = SPECS[st.screen] || '';
+}
+
+function renderWatch() {
+  const box = document.getElementById('watchScreen');
+  box.className = 'lcd-content ' + (st.lastAnim || '');
+  box.innerHTML = renderScreenHtml(st.screen);
+  st.lastAnim = '';
+
+  const lcd = document.getElementById('watchLcd');
+  lcd.classList.toggle('show-debug', st.debug);
+
+  box.querySelectorAll('[data-act]').forEach(el => {
+    el.onclick = (e) => {
+      e.stopPropagation();
+      const a = el.dataset.act;
+      if (a === 'm_toggle') { st.playing = !st.playing; document.getElementById('chkPlaying').checked = st.playing; }
+      else if (a === 'm_prev') { st.trackIdx = (st.trackIdx + PLAYLIST.length - 1) % PLAYLIST.length; st.progress = 18; }
+      else if (a === 'm_next') { st.trackIdx = (st.trackIdx + 1) % PLAYLIST.length; st.progress = 12; }
+      else if (a === 'go_music') return goScreen('music', 'anim-l');
+      else if (a === 'go_music_ext') return goScreen('music_ext', 'anim-r');
+      else if (a === 'go_weather') return goScreen('weather', 'anim-l');
+      else if (a === 'go_weather_more') return goScreen('weather_more', 'anim-r');
+      else if (a.startsWith('go_')) return goScreen(a.slice(3), 'anim-u');
+      else if (a.startsWith('mtab_')) st.musicSubTab = a.slice(5);
+      else if (a === 'vol_up') st.volume = Math.min(100, st.volume + 10);
+      else if (a === 'vol_down') st.volume = Math.max(0, st.volume - 10);
+      else if (a.startsWith('q_')) st.searchQuery = a.slice(2);
+      else if (a.startsWith('play_')) { st.trackIdx = Number(a.slice(5)); st.playing = true; st.progress = 10; return goScreen('music', 'anim-l'); }
+      else if (a === 'next_city') st.cityIdx = (st.cityIdx + 1) % CITIES.length;
+      else if (a === 'wtab_0') st.weatherSubPage = 0;
+      else if (a === 'wtab_1') st.weatherSubPage = 1;
+      else if (a === 'clear_notifs') st.notifs = [];
+      else if (a.startsWith('del_n_')) { const id = Number(a.slice(6)); st.notifs = st.notifs.filter(x => x.id !== id); }
+      else if (a.startsWith('cc_')) { const k = a.slice(3); st.cc[k] = !st.cc[k]; }
+      else if (a.startsWith('tog_al_')) { const al = st.alarms.find(x => x.id === Number(a.slice(7))); if (al) al.on = !al.on; }
+      else if (a === 'add_alarm') st.alarms.push({ id: Date.now(), time: '18:00', label: '新建提醒', on: true });
+      else if (a.startsWith('tset_')) { st.timerSec = Number(a.slice(5)); st.timerRunning = false; }
+      else if (a === 't_reset') { st.timerSec = 300; st.timerRunning = false; }
+      else if (a === 't_toggle') st.timerRunning = !st.timerRunning;
+      else if (a === 'cam_mode') st.camMode = st.camMode === 'photo' ? 'video' : 'photo';
+      else if (a.startsWith('af_')) st.albumFilter = a.slice(3);
+      else if (a === 'cycle_theme') return applyTheme((st.themeId + 1) % THEMES.length);
+      else if (a === 'sp_cloud') st.settingsPage = 'cloud';
+      else if (a === 'sp_main') st.settingsPage = 'main';
+      else if (a === 'tog_bound') { st.bound = !st.bound; document.getElementById('chkBound').checked = st.bound; }
+      else if (a === 'ota_go' && st.otaState === 'avail') { startOtaDemo(); return; }
+      else if (a === 'ota_go' && st.otaState === 'ready') st.otaModal = true;
+      else if (a === 'ota_later') { st.otaModal = false; st.otaState = 'avail'; st.otaPct = 0; }
+      renderWatch();
+    };
+  });
+
+  document.getElementById('wMusicProg')?.addEventListener('click', (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    st.progress = Math.max(0, Math.min(100, Math.round(((e.clientX - r.left) / r.width) * 100)));
+    renderWatch();
+  });
+  document.getElementById('wMusicVol')?.addEventListener('input', (e) => { st.volume = Number(e.target.value); renderWatch(); });
+  document.getElementById('wBright')?.addEventListener('input', (e) => { st.brightness = Number(e.target.value); renderWatch(); });
+  document.getElementById('wVolCc')?.addEventListener('input', (e) => { st.volume = Number(e.target.value); renderWatch(); });
+}
+
+let otaIv = null;
+function startOtaDemo() {
+  clearInterval(otaIv);
+  st.otaState = 'dl'; st.otaPct = 8; renderWatch();
+  otaIv = setInterval(() => {
+    st.otaPct = Math.min(100, st.otaPct + 16);
+    if (st.otaPct >= 100) {
+      clearInterval(otaIv);
+      st.otaState = 'ready';
+      st.otaModal = true;
+    }
+    if (st.screen === 'ota') renderWatch();
+  }, 360);
+}
+
+function renderGallery() {
+  document.getElementById('galThemeBtns').innerHTML = THEMES.map(t => `
+    <button type="button" class="wb-btn ${t.id === st.themeId ? 'active' : ''}" data-gth="${t.id}">
+      <span style="width:9px;height:9px;border-radius:50%;background:${t.accent};display:inline-block;"></span>
+      ${t.name}
+    </button>
+  `).join('');
+  document.querySelectorAll('[data-gth]').forEach(b => b.onclick = () => applyTheme(Number(b.dataset.gth)));
+
+  document.getElementById('galGrid').innerHTML = SCREENS.map(s => `
+    <article class="gal-card" data-gscr="${s.id}">
+      <div class="gal-thumb">
+        <div class="gal-scale">${renderScreenHtml(s.id)}</div>
+      </div>
+      <div class="gal-label"><strong>${s.label}</strong><span>点击进入 1:1 交互体验</span></div>
+    </article>
+  `).join('');
+  document.querySelectorAll('[data-gscr]').forEach(c => c.onclick = () => {
+    st.galleryMode = false;
+    syncModeUi();
+    goScreen(c.dataset.gscr, 'anim-u');
+  });
+}
+
+function renderAll() {
+  renderSidebars();
+  renderWatch();
+  if (st.galleryMode) renderGallery();
+}
+
+/* Swipe Gesture Router (mirrors physical CST816S gestures!) */
+function handleSwipe(dir) {
+  const s = st.screen;
+  if (dir === 'left') {
+    if (s === 'music') return goScreen('music_ext', 'anim-r');
+    if (s === 'weather') return goScreen('weather_more', 'anim-r');
+    if (s === 'emote') return goScreen('launcher', 'anim-r');
+    if (s === 'minus_one') return goScreen('emote', 'anim-r');
+  } else if (dir === 'right') {
+    if (s === 'music_ext') return goScreen('music', 'anim-l');
+    if (s === 'weather_more') return goScreen('weather', 'anim-l');
+    if (s === 'emote') return goScreen('minus_one', 'anim-l');
+    if (s === 'launcher') return goScreen('emote', 'anim-l');
+    if (s === 'settings' && st.settingsPage !== 'main') { st.settingsPage = 'main'; return renderWatch(); }
+    return goScreen('launcher', 'anim-l');
+  } else if (dir === 'up') {
+    if (s === 'emote') return goScreen('control', 'anim-u');
+    if (s === 'notifications') return goScreen('emote', 'anim-u');
+  } else if (dir === 'down') {
+    if (s === 'emote') return goScreen('notifications', 'anim-u');
+    if (s === 'control') return goScreen('emote', 'anim-u');
+  }
+}
+
+/* Pointer swipe detector on 360x360 LCD */
+(() => {
+  const lcd = document.getElementById('watchLcd');
+  let sx = 0, sy = 0, down = false;
+  lcd.addEventListener('pointerdown', (e) => {
+    if (e.target.tagName === 'INPUT') return;
+    down = true; sx = e.clientX; sy = e.clientY;
+  });
+  lcd.addEventListener('pointerup', (e) => {
+    if (!down) return; down = false;
+    const dx = e.clientX - sx, dy = e.clientY - sy;
+    if (Math.abs(dx) < 36 && Math.abs(dy) < 36) return;
+    if (Math.abs(dx) > Math.abs(dy)) handleSwipe(dx < 0 ? 'left' : 'right');
+    else handleSwipe(dy < 0 ? 'up' : 'down');
+  });
+})();
+
+function syncModeUi() {
+  document.getElementById('workbench').classList.toggle('gallery-mode', st.galleryMode);
+  document.getElementById('btnModeSingle').classList.toggle('active', !st.galleryMode);
+  document.getElementById('btnModeGallery').classList.toggle('active', st.galleryMode);
+  if (st.galleryMode) renderGallery();
+}
+
+document.getElementById('btnModeSingle').onclick = () => { st.galleryMode = false; syncModeUi(); };
+document.getElementById('btnModeGallery').onclick = () => { st.galleryMode = true; syncModeUi(); };
+document.getElementById('btnGestLeft').onclick = () => handleSwipe('left');
+document.getElementById('btnGestRight').onclick = () => handleSwipe('right');
+document.getElementById('btnGestUp').onclick = () => handleSwipe('up');
+document.getElementById('btnGestDown').onclick = () => handleSwipe('down');
+document.getElementById('btnGoHome').onclick = () => goScreen('emote', 'anim-u');
+document.getElementById('chkPlaying').onchange = (e) => { st.playing = e.target.checked; renderWatch(); };
+document.getElementById('chkBound').onchange = (e) => { st.bound = e.target.checked; renderWatch(); };
+document.getElementById('chkDebug').onchange = (e) => { st.debug = e.target.checked; renderWatch(); };
+
+/* Live ticking countdown in Timer screen */
+setInterval(() => {
+  if (st.timerRunning && st.timerSec > 0) {
+    st.timerSec--;
+    if (st.screen === 'timer') renderWatch();
+  }
+}, 1000);
+
+const _q = new URLSearchParams(location.search);
+if (_q.get('screen') && SCREENS.some(s => s.id === _q.get('screen'))) st.screen = _q.get('screen');
+if (_q.get('mode') === 'gallery') { st.galleryMode = true; }
+const _initTheme = _q.has('theme') ? Math.max(0, Math.min(2, Number(_q.get('theme')))) : 1;
+applyTheme(_initTheme);
+syncModeUi();
+</script>
+</body>
+</html>

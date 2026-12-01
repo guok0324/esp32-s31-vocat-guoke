@@ -135,7 +135,10 @@ void ScreenControlCenter::build_ui()
     lv_obj_set_size(panel_, round_ui::kScreenSize, round_ui::kScreenSize);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Spacious vertically scrollable container so controls have generous breathing room */
+    /* Outer OrbitalRing acts as a full-watch live Battery Progress Ring! */
+    orbital_ring_.attach(panel_, 344, 4);
+
+    /* Vertically scrollable container inscribed cleanly inside the orbital ring */
     scroll_ = lv_obj_create(panel_);
     lv_obj_remove_style_all(scroll_);
     lv_obj_set_size(scroll_, 360, 360);
@@ -143,24 +146,25 @@ void ScreenControlCenter::build_ui()
     lv_obj_add_flag(scroll_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(scroll_, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(scroll_, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_style_pad_bottom(scroll_, 58, 0);
+    lv_obj_set_style_pad_bottom(scroll_, 42, 0);
     lv_obj_add_event_cb(scroll_, [](lv_event_t *) {
         Display::get_instance().notify_scroll_activity();
     }, LV_EVENT_SCROLL, nullptr);
 
-    /* Top grabber bar + centered round-safe status pill (W=164 <= W_safe(30)=168) */
-    grab_bar_ = watch_ui::create_grab_bar(scroll_, 14);
-    status_pill_ = watch_ui::create_top_pill(scroll_, "控制中心", 24, 164, &status_banner_label_, true);
+    /* Top grabber bar + centered round-safe solid status pill */
+    grab_bar_ = watch_ui::create_grab_bar(scroll_, 20);
+    status_pill_ = watch_ui::create_top_pill(scroll_, "控制中心", 32, 160, &status_banner_label_, false);
 
-    /* Helper: generous 74x74 solid theme circular tile */
+    /* Helper: crisp 64x58 solid rounded-square tactile tile (ZERO outline!) */
     auto make_circle_tile = [&](int cx, int cy, const char *sym, const lv_font_t *fnt,
                                 lv_obj_t **btn_out, lv_obj_t **ico_out) {
-        constexpr int kD = 74;
+        constexpr int kW = 64;
+        constexpr int kH = 58;
         lv_obj_t *b = lv_obj_create(scroll_);
         lv_obj_remove_style_all(b);
-        lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_size(b, kD, kD);
-        lv_obj_set_pos(b, cx - kD / 2, cy - kD / 2);
+        lv_obj_set_style_radius(b, 20, 0);
+        lv_obj_set_size(b, kW, kH);
+        lv_obj_set_pos(b, cx - kW / 2, cy - kH / 2);
         lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_flag(b, LV_OBJ_FLAG_SCROLL_CHAIN);
         lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
@@ -178,9 +182,9 @@ void ScreenControlCenter::build_ui()
 
     /* ================= Row 1 (cy = 104): Wi-Fi | Battery Ring | Bluetooth ================= */
     constexpr int kR1Y = 104;
-    constexpr int kC1X = 88;
+    constexpr int kC1X = 104;
     constexpr int kC2X = 180;
-    constexpr int kC3X = 272;
+    constexpr int kC3X = 256;
 
     /* (1,1) Wi-Fi: short click toggles, long press enters WifiList & returns to CC */
     make_circle_tile(kC1X, kR1Y, WI_WIFI, &font_icons_28, &wifi_btn_, &wifi_icon_);
@@ -212,20 +216,21 @@ void ScreenControlCenter::build_ui()
         );
     }, LV_EVENT_SHORT_CLICKED, this);
 
-    /* (1,2) Circular Battery Ring (78x78, charging lightning bolt + percentage) */
+    /* (1,2) Compact Solid Battery Tile (64x58, synced with full outer OrbitalRing!) */
     {
-        constexpr int kD = 78;
+        constexpr int kW = 64;
+        constexpr int kH = 58;
         lv_obj_t *ring_box = lv_obj_create(scroll_);
         lv_obj_remove_style_all(ring_box);
-        lv_obj_set_size(ring_box, kD, kD);
-        lv_obj_set_pos(ring_box, kC2X - kD / 2, kR1Y - kD / 2);
+        lv_obj_set_size(ring_box, kW, kH);
+        lv_obj_set_pos(ring_box, kC2X - kW / 2, kR1Y - kH / 2);
         lv_obj_set_style_bg_opa(ring_box, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(ring_box, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_radius(ring_box, 20, 0);
         lv_obj_remove_flag(ring_box, LV_OBJ_FLAG_SCROLLABLE);
         batt_ring_box_ = ring_box;
 
         batt_arc_ = lv_arc_create(ring_box);
-        lv_obj_set_size(batt_arc_, kD, kD);
+        lv_obj_set_size(batt_arc_, 50, 50);
         lv_obj_center(batt_arc_);
         lv_arc_set_rotation(batt_arc_, 270);
         lv_arc_set_bg_angles(batt_arc_, 0, 360);
@@ -233,19 +238,19 @@ void ScreenControlCenter::build_ui()
         lv_arc_set_value(batt_arc_, 0);
         lv_obj_remove_style(batt_arc_, nullptr, LV_PART_KNOB);
         lv_obj_remove_flag(batt_arc_, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_style_arc_width(batt_arc_, 6, LV_PART_MAIN);
-        lv_obj_set_style_arc_width(batt_arc_, 6, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_width(batt_arc_, 4, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(batt_arc_, 4, LV_PART_INDICATOR);
         lv_obj_set_style_arc_rounded(batt_arc_, true, LV_PART_INDICATOR);
 
         batt_bolt_line_ = lv_line_create(ring_box);
         lv_line_set_points(batt_bolt_line_, kBoltPts, sizeof(kBoltPts) / sizeof(kBoltPts[0]));
         lv_obj_set_style_line_width(batt_bolt_line_, 2, 0);
         lv_obj_set_style_line_rounded(batt_bolt_line_, true, 0);
-        lv_obj_align(batt_bolt_line_, LV_ALIGN_TOP_MID, 0, 12);
+        lv_obj_align(batt_bolt_line_, LV_ALIGN_TOP_MID, 0, 8);
         lv_obj_add_flag(batt_bolt_line_, LV_OBJ_FLAG_HIDDEN);
 
         batt_pct_label_ = lv_label_create(ring_box);
-        lv_obj_set_style_text_font(batt_pct_label_, &font_ui_20, 0);
+        lv_obj_set_style_text_font(batt_pct_label_, &font_ui_14, 0);
         lv_label_set_text(batt_pct_label_, "--%");
         lv_obj_center(batt_pct_label_);
     }
@@ -279,8 +284,8 @@ void ScreenControlCenter::build_ui()
         );
     }, LV_EVENT_SHORT_CLICKED, this);
 
-    /* ================= Row 2 (cy = 194): Mute | Weather | Settings ================= */
-    constexpr int kR2Y = 194;
+    /* ================= Row 2 (cy = 172): Mute | Weather | Settings ================= */
+    constexpr int kR2Y = 172;
 
     /* (2,1) Mute toggle: Vivid Red when muted, dark surface when unmuted (coupled with volume) */
     make_circle_tile(kC1X, kR2Y, WI_MUTE, &font_icons, &mute_btn_, &mute_icon_);
@@ -295,14 +300,14 @@ void ScreenControlCenter::build_ui()
         self->update_volume_ui();
     }, LV_EVENT_SHORT_CLICKED, this);
 
-    /* (2,2) Weather (live sky tile with current temp) */
+    /* (2,2) Weather (solid tile with live temp) */
     make_circle_tile(kC2X, kR2Y, WI_CLOUD, &font_icons, &weather_btn_, &weather_icon_);
-    lv_obj_align(weather_icon_, LV_ALIGN_TOP_MID, 0, 12);
+    lv_obj_align(weather_icon_, LV_ALIGN_TOP_MID, 0, 8);
     weather_temp_label_ = lv_label_create(weather_btn_);
     lv_obj_set_style_text_font(weather_temp_label_, &font_ui_14, 0);
     lv_obj_set_style_text_color(weather_temp_label_, lv_color_white(), 0);
     lv_label_set_text(weather_temp_label_, "天气");
-    lv_obj_align(weather_temp_label_, LV_ALIGN_BOTTOM_MID, 0, -13);
+    lv_obj_align(weather_temp_label_, LV_ALIGN_BOTTOM_MID, 0, -8);
     lv_obj_add_event_cb(weather_btn_, [](lv_event_t *) {
         if (Display::get_instance().is_click_allowed()) {
             Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenWeather));
@@ -317,15 +322,15 @@ void ScreenControlCenter::build_ui()
         }
     }, LV_EVENT_SHORT_CLICKED, nullptr);
 
-    /* ================= Spacious Capsule Sliders (scrollable smoothly below Row 2) ================= */
-    constexpr int kSlW = 264;
-    constexpr int kSlH = 52;
-    constexpr int kSlX = (round_ui::kScreenSize - kSlW) / 2;
+    /* ================= Tapered Capsule Sliders (both visible inside orbital battery ring!) ================= */
+    constexpr int kBrightW = 216;
+    constexpr int kVolW    = 186;
+    constexpr int kSlH     = 40;
 
-    /* Brightness Capsule Slider (y = 250) */
+    /* Brightness Capsule Slider (y = 216) */
     bright_slider_ = lv_slider_create(scroll_);
-    lv_obj_set_size(bright_slider_, kSlW, kSlH);
-    lv_obj_set_pos(bright_slider_, kSlX, 250);
+    lv_obj_set_size(bright_slider_, kBrightW, kSlH);
+    lv_obj_set_pos(bright_slider_, (round_ui::kScreenSize - kBrightW) / 2, 216);
     lv_slider_set_range(bright_slider_, kMinBrightness, kMaxBrightness);
     lv_slider_set_value(bright_slider_, brightness_, LV_ANIM_OFF);
     lv_obj_set_ext_click_area(bright_slider_, 10);
@@ -384,10 +389,10 @@ void ScreenControlCenter::build_ui()
     lv_obj_add_event_cb(bright_slider_, bright_cb, LV_EVENT_RELEASED, this);
     lv_obj_add_event_cb(bright_slider_, bright_cb, LV_EVENT_PRESS_LOST, this);
 
-    /* Volume Capsule Slider (y = 314) */
+    /* Volume Capsule Slider (y = 266, tapered width to match lower circular chord!) */
     vol_slider_ = lv_slider_create(scroll_);
-    lv_obj_set_size(vol_slider_, kSlW, kSlH);
-    lv_obj_set_pos(vol_slider_, kSlX, 314);
+    lv_obj_set_size(vol_slider_, kVolW, kSlH);
+    lv_obj_set_pos(vol_slider_, (round_ui::kScreenSize - kVolW) / 2, 266);
     lv_slider_set_range(vol_slider_, kMinVolume, kMaxVolume);
     lv_slider_set_value(vol_slider_, volume_, LV_ANIM_OFF);
     lv_obj_set_ext_click_area(vol_slider_, 10);
@@ -455,8 +460,9 @@ void ScreenControlCenter::apply_theme_styles()
     if (!panel_) return;
     const auto &t = watch_ui::theme();
     watch_ui::apply_screen_bg(panel_);
+    orbital_ring_.restyle();
     watch_ui::restyle_grab_bar(grab_bar_);
-    watch_ui::restyle_top_pill(status_pill_, status_banner_label_, true);
+    watch_ui::restyle_top_pill(status_pill_, status_banner_label_, false);
 
     if (batt_ring_box_) {
         lv_obj_set_style_bg_color(batt_ring_box_, col(t.surface), 0);
@@ -481,6 +487,7 @@ void ScreenControlCenter::apply_theme_styles()
 
 void ScreenControlCenter::destroy_ui()
 {
+    orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -677,11 +684,12 @@ void ScreenControlCenter::refresh_battery()
     lv_arc_set_value(batt_arc_, pct);
 
     const auto &t = watch_ui::theme();
-    uint32_t arc_col = t.success;
+    uint32_t arc_col = t.accent;
     if (b.charging) arc_col = t.success;
     else if (pct <= 15) arc_col = t.danger;
     else if (pct <= 35) arc_col = t.warn;
     lv_obj_set_style_arc_color(batt_arc_, col(arc_col), LV_PART_INDICATOR);
+    orbital_ring_.set_progress(pct, arc_col);
 
     char pbuf[12];
     std::snprintf(pbuf, sizeof(pbuf), "%d%%", pct);

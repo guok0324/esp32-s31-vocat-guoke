@@ -221,9 +221,11 @@ void Display::start_boot_splash()
     lv_obj_set_pos(boot_stage_, 0, 0);
     lv_obj_remove_flag(boot_stage_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 1. Outer precision horology cyan ring (304x304, R=152 inside R_safe=172) */
+    const auto &th = watch_ui::theme();
+
+    /* 1. Outer precision Orbital Kinetic ring (344x344, R=172 matching Watch OS v4.0) */
     lv_obj_t *outer_arc = lv_arc_create(boot_stage_);
-    lv_obj_set_size(outer_arc, 304, 304);
+    lv_obj_set_size(outer_arc, 344, 344);
     lv_obj_center(outer_arc);
     lv_arc_set_rotation(outer_arc, 270);
     lv_arc_set_bg_angles(outer_arc, 0, 360);
@@ -231,10 +233,11 @@ void Display::start_boot_splash()
     lv_arc_set_value(outer_arc, 0);
     lv_obj_remove_style(outer_arc, nullptr, LV_PART_KNOB);
     lv_obj_remove_flag(outer_arc, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(outer_arc, 4, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(0x101926), LV_PART_MAIN);
-    lv_obj_set_style_arc_width(outer_arc, 4, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(0x39BEF7), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(outer_arc, 3, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(th.rim), LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(outer_arc, LV_OPA_50, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(outer_arc, 3, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(th.accent), LV_PART_INDICATOR);
     lv_obj_set_style_arc_rounded(outer_arc, true, LV_PART_INDICATOR);
 
     lv_anim_t a_ring;
@@ -251,7 +254,7 @@ void Display::start_boot_splash()
 
     /* 2. Inner subtle counter-sweep orbit ring */
     lv_obj_t *inner_arc = lv_arc_create(boot_stage_);
-    lv_obj_set_size(inner_arc, 280, 280);
+    lv_obj_set_size(inner_arc, 324, 324);
     lv_obj_center(inner_arc);
     lv_arc_set_rotation(inner_arc, 90);
     lv_arc_set_mode(inner_arc, LV_ARC_MODE_REVERSE);
@@ -263,7 +266,8 @@ void Display::start_boot_splash()
     lv_obj_set_style_arc_width(inner_arc, 2, LV_PART_MAIN);
     lv_obj_set_style_arc_opa(inner_arc, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_arc_width(inner_arc, 2, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(inner_arc, lv_color_hex(0x1D3B5E), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(inner_arc, lv_color_hex(th.accent_alt), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(inner_arc, LV_OPA_60, LV_PART_INDICATOR);
 
     lv_anim_t a_inner;
     lv_anim_init(&a_inner);
@@ -290,11 +294,9 @@ void Display::start_boot_splash()
         lv_obj_remove_style_all(ear);
         lv_obj_set_size(ear, 22, 26);
         lv_obj_set_pos(ear, x, 4);
-        lv_obj_set_style_radius(ear, 7, 0);
-        lv_obj_set_style_bg_color(ear, lv_color_hex(0x0E1B2C), 0);
+        lv_obj_set_style_radius(ear, 8, 0);
+        lv_obj_set_style_bg_color(ear, lv_color_hex(th.surface_hi), 0);
         lv_obj_set_style_bg_opa(ear, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(ear, 2, 0);
-        lv_obj_set_style_border_color(ear, lv_color_hex(0x39BEF7), 0);
         lv_obj_set_style_transform_pivot_x(ear, 11, 0);
         lv_obj_set_style_transform_pivot_y(ear, 13, 0);
         lv_obj_set_style_transform_rotation(ear, rot10, 0);
@@ -304,13 +306,11 @@ void Display::start_boot_splash()
 
     lv_obj_t *head = lv_obj_create(emblem);
     lv_obj_remove_style_all(head);
-    lv_obj_set_size(head, 64, 58);
+    lv_obj_set_size(head, 66, 58);
     lv_obj_align(head, LV_ALIGN_BOTTOM_MID, 0, -2);
     lv_obj_set_style_radius(head, 28, 0);
-    lv_obj_set_style_bg_color(head, lv_color_hex(0x0E1B2C), 0);
+    lv_obj_set_style_bg_color(head, lv_color_hex(th.surface_hi), 0);
     lv_obj_set_style_bg_opa(head, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(head, 2, 0);
-    lv_obj_set_style_border_color(head, lv_color_hex(0x39BEF7), 0);
     lv_obj_remove_flag(head, LV_OBJ_FLAG_SCROLLABLE);
 
     auto make_eye = [&](int dx) -> lv_obj_t * {
@@ -319,7 +319,7 @@ void Display::start_boot_splash()
         lv_obj_set_size(eye, 9, 17);
         lv_obj_align(eye, LV_ALIGN_CENTER, dx, 2);
         lv_obj_set_style_radius(eye, 5, 0);
-        lv_obj_set_style_bg_color(eye, lv_color_hex(0x39BEF7), 0);
+        lv_obj_set_style_bg_color(eye, lv_color_hex(th.accent), 0);
         lv_obj_set_style_bg_opa(eye, LV_OPA_COVER, 0);
         return eye;
     };
@@ -399,7 +399,7 @@ void Display::start_boot_splash()
     lv_obj_remove_style_all(rule);
     lv_obj_set_size(rule, 2, 3);
     lv_obj_set_style_radius(rule, 2, 0);
-    lv_obj_set_style_bg_color(rule, lv_color_hex(0x39BEF7), 0);
+    lv_obj_set_style_bg_color(rule, lv_color_hex(th.accent), 0);
     lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, 0);
     lv_obj_align(rule, LV_ALIGN_CENTER, 0, 44);
 
@@ -1829,6 +1829,15 @@ bool Display::trigger_ui_action(const std::string &action)
             return true;
         }
         mapped_action = map_caller_back(alarm_entry_screen_, BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher));
+    } else if (cur == kWeather && ((action == kScrollLeft) || (action == kEdgeScrollLeft))) {
+        if (screen_weather_ != nullptr) {
+            send_display_task([this]() {
+                if (screen_weather_ != nullptr) {
+                    screen_weather_->handle_swipe_left();
+                }
+            });
+            return true;
+        }
     } else if (cur == kWeather && ((action == kScrollRight) || (action == kEdgeScrollRight))) {
         if (screen_weather_ != nullptr && screen_weather_->is_subview_open()) {
             send_display_task([this]() {
@@ -1839,6 +1848,15 @@ bool Display::trigger_ui_action(const std::string &action)
             return true;
         }
         mapped_action = map_caller_back(weather_entry_screen_, BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher));
+    } else if (cur == kMusic && ((action == kScrollLeft) || (action == kEdgeScrollLeft))) {
+        if (screen_music_ != nullptr && !screen_music_->is_subview_open()) {
+            send_display_task([this]() {
+                if (screen_music_ != nullptr) {
+                    screen_music_->handle_swipe_left();
+                }
+            });
+            return true;
+        }
     } else if (cur == kMusic && ((action == kScrollRight) || (action == kEdgeScrollRight))) {
         if ((screen_music_ != nullptr) && screen_music_->is_subview_open()) {
             send_display_task([this]() {

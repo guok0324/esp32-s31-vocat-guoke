@@ -107,8 +107,8 @@ constexpr ThemePalette kPalettes[3] = {
         .weather_night = 0x080C10,
         .weather_rain = 0x181C21,
         .card_radius = 18,
-        .card_border_w = 1,
-        .card_border_col = 0x292829,
+        .card_border_w = 0,
+        .card_border_col = 0x000000,
     },
 };
 

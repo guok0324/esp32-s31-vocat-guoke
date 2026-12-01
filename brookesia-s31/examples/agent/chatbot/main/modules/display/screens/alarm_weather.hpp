@@ -12,6 +12,7 @@
 #include "lvgl.h"
 #include "brookesia/lib_utils/state_base.hpp"
 #include "modules/alarm/alarm_manager.hpp"
+#include "modules/display/ui/ui_widgets.hpp"
 #include "common.hpp"
 
 class ScreenAlarm : public esp_brookesia::lib_utils::StateBase {
@@ -39,6 +40,9 @@ private:
     lv_obj_t *list_view_ = nullptr;
     lv_obj_t *list_container_ = nullptr;
     lv_obj_t *empty_label_ = nullptr;
+    lv_obj_t *add_btn_ = nullptr;
+    lv_obj_t *add_lbl_ = nullptr;
+    watch_ui::OrbitalRing orbital_ring_{};
 
     lv_obj_t *editor_view_ = nullptr;
     lv_obj_t *ed_hour_label_ = nullptr;
@@ -60,8 +64,9 @@ public:
     bool on_enter(const std::string &from_state, const std::string &action) override;
     bool on_exit(const std::string &to_state, const std::string &action) override;
 
-    bool is_subview_open() const { return city_view_open_; }
+    bool is_subview_open() const;
     void handle_back();
+    void handle_swipe_left();
 
 private:
     void build_ui();
@@ -80,9 +85,13 @@ private:
     lv_obj_t *clock_label_ = nullptr;
     lv_obj_t *page_dots_[4]{};
 
-    /* Page 0: Realtime hero (Photo 2) */
+    /* Page 0: Realtime hero (Orbital Kinetic v4.0) */
+    watch_ui::OrbitalRing orbital_ring_{};
+    lv_obj_t *city_pill_ = nullptr;
     lv_obj_t *city_label_ = nullptr;
+    lv_obj_t *hero_cond_label_ = nullptr;
     lv_obj_t *hero_temp_label_ = nullptr;
+    lv_obj_t *thermal_bars_[5]{};
     lv_obj_t *hero_desc_label_ = nullptr;
     lv_obj_t *status_hint_label_ = nullptr;
 

@@ -590,11 +590,9 @@ void ScreenCamera::build_ui()
         lv_obj_set_pos(btn, x, y);
         lv_obj_set_size(btn, size, size);
         lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(btn, lv_color_hex(C_BTN), 0);
-        lv_obj_set_style_bg_opa(btn, 180, 0);
-        lv_obj_set_style_border_color(btn, lv_color_white(), 0);
-        lv_obj_set_style_border_opa(btn, 60, 0);
-        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(watch_ui::theme().surface), 0);
+        lv_obj_set_style_bg_opa(btn, 215, 0);
+        lv_obj_set_style_border_width(btn, 0, 0);
         lv_obj_set_style_shadow_width(btn, 0, 0);
         lv_obj_set_style_pad_all(btn, 0, 0);
         lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
@@ -674,11 +672,15 @@ void ScreenCamera::build_ui()
     lv_obj_add_flag(status_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(status_, LV_OBJ_FLAG_CLICKABLE);
 
+    /* Signature Watch OS v4.0 rotating orbital viewfinder ring */
+    orbital_ring_.attach(root_, 344, 3);
+
     camera_capture::set_orientation(s_orientation);
 }
 
 void ScreenCamera::destroy_ui()
 {
+    orbital_ring_.destroy();
     if (root_ != nullptr) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -783,6 +785,7 @@ bool ScreenCamera::on_enter(const std::string &from_state, const std::string &ac
     lv_obj_invalidate(image_);
 
     lv_screen_load(root_);
+    orbital_ring_.start_spin(false);
     update_share_btn_ui();
 
     auto &display = Display::get_instance();
@@ -828,6 +831,7 @@ bool ScreenCamera::on_exit(const std::string &to_state, const std::string &actio
     BROOKESIA_LOGI("Exiting '%1%' to '%2%' with action '%3%'", get_name(), to_state, action);
 
     s_is_active = false;
+    orbital_ring_.stop_spin();
     s_preview_generation.fetch_add(1, std::memory_order_relaxed);
     stop_recording_if_active();
     if (s_frame_timer != nullptr) {

@@ -91,6 +91,9 @@ void ScreenMinusOne::build_ui()
     lv_obj_set_size(panel_, round_ui::kScreenSize, round_ui::kScreenSize);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
+    /* Signature Watch OS v4.0 rotating perimeter orbital ring */
+    orbital_ring_.attach(panel_, 344, 3);
+
     scroll_ = lv_obj_create(panel_);
     lv_obj_remove_style_all(scroll_);
     lv_obj_set_size(scroll_, 360, 360);
@@ -234,10 +237,17 @@ void ScreenMinusOne::build_ui()
         }, LV_EVENT_SHORT_CLICKED, nullptr);
         deck_cards_[0] = c;
 
-        music_disc_ = watch_ui::create_solid_icon_disc(
-            c, 34, watch_ui::theme().accent_alt, watch_ui::theme().accent_alt_fg,
-            WI_MUSIC, &font_icons, &music_disc_ico_);
-        lv_obj_set_pos(music_disc_, 16, 12);
+        /* Solid circular badge hosting live 3-bar KineticEq animation */
+        music_disc_ = lv_obj_create(c);
+        lv_obj_remove_style_all(music_disc_);
+        lv_obj_set_size(music_disc_, 36, 36);
+        lv_obj_set_style_radius(music_disc_, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(music_disc_, LV_OPA_COVER, 0);
+        lv_obj_set_pos(music_disc_, 16, 11);
+        lv_obj_remove_flag(music_disc_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(music_disc_, LV_OBJ_FLAG_SCROLLABLE);
+        music_eq_.create(music_disc_, 3, 4, 3, 18);
+        if (music_eq_.wrap) lv_obj_center(music_eq_.wrap);
 
         music_title_label_ = lv_label_create(c);
         lv_obj_set_style_text_font(music_title_label_, &font_ui_20, 0);
@@ -310,6 +320,8 @@ void ScreenMinusOne::apply_theme_styles()
     const auto &t = watch_ui::theme();
 
     watch_ui::apply_screen_bg(panel_);
+    orbital_ring_.restyle();
+    music_eq_.restyle();
     watch_ui::restyle_top_pill(date_pill_, date_label_, false);
 
     if (weather_hero_) {
@@ -331,13 +343,10 @@ void ScreenMinusOne::apply_theme_styles()
         if (!deck_cards_[i]) continue;
         watch_ui::apply_theme_card(deck_cards_[i], i == 0);
         watch_ui::apply_theme_press(deck_cards_[i]);
-        /* Subtle 1px rim separates stacked cards cleanly without neon look */
-        lv_obj_set_style_border_width(deck_cards_[i], 1, 0);
-        lv_obj_set_style_border_color(deck_cards_[i], watch_ui::lv_col(t.rim), 0);
     }
 
     if (music_disc_) {
-        lv_obj_set_style_bg_color(music_disc_, watch_ui::lv_col(t.accent_alt), 0);
+        lv_obj_set_style_bg_color(music_disc_, watch_ui::lv_col(t.surface), 0);
     }
     if (music_disc_ico_) {
         lv_obj_set_style_text_color(music_disc_ico_, watch_ui::lv_col(t.accent_alt_fg), 0);
@@ -415,6 +424,8 @@ void ScreenMinusOne::layout_stacked_deck(bool force_z)
 
 void ScreenMinusOne::destroy_ui()
 {
+    orbital_ring_.destroy();
+    music_eq_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -487,6 +498,9 @@ void ScreenMinusOne::refresh_widgets()
     if (music_play_label_) {
         const bool playing = (msnap.state == media::PlayStatus::Playing || msnap.state == media::PlayStatus::Buffering);
         lv_label_set_text(music_play_label_, playing ? WI_PAUSE : WI_PLAY);
+        if (is_active_.load(std::memory_order_acquire)) {
+            music_eq_.set_playing(playing);
+        }
     }
 
     /* Card 1: Alarm — strictly "暂无闹钟" when none set */
@@ -648,6 +662,7 @@ bool ScreenMinusOne::on_enter(const std::string &from_state, const std::string &
     watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Horizontal, init_x);
 
     lv_screen_load(root_);
+    orbital_ring_.start_spin(false);
 
     if (!refresh_timer_) {
         refresh_timer_ = lv_timer_create([](lv_timer_t *t) {
@@ -700,6 +715,8 @@ bool ScreenMinusOne::on_enter(const std::string &from_state, const std::string &
 bool ScreenMinusOne::on_exit(const std::string &to_state, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
+    orbital_ring_.stop_spin();
+    music_eq_.stop();
     if (scroll_) {
         saved_scroll_y_ = lv_obj_get_scroll_y(scroll_);
     }

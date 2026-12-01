@@ -5,7 +5,7 @@
 **基于 ESP32-S31 的 1.85 寸 360×360 圆屏 AI 语音伴侣开源固件与云端协同平台**
 
 [![Chip](https://img.shields.io/badge/Chip-ESP32--S31-E7352C?style=flat-square&logo=espressif&logoColor=white)](https://www.espressif.com/)
-[![Version](https://img.shields.io/badge/Watch%20OS-v3.2.3-0071E3?style=flat-square)](https://xiaozhi.yqreal.top)
+[![Version](https://img.shields.io/badge/Watch%20OS-v4.0.0-0071E3?style=flat-square)](https://xiaozhi.yqreal.top)
 [![Display](https://img.shields.io/badge/Display-360%C3%97360%20Round%20Touch-21C65A?style=flat-square)](#-硬件规格与分区布局)
 [![Cloud](https://img.shields.io/badge/Cloud%20Console-xiaozhi.yqreal.top-0D9488?style=flat-square)](https://xiaozhi.yqreal.top)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-FF5500?style=flat-square)](LICENSE)
@@ -18,7 +18,7 @@
 
 ## ✨ 界面与主题展示
 
-> 本项目内置 1:1 像素级 HTML 圆屏交互模拟器（[`docs/ui_simulator.html`](docs/ui_simulator.html)），浏览器双击即可直接体验全套页面、手势跟手过渡与三套主题切换；你也可以访问官网 👉 **[https://xiaozhi.yqreal.top](https://xiaozhi.yqreal.top)** 体验动态交互预览。
+> 本项目内置 1:1 像素级 HTML 圆屏交互模拟器（新版 v4.0 星环动效模拟器 [`docs/ui_simulator_v4.html`](docs/ui_simulator_v4.html) / 经典版 [`docs/ui_simulator.html`](docs/ui_simulator.html)），浏览器双击即可直接体验全套页面、手势跟手过渡与三套主题切换；你也可以访问官网 👉 **[https://xiaozhi.yqreal.top](https://xiaozhi.yqreal.top)** 体验动态交互预览。
 
 ### 1. 三套可热切换视觉主题
 
@@ -32,14 +32,16 @@
 
 ---
 
-## 🚀 核心功能亮点（v3.2.3）
+## 🚀 核心功能亮点（v4.0.0 · Orbital Kinetic）
 
-- **零花屏定制开机动画**：上电先向屏幕刷入纯黑画面再开启背光（Recovery OTA 升级器同样全程熄屏静默刷新），彻底告别启动花屏，随后流畅呈现双轨光环、猫耳徽章与 **`ESP32-S31 VoCat / by guok0324`** 品牌动画。
-- **三套圆屏原生主题**：`玄黑精密表盘` / `星夜萌宠拟物` / `瑞士极简几何`，支持圆盘跟手拖拽过渡、底层表情视差及电容触控防误触拦截。
-- **语音对话与灵动表情**：支持离线唤醒词「你好小智」与语音对话，待机时呈现灵动眨眼互动表情。
+- **全局星环光轨与无框实心美学**：全面去除空心描边方框，全套界面采用高对比无边框实心卡片、主色实心高亮卡与旋转外圈星环光轨（在控制中心实时映射电量弧、在计时器与 OTA 下载页实时映射进度环）。
+- **零花屏定制开机动画**：上电先向屏幕刷入纯黑画面再开启背光（Recovery OTA 升级器同样全程熄屏静默刷新），彻底告别启动花屏，随后流畅呈现双轨旋转光环、实心猫耳徽章与 **`ESP32-S31 VoCat / by guok0324`** 品牌动画。
+- **三套圆屏原生主题**：`玄黑精密表盘` / `星夜萌宠拟物` / `瑞士极简几何`，支持圆盘跟手拖拽过渡、底层表情视差及进场防抖修复（音乐/子应用滑入顺滑无抖动）。
+- **星环动效音乐与左滑扩展页**：主界面聚焦 5 柱动态音频频谱、细长进度条与底部上一曲/播放/下一曲播控；左滑直达 **音量 / 搜歌 / 歌单** 三合一扩展页，当前播放曲目以实心主色卡片醒目高亮。
+- **极简星环天气 & 经典负一屏**：天气首页升级超大温度字号、5 柱动态温差胶囊与 4 页彩云 v2.6 预报（支持左滑翻页）；负一屏保留经典堆叠布局并加入旋转星环光轨与 3 柱动态频谱卡。
+- **语音对话与灵动原版表情**：保留原版 360×360 灵动眨眼互动表情，支持离线唤醒词「你好小智」与流畅语音对话。
 - **统一照片与录像相册 + 主人专属云端监控**：支持本地拍照录像归档、缩放与回放；设备主人登录云端控制台后，可随时开启**远程实时视频监控**与一键抓拍（仅设备绑定主人可查看，退出自动关闭摄像头）。
-- **彩云天气 & 双源音乐播控**：右滑负一屏即可查看彩云实况与多天预报；支持 MicroSD 本地音乐与在线搜歌点播（`jkapi.com`），下拉通知中心常驻播控条。
-- **手机级无线 OTA 升级**：手表内置「设置 → 系统更新」独立页面，清晰展示新版本号、包体大小（MB）与可滚动更新内容；支持退出页面后台静默下载、校验完成后全局弹窗询问重启，并在升级完成后自动清理 SD 卡安装包。
+- **手机级无线 OTA 升级**：手表内置「设置 → 系统更新」独立页面，采用实心版本主卡展示新版本号、包体大小（MB）与可滚动更新内容，外圈星环实时显示下载进度；支持退出页面后台静默下载、校验完成后全局弹窗询问重启，并在升级完成后自动清理 SD 卡安装包。
 
 ---
 
@@ -123,7 +125,8 @@
 | **表情首页（Emote）** | `↑` 上滑 | 拉出 **控制中心**（电量环 / Wi-Fi / 蓝牙 / 静音 / 天气 / 设置 / 亮度音量） |
 | **表情首页（Emote）** | `↓` 下滑 | 拉出 **通知中心**（音乐进度控制卡 + 实时通知列表） |
 | **表情首页（Emote）** | `→` 右滑 | 进入 **负一屏**（彩云天气头卡 + 闹钟/音乐/系统三层堆叠卡片） |
-| **表情首页（Emote）** | `←` 左滑 | 进入 **应用桌面**（对话 / 相机 / 相册 / 音乐 / 闹钟 / 天气 / 计时 / 2048 / 设置 / 关于） |
+| **表情首页（Emote）** | `←` 左滑 | 进入 **应用桌面**（保留经典滚轮胶囊布局 + 旋转星环光轨） |
+| **音乐 / 天气页** | `←` 左滑 | 音乐页切入 **音量/搜歌/实心歌单扩展页**；天气页循环切换 4 页预报 |
 | **子应用页面** | `→` 左边缘右滑 | 平滑返回上级页面（应用桌面或表情首页） |
 
 ---
@@ -218,12 +221,12 @@ cd ../ota_loader && idf.py build
 
 # 4. 打包 app.bin 与完整出厂合并包 full.bin
 cd ../../../..
-python tools/build_release_bins.py 3.2.3
+python tools/build_release_bins.py 4.0.0
 
 # 5. 使用 esptool 烧录完整出厂包（全新主板）或仅更新主程序（保留 NVS 配置）
-esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash --compress 0x0 release/vocat-s31-v3.2.3-full.bin
+esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash --compress 0x0 release/vocat-s31-v4.0.0-full.bin
 # 仅更新主程序：
-# esptool --chip esp32s31 -p COM20 -b 460800 write-flash 0x70000 release/vocat-s31-v3.2.3-app.bin
+# esptool --chip esp32s31 -p COM20 -b 460800 write-flash 0x70000 release/vocat-s31-v4.0.0-app.bin
 ```
 
 ---

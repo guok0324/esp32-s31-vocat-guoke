@@ -147,15 +147,15 @@ void ScreenAlbum::build_ui()
         if (self) self->resume_thumbnail_decoding();
     }, LV_EVENT_SCROLL_END, this);
 
-    grid_pill_ = watch_ui::create_top_pill(grid_scroll_, "相册", 18, 152, &grid_pill_lbl_, false);
+    grid_pill_ = watch_ui::create_top_pill(grid_scroll_, "相册", 26, 152, &grid_pill_lbl_, false);
 
-    /* Filter chips row: 全部 / 照片 / 录像 (strictly inside y=54..86, W=204 <= W_safe(54)=234) */
+    /* Filter chips row: 全部 / 照片 / 录像 (solid rounded pills, ZERO border) */
     static constexpr const char *kFilterLabels[3] = {"全部", "照片", "录像"};
     for (int i = 0; i < 3; ++i) {
         lv_obj_t *b = lv_obj_create(grid_scroll_);
         lv_obj_remove_style_all(b);
         lv_obj_set_size(b, 62, 30);
-        lv_obj_set_pos(b, 79 + i * 70, 54);
+        lv_obj_set_pos(b, 79 + i * 70, 62);
         lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_ext_click_area(b, 6);
         lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
@@ -186,7 +186,7 @@ void ScreenAlbum::build_ui()
     grid_box_ = lv_obj_create(grid_scroll_);
     lv_obj_remove_style_all(grid_box_);
     lv_obj_set_size(grid_box_, 248, LV_SIZE_CONTENT);
-    lv_obj_set_pos(grid_box_, (kScreenSize - 248) / 2, 94);
+    lv_obj_set_pos(grid_box_, (kScreenSize - 248) / 2, 100);
     lv_obj_set_flex_flow(grid_box_, LV_FLEX_FLOW_ROW_WRAP);
     lv_obj_set_style_pad_column(grid_box_, 12, 0);
     lv_obj_set_style_pad_row(grid_box_, 12, 0);
@@ -197,6 +197,9 @@ void ScreenAlbum::build_ui()
     lv_label_set_text(grid_empty_lbl_, "正在读取相册...");
     lv_obj_center(grid_empty_lbl_);
     lv_obj_add_flag(grid_empty_lbl_, LV_OBJ_FLAG_HIDDEN);
+
+    /* Signature Watch OS v4.0 rotating orbital ring on gallery view */
+    orbital_ring_.attach(grid_view_, 344, 3);
 
     /* ======================= VIEW 2/3: FULL-SCREEN PHOTO ZOOM & VIDEO PLAYER ======================= */
     viewer_view_ = lv_obj_create(root_);
@@ -434,6 +437,7 @@ void ScreenAlbum::apply_theme_styles()
     const auto &t = watch_ui::theme();
     watch_ui::apply_screen_bg(root_);
     watch_ui::apply_screen_bg(grid_view_);
+    orbital_ring_.restyle();
     watch_ui::restyle_top_pill(grid_pill_, grid_pill_lbl_, false);
     if (grid_empty_lbl_) {
         lv_obj_set_style_text_color(grid_empty_lbl_, watch_ui::lv_col(t.text_sub), 0);
@@ -442,9 +446,7 @@ void ScreenAlbum::apply_theme_styles()
         lv_obj_set_style_bg_color(vid_bar_, watch_ui::lv_col(t.accent), LV_PART_INDICATOR);
     }
     if (del_modal_card_) {
-        watch_ui::apply_theme_card(del_modal_card_, true);
-        lv_obj_set_style_border_width(del_modal_card_, 1, 0);
-        lv_obj_set_style_border_color(del_modal_card_, watch_ui::lv_col(t.rim), 0);
+        watch_ui::apply_theme_card(del_modal_card_, true, 22);
     }
     if (del_modal_title_) lv_obj_set_style_text_color(del_modal_title_, watch_ui::lv_col(t.text), 0);
     if (del_modal_sub_) lv_obj_set_style_text_color(del_modal_sub_, watch_ui::lv_col(t.text_sub), 0);
@@ -478,6 +480,7 @@ void ScreenAlbum::update_filter_buttons()
 
 void ScreenAlbum::destroy_ui()
 {
+    orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -1201,6 +1204,7 @@ bool ScreenAlbum::on_enter(const std::string &from_state, const std::string &act
     saved_grid_scroll_y_ = 0;
     show_grid_view();
     lv_screen_load(root_);
+    orbital_ring_.start_spin(false);
 
     BROOKESIA_CHECK_FALSE_RETURN(
         Display::get_instance().set_active_source_role(Display::DrawSource::Lvgl), false,
@@ -1217,6 +1221,7 @@ bool ScreenAlbum::on_exit(const std::string &to_state, const std::string &action
     BROOKESIA_LOGI("Exiting '%1%' to '%2%' with action '%3%'", get_name(), to_state, action);
 
     is_active_.store(false, std::memory_order_release);
+    orbital_ring_.stop_spin();
     ++*decode_request_;
     stop_video_playback();
     close_delete_modal();

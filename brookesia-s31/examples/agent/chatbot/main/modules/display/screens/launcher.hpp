@@ -10,6 +10,7 @@
 
 #include "lvgl.h"
 #include "brookesia/lib_utils/state_base.hpp"
+#include "modules/display/ui/ui_widgets.hpp"
 #include "common.hpp"
 
 class ScreenLauncher : public esp_brookesia::lib_utils::StateBase {
@@ -38,6 +39,7 @@ private:
     lv_obj_t *bg_emote_img_ = nullptr;
     lv_image_dsc_t bg_emote_dsc_{};
     lv_obj_t *panel_ = nullptr;
+    watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *menu_ = nullptr;
     lv_obj_t *top_bar_{nullptr};
     lv_obj_t *time_label_ = nullptr;

@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "brookesia/lib_utils/state_base.hpp"
+#include "modules/display/ui/ui_widgets.hpp"
 #include "common.hpp"
 
 class ScreenCamera : public esp_brookesia::lib_utils::StateBase {
@@ -34,6 +35,7 @@ private:
 
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
+    watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *image_ = nullptr;
     lv_obj_t *title_ = nullptr;
     lv_obj_t *status_ = nullptr;

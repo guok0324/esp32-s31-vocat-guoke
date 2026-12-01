@@ -47,6 +47,7 @@ using BtSpeakerHelper = service::helper::BtSpeaker;
 
 extern lv_font_t font_ui_14;
 extern lv_font_t font_ui_20;
+extern lv_font_t font_ui_28;
 extern lv_font_t font_icons;
 extern lv_font_t font_icons_28;
 extern void ai_agents_set_local_music_status(bool playing, bool paused, const std::string &title, const std::string &url);
@@ -171,6 +172,10 @@ ScreenMusic::ScreenMusic()
     init_screen_ = lv_screen_active();
     build_ui();
 
+    theme_listener_ = watch_ui::add_theme_listener([this]() {
+        apply_theme_styles();
+    });
+
     if (AudioPlaybackHelper::is_available()) {
         play_state_conn_ = AudioPlaybackHelper::subscribe_event(
             AudioPlaybackHelper::EventId::PlayStateChanged,
@@ -238,6 +243,8 @@ ScreenMusic::ScreenMusic()
 
 ScreenMusic::~ScreenMusic()
 {
+    watch_ui::remove_theme_listener(theme_listener_);
+    theme_listener_ = 0;
     ++*track_scan_request_;
     play_state_conn_.disconnect();
     vol_conn_.disconnect();
@@ -265,10 +272,25 @@ void ScreenMusic::handle_back()
     }
     if (view_ == View::KeyboardFallback) {
         set_view(View::HandwritingSearch);
-    } else if (view_ == View::SearchResult) {
-        set_view(View::Player);
+    } else if (view_ == View::HandwritingSearch || view_ == View::SearchResult) {
+        set_view(View::Extension);
+        set_ext_tab(ExtTab::Search);
     } else if (view_ != View::Player) {
         set_view(View::Player);
+        if (player_view_) watch_ui::slide_in_x(player_view_, -24, 140);
+    }
+}
+
+void ScreenMusic::handle_swipe_left()
+{
+    if (vol_popup_open_) {
+        set_vol_popup(false);
+        return;
+    }
+    if (view_ == View::Player) {
+        scan_tracks();
+        set_view(View::Extension);
+        if (ext_view_) watch_ui::slide_in_x(ext_view_, 28, 140);
     }
 }
 
@@ -277,8 +299,7 @@ void ScreenMusic::build_ui()
     root_ = lv_obj_create(nullptr);
     lv_obj_remove_style_all(root_);
     lv_obj_set_size(root_, round_ui::kScreenSize, round_ui::kScreenSize);
-    lv_obj_set_style_bg_color(root_, col(kBg), 0);
-    lv_obj_set_style_bg_opa(root_, LV_OPA_COVER, 0);
+    watch_ui::apply_screen_bg(root_);
     lv_obj_remove_flag(root_, LV_OBJ_FLAG_SCROLLABLE);
 
     panel_ = lv_obj_create(root_);
@@ -287,16 +308,18 @@ void ScreenMusic::build_ui()
     lv_obj_set_style_bg_opa(panel_, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
+    /* Signature Watch OS v4.0 rotating perimeter orbital ring */
+    orbital_ring_.attach(panel_, 344, 3);
+
     build_player_view();
+    build_ext_view();
     build_handwriting_view();
     build_result_view();
     build_keyboard_view();
     build_local_list_view();
 
-    /* Top-right persistent download progress badge (inscribed cleanly inside circular arc:
-       x=214..284, y=54..78 -> max corner radius hypot(104,126)=163 <= 166).
-       Mounted on panel_ so live progress stays visible across Player / Playlist / Result! */
-    dl_badge_ = make_btn(panel_, 214, 54, 70, 24, "", kBlue, kWhite, &font_ui_14, [](lv_event_t *e) {
+    /* Top-right persistent download progress badge */
+    dl_badge_ = make_btn(panel_, 214, 54, 70, 24, "", watch_ui::theme().accent, watch_ui::theme().accent_fg, &font_ui_14, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e));
         if (!self) return;
@@ -314,41 +337,43 @@ void ScreenMusic::build_ui()
     lv_obj_add_flag(dl_badge_, LV_OBJ_FLAG_HIDDEN);
 
     build_vol_overlay();
+    apply_theme_styles();
     set_view(View::Player);
 }
 
 void ScreenMusic::build_player_view()
 {
+    const auto &t = watch_ui::theme();
     player_view_ = lv_obj_create(panel_);
     lv_obj_remove_style_all(player_view_);
     lv_obj_set_size(player_view_, 360, 360);
     lv_obj_remove_flag(player_view_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Minimalist header: subtle "音乐" title when BT disconnected; compact [本机 | 蓝牙] pill ONLY when BT connected */
+    /* Top minimalist pill (clean source or solid [本机 | 蓝牙] switcher when BT connected) */
     hdr_title_ = lv_label_create(player_view_);
     lv_obj_set_style_text_font(hdr_title_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(hdr_title_, col(kSub), 0);
+    lv_obj_set_style_text_color(hdr_title_, col(t.text_sub), 0);
     lv_label_set_text(hdr_title_, "音乐");
-    lv_obj_align(hdr_title_, LV_ALIGN_TOP_MID, 0, 28);
+    lv_obj_align(hdr_title_, LV_ALIGN_TOP_MID, 0, 32);
 
     seg_wrap_ = lv_obj_create(player_view_);
-    watch_ui::style_card(seg_wrap_, kSurface, 15, 0);
+    watch_ui::style_card(seg_wrap_, t.surface, 15, 0);
     lv_obj_set_size(seg_wrap_, LV_SIZE_CONTENT, 30);
     lv_obj_set_style_pad_hor(seg_wrap_, 3, 0);
     lv_obj_set_style_pad_ver(seg_wrap_, 3, 0);
     lv_obj_set_style_pad_column(seg_wrap_, 3, 0);
     lv_obj_set_flex_flow(seg_wrap_, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(seg_wrap_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_align(seg_wrap_, LV_ALIGN_TOP_MID, 0, 22);
+    lv_obj_align(seg_wrap_, LV_ALIGN_TOP_MID, 0, 26);
 
     auto make_tab = [&](const char *txt) -> lv_obj_t * {
         lv_obj_t *b = lv_obj_create(seg_wrap_);
-        watch_ui::style_card(b, kSurface, 12, 0);
+        watch_ui::style_card(b, t.surface, 12, 0);
         lv_obj_set_size(b, 58, 24);
         lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_t *l = lv_label_create(b);
         lv_obj_set_style_text_font(l, &font_ui_14, 0);
-        lv_obj_set_style_text_color(l, col(kText), 0);
+        lv_obj_set_style_text_color(l, col(t.text), 0);
         lv_label_set_text(l, txt);
         lv_obj_center(l);
         lv_obj_add_event_cb(b, [](lv_event_t *e) {
@@ -366,43 +391,39 @@ void ScreenMusic::build_player_view()
     tab_bt_ = make_tab("蓝牙");
     lv_obj_add_flag(seg_wrap_, LV_OBJ_FLAG_HIDDEN);
 
-    /* Center Typography: ONLY Song Title + Artist (clean, airy, zero clutter) */
+    /* Song Title & Artist */
     title_label_ = lv_label_create(player_view_);
     lv_obj_set_style_text_font(title_label_, &font_ui_20, 0);
-    lv_obj_set_style_text_color(title_label_, col(kWhite), 0);
-    lv_obj_set_width(title_label_, 276);
+    lv_obj_set_style_text_color(title_label_, col(t.text), 0);
+    lv_obj_set_width(title_label_, 236);
     lv_label_set_long_mode(title_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(title_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(title_label_, "音乐");
-    lv_obj_align(title_label_, LV_ALIGN_TOP_MID, 0, 92);
+    lv_obj_align(title_label_, LV_ALIGN_TOP_MID, 0, 62);
 
     artist_label_ = lv_label_create(player_view_);
     lv_obj_set_style_text_font(artist_label_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(artist_label_, col(kSub), 0);
-    lv_obj_set_width(artist_label_, 248);
+    lv_obj_set_style_text_color(artist_label_, col(t.text_sub), 0);
+    lv_obj_set_width(artist_label_, 226);
     lv_label_set_long_mode(artist_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(artist_label_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(artist_label_, "点击下方搜歌或选歌");
-    lv_obj_align(artist_label_, LV_ALIGN_TOP_MID, 0, 124);
+    lv_label_set_text(artist_label_, "左滑调节音量 · 搜歌 · 歌单");
+    lv_obj_align(artist_label_, LV_ALIGN_TOP_MID, 0, 90);
 
-    /* Sleek interactive seekable progress slider (draggable in Watch mode, read-only in BT mode) */
+    /* Signature 5-Bar Solid Kinetic Equalizer */
+    eq_.create(player_view_, 5, 12, 9, 52);
+    if (eq_.wrap) {
+        lv_obj_align(eq_.wrap, LV_ALIGN_TOP_MID, 0, 118);
+    }
+
+    /* Slim seekable capsule progress slider */
     progress_bar_ = lv_slider_create(player_view_);
-    lv_obj_set_size(progress_bar_, 236, 6);
-    lv_obj_align(progress_bar_, LV_ALIGN_TOP_MID, 0, 159);
+    lv_obj_set_size(progress_bar_, 216, 7);
+    lv_obj_align(progress_bar_, LV_ALIGN_TOP_MID, 0, 186);
     lv_slider_set_range(progress_bar_, 0, 1000);
     lv_slider_set_value(progress_bar_, 0, LV_ANIM_OFF);
     lv_obj_set_ext_click_area(progress_bar_, 16);
-    lv_obj_set_style_bg_color(progress_bar_, col(kSurfHi), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(progress_bar_, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(progress_bar_, 3, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(progress_bar_, col(kWhite), LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(progress_bar_, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(progress_bar_, 3, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(progress_bar_, col(kWhite), LV_PART_KNOB);
-    lv_obj_set_style_bg_opa(progress_bar_, LV_OPA_COVER, LV_PART_KNOB);
-    lv_obj_set_style_radius(progress_bar_, LV_RADIUS_CIRCLE, LV_PART_KNOB);
-    lv_obj_set_style_pad_all(progress_bar_, 4, LV_PART_KNOB);
-    lv_obj_set_style_pad_all(progress_bar_, 6, static_cast<lv_style_selector_t>(LV_PART_KNOB) | LV_STATE_PRESSED);
+    watch_ui::style_seek_slider(progress_bar_, t.accent);
 
     lv_obj_add_event_cb(progress_bar_, [](lv_event_t *e) {
         auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e));
@@ -442,56 +463,350 @@ void ScreenMusic::build_player_view()
 
     elapsed_label_ = lv_label_create(player_view_);
     lv_obj_set_style_text_font(elapsed_label_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(elapsed_label_, col(kSub), 0);
+    lv_obj_set_style_text_color(elapsed_label_, col(t.text_sub), 0);
     lv_label_set_text(elapsed_label_, "00:00");
-    lv_obj_set_pos(elapsed_label_, 62, 170);
+    lv_obj_set_pos(elapsed_label_, 72, 198);
 
     duration_label_ = lv_label_create(player_view_);
     lv_obj_set_style_text_font(duration_label_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(duration_label_, col(kSub), 0);
+    lv_obj_set_style_text_color(duration_label_, col(t.text_sub), 0);
     lv_label_set_text(duration_label_, "--:--");
-    lv_obj_align(duration_label_, LV_ALIGN_TOP_RIGHT, -62, 170);
+    lv_obj_align(duration_label_, LV_ALIGN_TOP_RIGHT, -72, 198);
 
-    /* Transport row: Prev | White Circle Play/Pause | Next */
-    make_btn(player_view_, 76, 208, 48, 48, WI_PREV, kSurface, kText, &font_icons, [](lv_event_t *e) {
+    /* Clean Bottom Transport Row: Prev | Solid Accent Play/Pause | Next */
+    prev_btn_ = make_btn(player_view_, 78, 240, 48, 48, WI_PREV, t.surface, t.text, &font_icons, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->step_track(-1);
     }, this);
 
-    play_btn_ = make_btn(player_view_, 148, 200, 64, 64, WI_PLAY, kWhite, kDarkInk, &font_icons_28, [](lv_event_t *e) {
+    play_btn_ = make_btn(player_view_, 150, 234, 60, 60, WI_PLAY, t.accent, t.accent_fg, &font_icons_28, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->toggle_play_pause();
     }, this, &play_btn_label_);
 
-    make_btn(player_view_, 236, 208, 48, 48, WI_NEXT, kSurface, kText, &font_icons, [](lv_event_t *e) {
+    next_btn_ = make_btn(player_view_, 234, 240, 48, 48, WI_NEXT, t.surface, t.text, &font_icons, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->step_track(1);
     }, this);
 
-    /* Bottom spacious unified bar (y=282..318): Volume Popup | 搜歌 | 歌单 */
-    make_btn(player_view_, 78, 282, 46, 36, WI_SOUND, kSurface, kText, &font_icons, [](lv_event_t *e) {
+    /* Subtle right-edge solid swipe cue (tap or swipe left -> Volume / Search / Playlist) */
+    swipe_cue_ = make_btn(player_view_, 316, 156, 20, 48, WI_CHEV_R, t.surface, t.text_sub, &font_icons, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
-        if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->set_vol_popup(true);
-    }, this, &vol_btn_label_);
+        if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->handle_swipe_left();
+    }, this);
+    lv_obj_set_style_radius(swipe_cue_, 10, 0);
+    lv_obj_set_ext_click_area(swipe_cue_, 10);
 
-    act1_btn_ = make_btn(player_view_, 132, 282, 72, 36, "搜歌", kSurface, kText, &font_ui_14, [](lv_event_t *e) {
+    /* Bottom 2-page indicator dots (active solid capsule + subtle dot) */
+    player_dot0_ = lv_obj_create(player_view_);
+    lv_obj_remove_style_all(player_dot0_);
+    lv_obj_set_size(player_dot0_, 18, 6);
+    lv_obj_set_style_radius(player_dot0_, 3, 0);
+    lv_obj_set_style_bg_color(player_dot0_, col(t.accent), 0);
+    lv_obj_set_style_bg_opa(player_dot0_, LV_OPA_COVER, 0);
+    lv_obj_set_pos(player_dot0_, 165, 316);
+
+    player_dot1_ = lv_obj_create(player_view_);
+    lv_obj_remove_style_all(player_dot1_);
+    lv_obj_set_size(player_dot1_, 6, 6);
+    lv_obj_set_style_radius(player_dot1_, 3, 0);
+    lv_obj_set_style_bg_color(player_dot1_, col(t.rim), 0);
+    lv_obj_set_style_bg_opa(player_dot1_, LV_OPA_COVER, 0);
+    lv_obj_set_pos(player_dot1_, 189, 316);
+}
+
+void ScreenMusic::build_ext_view()
+{
+    const auto &t = watch_ui::theme();
+    ext_view_ = lv_obj_create(panel_);
+    lv_obj_remove_style_all(ext_view_);
+    lv_obj_set_size(ext_view_, 360, 360);
+    lv_obj_remove_flag(ext_view_, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Top 3-Segment Solid Pill Switcher: 音量 | 搜歌 | 歌单 (ZERO border) */
+    ext_seg_ = lv_obj_create(ext_view_);
+    watch_ui::style_card(ext_seg_, t.surface, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_size(ext_seg_, 210, 34);
+    lv_obj_align(ext_seg_, LV_ALIGN_TOP_MID, 0, 34);
+    lv_obj_set_style_pad_all(ext_seg_, 3, 0);
+    lv_obj_set_style_pad_column(ext_seg_, 3, 0);
+    lv_obj_set_flex_flow(ext_seg_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(ext_seg_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    static constexpr const char *kTabNames[3] = {"音量", "搜歌", "歌单"};
+    for (int i = 0; i < 3; ++i) {
+        lv_obj_t *b = lv_obj_create(ext_seg_);
+        watch_ui::style_card(b, t.surface, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_size(b, 66, 28);
+        lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_user_data(b, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+        lv_obj_t *l = lv_label_create(b);
+        lv_obj_set_style_text_font(l, &font_ui_14, 0);
+        lv_label_set_text(l, kTabNames[i]);
+        lv_obj_center(l);
+        lv_obj_add_event_cb(b, [](lv_event_t *e) {
+            if (!Display::get_instance().is_click_allowed()) return;
+            auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e));
+            auto *btn = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+            if (!self || !btn) return;
+            const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(btn)));
+            self->set_ext_tab(static_cast<ExtTab>(std::clamp(idx, 0, 2)));
+        }, LV_EVENT_SHORT_CLICKED, this);
+        ext_tab_btns_[i] = b;
+    }
+
+    /* -------- Pane 0: Volume Control -------- */
+    lv_obj_t *p_vol = lv_obj_create(ext_view_);
+    lv_obj_remove_style_all(p_vol);
+    lv_obj_set_size(p_vol, 250, 224);
+    lv_obj_align(p_vol, LV_ALIGN_TOP_MID, 0, 78);
+    lv_obj_remove_flag(p_vol, LV_OBJ_FLAG_SCROLLABLE);
+    ext_panes_[0] = p_vol;
+
+    ext_vol_pct_ = lv_label_create(p_vol);
+    lv_obj_set_style_text_font(ext_vol_pct_, &font_ui_28, 0);
+    lv_obj_set_style_text_color(ext_vol_pct_, col(t.accent), 0);
+    lv_label_set_text(ext_vol_pct_, "60%");
+    lv_obj_align(ext_vol_pct_, LV_ALIGN_TOP_MID, 0, 18);
+
+    ext_vol_slider_ = lv_slider_create(p_vol);
+    lv_obj_set_size(ext_vol_slider_, 224, 38);
+    lv_obj_align(ext_vol_slider_, LV_ALIGN_TOP_MID, 0, 70);
+    lv_slider_set_range(ext_vol_slider_, 0, 100);
+    lv_slider_set_value(ext_vol_slider_, volume_, LV_ANIM_OFF);
+    lv_obj_set_ext_click_area(ext_vol_slider_, 12);
+    watch_ui::style_capsule_slider(ext_vol_slider_, t.accent);
+    lv_obj_add_event_cb(ext_vol_slider_, [](lv_event_t *e) {
+        const auto code = lv_event_get_code(e);
+        const bool finished = code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST;
+        if (code != LV_EVENT_VALUE_CHANGED && !finished) return;
+        auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e));
+        auto *sl = static_cast<lv_obj_t *>(lv_event_get_target(e));
+        if (self && sl) {
+            self->set_volume_direct(lv_slider_get_value(sl), finished);
+        }
+    }, LV_EVENT_ALL, this);
+
+    ext_vol_minus_ = make_btn(p_vol, 16, 130, 102, 42, "音量 -", t.surface, t.text, &font_ui_14, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e));
-        if (!self) return;
-        if (self->mode_ == Mode::Bluetooth) {
-            self->stop_playback();
-        } else {
+        if (self) {
+            self->set_volume_direct(std::max(0, self->volume_ - 10), true);
+            if (self->ext_vol_slider_) lv_slider_set_value(self->ext_vol_slider_, self->volume_, LV_ANIM_OFF);
+        }
+    }, this);
+
+    ext_vol_plus_ = make_btn(p_vol, 132, 130, 102, 42, "音量 +", t.accent, t.accent_fg, &font_ui_14, [](lv_event_t *e) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e));
+        if (self) {
+            self->set_volume_direct(std::min(100, self->volume_ + 10), true);
+            if (self->ext_vol_slider_) lv_slider_set_value(self->ext_vol_slider_, self->volume_, LV_ANIM_OFF);
+        }
+    }, this);
+
+    lv_obj_t *vhint = lv_label_create(p_vol);
+    lv_obj_set_style_text_font(vhint, &font_ui_14, 0);
+    lv_obj_set_style_text_color(vhint, col(t.text_sub), 0);
+    lv_label_set_text(vhint, "右滑返回音乐主屏");
+    lv_obj_align(vhint, LV_ALIGN_TOP_MID, 0, 188);
+
+    /* -------- Pane 1: Online Search (Handwriting + Keyboard + Hot Pills) -------- */
+    lv_obj_t *p_sch = lv_obj_create(ext_view_);
+    lv_obj_remove_style_all(p_sch);
+    lv_obj_set_size(p_sch, 244, 224);
+    lv_obj_align(p_sch, LV_ALIGN_TOP_MID, 0, 78);
+    lv_obj_set_flex_flow(p_sch, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(p_sch, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(p_sch, 10, 0);
+    lv_obj_remove_flag(p_sch, LV_OBJ_FLAG_SCROLLABLE);
+    ext_panes_[1] = p_sch;
+
+    /* Solid primary CTA row: 手写搜歌 + 键盘 */
+    lv_obj_t *sch_row = lv_obj_create(p_sch);
+    lv_obj_remove_style_all(sch_row);
+    lv_obj_set_size(sch_row, 236, 46);
+    lv_obj_set_flex_flow(sch_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(sch_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(sch_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *hw_go = make_btn(sch_row, 0, 0, 146, 44, "手写搜歌", t.accent, t.accent_fg, &font_ui_14, [](lv_event_t *e) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) {
             self->set_view(View::HandwritingSearch);
         }
-    }, this, &act1_label_);
+    }, this);
+    lv_obj_set_style_radius(hw_go, 22, 0);
 
-    act2_btn_ = make_btn(player_view_, 212, 282, 72, 36, "歌单", kSurface, kText, &font_ui_14, [](lv_event_t *e) {
+    lv_obj_t *kb_go = make_btn(sch_row, 0, 0, 80, 44, "键盘", t.surface, t.text, &font_ui_14, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
-        auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e));
-        if (!self) return;
-        self->scan_tracks();
-        self->set_view(View::LocalList);
-    }, this, &act2_label_);
+        if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) {
+            self->set_view(View::KeyboardFallback);
+        }
+    }, this);
+    lv_obj_set_style_radius(kb_go, 22, 0);
+
+    /* Quick keyword solid pills (2x2 clean grid) */
+    lv_obj_t *kw_grid = lv_obj_create(p_sch);
+    lv_obj_remove_style_all(kw_grid);
+    lv_obj_set_size(kw_grid, 236, 86);
+    lv_obj_set_flex_flow(kw_grid, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_flex_align(kw_grid, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(kw_grid, 8, 0);
+    lv_obj_set_style_pad_column(kw_grid, 8, 0);
+    lv_obj_remove_flag(kw_grid, LV_OBJ_FLAG_SCROLLABLE);
+
+    static constexpr const char *kQuickKws[4] = {"周杰伦", "晴天", "林俊杰", "轻音乐"};
+    for (int i = 0; i < 4; ++i) {
+        lv_obj_t *qb = make_btn(kw_grid, 0, 0, 110, 38, kQuickKws[i], t.surface, t.text, &font_ui_14, [](lv_event_t *e) {
+            if (!Display::get_instance().is_click_allowed()) return;
+            auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e));
+            auto *btn = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+            if (!self || !btn) return;
+            const char *kw = static_cast<const char *>(lv_obj_get_user_data(btn));
+            if (kw && kw[0]) {
+                self->search_query_ = kw;
+                self->start_online_search(kw);
+            }
+        }, this);
+        lv_obj_set_style_radius(qb, 19, 0);
+        lv_obj_set_user_data(qb, const_cast<char *>(kQuickKws[i]));
+    }
+
+    ext_search_res_btn_ = make_btn(p_sch, 0, 0, 236, 44, "查看上次搜索结果", t.surface_hi, t.text, &font_ui_14, [](lv_event_t *e) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) {
+            if (self->search_result_.valid) self->set_view(View::SearchResult);
+            else self->set_view(View::HandwritingSearch);
+        }
+    }, this, &ext_search_res_lbl_);
+    lv_obj_set_style_radius(ext_search_res_btn_, 16, 0);
+
+    /* -------- Pane 2: Playlist (SOLID accent card for currently playing!) -------- */
+    lv_obj_t *p_list = lv_obj_create(ext_view_);
+    lv_obj_remove_style_all(p_list);
+    lv_obj_set_size(p_list, 248, 224);
+    lv_obj_align(p_list, LV_ALIGN_TOP_MID, 0, 76);
+    lv_obj_remove_flag(p_list, LV_OBJ_FLAG_SCROLLABLE);
+    ext_panes_[2] = p_list;
+
+    local_count_label_ = lv_label_create(p_list);
+    lv_obj_set_style_text_font(local_count_label_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(local_count_label_, col(t.text_sub), 0);
+    lv_label_set_text(local_count_label_, "0 首曲目");
+    lv_obj_align(local_count_label_, LV_ALIGN_TOP_MID, 0, 0);
+
+    local_list_ = lv_obj_create(p_list);
+    lv_obj_remove_style_all(local_list_);
+    lv_obj_set_size(local_list_, 244, 200);
+    lv_obj_align(local_list_, LV_ALIGN_TOP_MID, 0, 22);
+    lv_obj_add_flag(local_list_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(local_list_, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(local_list_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_flex_flow(local_list_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(local_list_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(local_list_, 8, 0);
+    lv_obj_set_style_pad_bottom(local_list_, 28, 0);
+    lv_obj_add_event_cb(local_list_, [](lv_event_t *) {
+        Display::get_instance().notify_scroll_activity();
+    }, LV_EVENT_SCROLL, nullptr);
+
+    /* Bottom 2-page indicator dots (second dot active!) */
+    ext_dot0_ = lv_obj_create(ext_view_);
+    lv_obj_remove_style_all(ext_dot0_);
+    lv_obj_set_size(ext_dot0_, 6, 6);
+    lv_obj_set_style_radius(ext_dot0_, 3, 0);
+    lv_obj_set_style_bg_color(ext_dot0_, col(t.rim), 0);
+    lv_obj_set_style_bg_opa(ext_dot0_, LV_OPA_COVER, 0);
+    lv_obj_set_pos(ext_dot0_, 165, 316);
+
+    ext_dot1_ = lv_obj_create(ext_view_);
+    lv_obj_remove_style_all(ext_dot1_);
+    lv_obj_set_size(ext_dot1_, 18, 6);
+    lv_obj_set_style_radius(ext_dot1_, 3, 0);
+    lv_obj_set_style_bg_color(ext_dot1_, col(t.accent), 0);
+    lv_obj_set_style_bg_opa(ext_dot1_, LV_OPA_COVER, 0);
+    lv_obj_set_pos(ext_dot1_, 177, 316);
+
+    lv_obj_add_flag(ext_view_, LV_OBJ_FLAG_HIDDEN);
+    set_ext_tab(ExtTab::Playlist);
+}
+
+void ScreenMusic::set_ext_tab(ExtTab tab)
+{
+    ext_tab_ = tab;
+    const auto &t = watch_ui::theme();
+    for (int i = 0; i < 3; ++i) {
+        const bool on = (static_cast<int>(tab) == i);
+        if (ext_panes_[i]) {
+            if (on) lv_obj_remove_flag(ext_panes_[i], LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(ext_panes_[i], LV_OBJ_FLAG_HIDDEN);
+        }
+        if (ext_tab_btns_[i]) {
+            lv_obj_set_style_bg_color(ext_tab_btns_[i], col(on ? t.accent : t.surface), 0);
+            if (lv_obj_t *l = lv_obj_get_child(ext_tab_btns_[i], 0); l != nullptr) {
+                lv_obj_set_style_text_color(l, col(on ? t.accent_fg : t.text_sub), 0);
+            }
+        }
+    }
+    if (tab == ExtTab::Volume) {
+        if (ext_vol_slider_) lv_slider_set_value(ext_vol_slider_, volume_, LV_ANIM_OFF);
+        if (ext_vol_pct_) {
+            char vbuf[16];
+            snprintf(vbuf, sizeof(vbuf), "%d%%", volume_);
+            lv_label_set_text(ext_vol_pct_, vbuf);
+        }
+    } else if (tab == ExtTab::Playlist) {
+        rebuild_local_list();
+    } else if (tab == ExtTab::Search && ext_search_res_lbl_) {
+        if (search_result_.valid) {
+            const std::string clean = watch_ui::sanitize_text(search_result_.name, &font_ui_14);
+            std::string txt = "上次: " + (clean.empty() ? "结果" : clean);
+            lv_label_set_text(ext_search_res_lbl_, txt.c_str());
+        } else {
+            lv_label_set_text(ext_search_res_lbl_, "在线曲库 · jkapi");
+        }
+    }
+}
+
+void ScreenMusic::apply_theme_styles()
+{
+    if (!root_) return;
+    const auto &t = watch_ui::theme();
+    watch_ui::apply_screen_bg(root_);
+    orbital_ring_.restyle();
+    eq_.restyle();
+    if (hdr_title_) lv_obj_set_style_text_color(hdr_title_, col(t.text_sub), 0);
+    if (seg_wrap_) watch_ui::apply_theme_card(seg_wrap_, false, 15);
+    if (title_label_) lv_obj_set_style_text_color(title_label_, col(t.text), 0);
+    if (artist_label_) lv_obj_set_style_text_color(artist_label_, col(t.text_sub), 0);
+    if (progress_bar_) watch_ui::style_seek_slider(progress_bar_, t.accent);
+    if (elapsed_label_) lv_obj_set_style_text_color(elapsed_label_, col(t.text_sub), 0);
+    if (duration_label_) lv_obj_set_style_text_color(duration_label_, col(t.text_sub), 0);
+    if (prev_btn_) watch_ui::apply_circle_button(prev_btn_, t.surface, t.surface_press);
+    if (next_btn_) watch_ui::apply_circle_button(next_btn_, t.surface, t.surface_press);
+    if (play_btn_) watch_ui::apply_circle_button(play_btn_, t.accent, t.surface_press);
+    if (play_btn_label_) lv_obj_set_style_text_color(play_btn_label_, col(t.accent_fg), 0);
+    if (swipe_cue_) {
+        lv_obj_set_style_bg_color(swipe_cue_, col(t.surface), 0);
+        if (lv_obj_t *l = lv_obj_get_child(swipe_cue_, 0)) lv_obj_set_style_text_color(l, col(t.text_sub), 0);
+    }
+    if (player_dot0_) lv_obj_set_style_bg_color(player_dot0_, col(t.accent), 0);
+    if (player_dot1_) lv_obj_set_style_bg_color(player_dot1_, col(t.rim), 0);
+    if (ext_dot0_) lv_obj_set_style_bg_color(ext_dot0_, col(t.rim), 0);
+    if (ext_dot1_) lv_obj_set_style_bg_color(ext_dot1_, col(t.accent), 0);
+    if (ext_seg_) lv_obj_set_style_bg_color(ext_seg_, col(t.surface), 0);
+    if (ext_vol_pct_) lv_obj_set_style_text_color(ext_vol_pct_, col(t.accent), 0);
+    if (ext_vol_slider_) watch_ui::style_capsule_slider(ext_vol_slider_, t.accent);
+    if (ext_vol_minus_) lv_obj_set_style_bg_color(ext_vol_minus_, col(t.surface), 0);
+    if (ext_vol_plus_) {
+        lv_obj_set_style_bg_color(ext_vol_plus_, col(t.accent), 0);
+        if (lv_obj_t *l = lv_obj_get_child(ext_vol_plus_, 0)) lv_obj_set_style_text_color(l, col(t.accent_fg), 0);
+    }
+    if (hw_view_) watch_ui::apply_screen_bg(hw_view_);
+    if (res_view_) watch_ui::apply_screen_bg(res_view_);
+    if (kb_view_) watch_ui::apply_screen_bg(kb_view_);
+    set_ext_tab(ext_tab_);
 }
 
 void ScreenMusic::build_vol_overlay()
@@ -821,60 +1136,24 @@ void ScreenMusic::build_keyboard_view()
 
 void ScreenMusic::build_local_list_view()
 {
-    local_view_ = lv_obj_create(panel_);
-    lv_obj_remove_style_all(local_view_);
-    lv_obj_set_size(local_view_, 360, 360);
-    lv_obj_set_style_bg_color(local_view_, col(kBg), 0);
-    lv_obj_set_style_bg_opa(local_view_, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(local_view_, LV_OBJ_FLAG_SCROLLABLE);
-
-    make_btn(local_view_, 72, 26, 34, 34, WI_BACK, kSurface, kText, &font_icons, [](lv_event_t *e) {
-        if (!Display::get_instance().is_click_allowed()) return;
-        if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->set_view(View::Player);
-    }, this);
-
-    lv_obj_t *title = lv_label_create(local_view_);
-    lv_obj_set_style_text_font(title, &font_ui_20, 0);
-    lv_obj_set_style_text_color(title, col(kWhite), 0);
-    lv_label_set_text(title, "本地歌单");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 31);
-
-    make_btn(local_view_, 254, 26, 34, 34, WI_REFRESH, kSurface, kText, &font_icons, [](lv_event_t *e) {
-        if (!Display::get_instance().is_click_allowed()) return;
-        if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) {
-            self->scan_tracks();
-            self->rebuild_local_list();
-        }
-    }, this);
-
-    local_count_label_ = lv_label_create(local_view_);
-    lv_obj_set_style_text_font(local_count_label_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(local_count_label_, col(kSub), 0);
-    lv_label_set_text(local_count_label_, "0 首");
-    lv_obj_align(local_count_label_, LV_ALIGN_TOP_MID, 0, 62);
-
-    local_list_ = lv_obj_create(local_view_);
-    lv_obj_remove_style_all(local_list_);
-    lv_obj_set_size(local_list_, 286, 236);
-    lv_obj_align(local_list_, LV_ALIGN_TOP_MID, 0, 82);
-    lv_obj_add_flag(local_list_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(local_list_, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(local_list_, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_flex_flow(local_list_, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(local_list_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_row(local_list_, 8, 0);
-    lv_obj_set_style_pad_bottom(local_list_, 46, 0);
-
-    lv_obj_add_flag(local_view_, LV_OBJ_FLAG_HIDDEN);
+    /* Local playlist is now integrated directly into the Left-Swipe Extension View's
+     * Playlist tab (with solid accent fill for the currently playing track). */
+    local_view_ = nullptr;
 }
 
 void ScreenMusic::destroy_ui()
 {
+    orbital_ring_.destroy();
+    eq_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
     }
-    panel_ = player_view_ = hw_view_ = res_view_ = kb_view_ = local_view_ = vol_overlay_ = nullptr;
+    panel_ = player_view_ = ext_view_ = hw_view_ = res_view_ = kb_view_ = local_view_ = vol_overlay_ = nullptr;
+    prev_btn_ = next_btn_ = swipe_cue_ = player_dot0_ = player_dot1_ = nullptr;
+    ext_seg_ = ext_vol_pct_ = ext_vol_slider_ = ext_vol_minus_ = ext_vol_plus_ = nullptr;
+    ext_search_res_btn_ = ext_search_res_lbl_ = ext_dot0_ = ext_dot1_ = nullptr;
+    for (int i = 0; i < 3; ++i) ext_tab_btns_[i] = ext_panes_[i] = nullptr;
     dl_badge_ = dl_badge_label_ = nullptr;
     hdr_title_ = seg_wrap_ = tab_watch_ = tab_bt_ = nullptr;
     title_label_ = artist_label_ = progress_bar_ = elapsed_label_ = duration_label_ = nullptr;
@@ -1180,6 +1459,10 @@ void ScreenMusic::set_mode(Mode m, bool user_initiated)
 
 void ScreenMusic::set_view(View v)
 {
+    if (v == View::LocalList) {
+        v = View::Extension;
+        ext_tab_ = ExtTab::Playlist;
+    }
     view_ = v;
     auto show = [](lv_obj_t *o, bool on) {
         if (!o) return;
@@ -1187,11 +1470,14 @@ void ScreenMusic::set_view(View v)
         else lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
     };
     show(player_view_, v == View::Player);
+    show(ext_view_, v == View::Extension);
     show(hw_view_, v == View::HandwritingSearch);
     show(res_view_, v == View::SearchResult);
     show(kb_view_, v == View::KeyboardFallback);
-    show(local_view_, v == View::LocalList);
 
+    if (v != View::Player) {
+        eq_.stop();
+    }
     if (v == View::HandwritingSearch) {
         ensure_hw_canvas();
         update_search_ui();
@@ -1199,8 +1485,8 @@ void ScreenMusic::set_view(View v)
         update_result_ui();
     } else if (v == View::KeyboardFallback) {
         if (kb_ta_) lv_textarea_set_text(kb_ta_, search_query_.c_str());
-    } else if (v == View::LocalList) {
-        rebuild_local_list();
+    } else if (v == View::Extension) {
+        set_ext_tab(ext_tab_);
     } else if (v == View::Player) {
         update_ui();
     }
@@ -1230,7 +1516,7 @@ void ScreenMusic::scan_tracks()
                 return track.url == selected;
             });
             current_idx_ = match == tracks_.end() ? 0 : static_cast<int>(match - tracks_.begin());
-            if (view_ == View::LocalList) {
+            if (view_ == View::Extension && ext_tab_ == ExtTab::Playlist) {
                 rebuild_local_list();
             }
             update_ui();
@@ -1242,50 +1528,55 @@ void ScreenMusic::rebuild_local_list()
 {
     if (!local_list_) return;
     lv_obj_clean(local_list_);
+    const auto &th = watch_ui::theme();
     if (local_count_label_) {
         char cbuf[32];
         snprintf(cbuf, sizeof(cbuf), "%d 首曲目", static_cast<int>(tracks_.size()));
         lv_label_set_text(local_count_label_, cbuf);
+        lv_obj_set_style_text_color(local_count_label_, col(th.text_sub), 0);
     }
 
     for (int i = 0; i < static_cast<int>(tracks_.size()); ++i) {
         const auto &t = tracks_[i];
         const bool is_cur = (play_state_ != 0 && !playing_is_online_ && i == current_idx_);
         lv_obj_t *row = lv_obj_create(local_list_);
-        watch_ui::style_card(row, is_cur ? kSurfHi : kSurface, 18, 0);
-        watch_ui::attach_press_style(row, kSurfHi);
-        lv_obj_set_size(row, 268, 52);
+        lv_obj_remove_style_all(row);
+        if (is_cur) {
+            /* Per user request: currently playing item is a SOLID filled accent card, NOT hollow outline! */
+            watch_ui::apply_solid_accent_card(row, false, 16);
+        } else {
+            watch_ui::apply_theme_card(row, false, 16);
+            watch_ui::apply_theme_press(row);
+        }
+        lv_obj_set_size(row, 236, 52);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_flag(row, LV_OBJ_FLAG_SCROLL_CHAIN);
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
-        lv_obj_t *dot = lv_obj_create(row);
-        lv_obj_remove_style_all(dot);
-        lv_obj_set_size(dot, 8, 8);
-        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(dot, col(is_cur ? kWhite : kSub), 0);
-        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
-        lv_obj_align(dot, LV_ALIGN_LEFT_MID, 14, 0);
+        const uint32_t fg_main = is_cur ? th.accent_fg : th.text;
+        const uint32_t fg_sub  = is_cur ? th.accent_fg : th.text_sub;
 
         lv_obj_t *ttl = lv_label_create(row);
         lv_obj_set_style_text_font(ttl, &font_ui_14, 0);
-        lv_obj_set_style_text_color(ttl, col(kWhite), 0);
+        lv_obj_set_style_text_color(ttl, col(fg_main), 0);
         lv_obj_set_width(ttl, 174);
         lv_label_set_long_mode(ttl, LV_LABEL_LONG_DOT);
         const std::string clean = watch_ui::sanitize_text(t.title, &font_ui_14);
         lv_label_set_text(ttl, clean.empty() ? "歌曲" : clean.c_str());
-        lv_obj_align(ttl, LV_ALIGN_LEFT_MID, 30, -8);
+        lv_obj_align(ttl, LV_ALIGN_LEFT_MID, 14, -8);
 
         lv_obj_t *src = lv_label_create(row);
         lv_obj_set_style_text_font(src, &font_ui_14, 0);
-        lv_obj_set_style_text_color(src, col(kSub), 0);
-        lv_label_set_text(src, t.source.c_str());
-        lv_obj_align(src, LV_ALIGN_LEFT_MID, 30, 10);
+        lv_obj_set_style_text_color(src, col(fg_sub), 0);
+        lv_obj_set_style_text_opa(src, is_cur ? LV_OPA_80 : LV_OPA_COVER, 0);
+        lv_label_set_text(src, is_cur ? (play_state_ == 1 ? "正在播放" : "已暂停") : t.source.c_str());
+        lv_obj_align(src, LV_ALIGN_LEFT_MID, 14, 10);
 
         lv_obj_t *ico = lv_label_create(row);
         lv_obj_set_style_text_font(ico, &font_icons, 0);
-        lv_obj_set_style_text_color(ico, col(is_cur ? kWhite : kSub), 0);
-        lv_label_set_text(ico, WI_PLAY);
+        lv_obj_set_style_text_color(ico, col(fg_main), 0);
+        lv_label_set_text(ico, is_cur ? WI_SOUND : WI_PLAY);
         lv_obj_align(ico, LV_ALIGN_RIGHT_MID, -14, 0);
 
         lv_obj_set_user_data(row, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
@@ -1626,6 +1917,11 @@ void ScreenMusic::set_volume_direct(int val, bool finished)
         snprintf(buf, sizeof(buf), "音量 %d%%", volume_);
         lv_label_set_text(vol_popup_label_, buf);
     }
+    if (ext_vol_pct_) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d%%", volume_);
+        lv_label_set_text(ext_vol_pct_, buf);
+    }
     const int64_t now = esp_timer_get_time();
     if (finished || now - last_volume_update_us_ >= 45000) {
         last_volume_update_us_ = now;
@@ -1899,7 +2195,7 @@ void ScreenMusic::update_ui()
         } else if (search_result_.valid && !search_result_.artist.empty()) {
             raw_artist = search_result_.artist;
         } else {
-            raw_artist = "点击下方搜歌或选歌";
+            raw_artist = "左滑调节音量 · 搜歌 · 歌单";
         }
         const std::string clean = watch_ui::sanitize_text(raw_artist, &font_ui_14);
         const char *shown = clean.empty() ? "--" : clean.c_str();
@@ -1911,18 +2207,17 @@ void ScreenMusic::update_ui()
     if (play_btn_label_) {
         lv_label_set_text(play_btn_label_, playing ? WI_PAUSE : WI_PLAY);
     }
-
-    /* Bottom spacious action bar: 搜歌 (handwriting) | 歌单 (SD / built-in playlist) */
-    if (act1_label_ && act2_btn_ && act2_label_) {
-        lv_obj_remove_flag(act2_btn_, LV_OBJ_FLAG_HIDDEN);
-        if (mode_ == Mode::Bluetooth) {
-            lv_label_set_text(act1_label_, "停止");
-            lv_label_set_text(act2_label_, "歌单");
-            lv_obj_set_style_bg_color(act2_btn_, col(kSurface), 0);
-        } else {
-            lv_label_set_text(act1_label_, "搜歌");
-            lv_label_set_text(act2_label_, "歌单");
-            lv_obj_set_style_bg_color(act2_btn_, col(kSurface), 0);
+    if (is_active_.load(std::memory_order_acquire)) {
+        eq_.set_playing(playing && view_ == View::Player);
+        if (playing) orbital_ring_.start_spin(true);
+        else orbital_ring_.stop_spin();
+    }
+    if (ext_vol_slider_ && view_ == View::Extension && ext_tab_ == ExtTab::Volume) {
+        lv_slider_set_value(ext_vol_slider_, volume_, LV_ANIM_OFF);
+        if (ext_vol_pct_) {
+            char vbuf[16];
+            snprintf(vbuf, sizeof(vbuf), "%d%%", volume_);
+            lv_label_set_text(ext_vol_pct_, vbuf);
         }
     }
     update_dl_badge();
@@ -1974,6 +2269,14 @@ bool ScreenMusic::owns_drag_at(const lv_point_t &point) const
             return true;
         }
     }
+    if (view_ == View::Extension && ext_tab_ == ExtTab::Volume && ext_vol_slider_) {
+        lv_area_t area{};
+        lv_obj_get_coords(ext_vol_slider_, &area);
+        if (point.x >= area.x1 - 14 && point.x <= area.x2 + 14 &&
+            point.y >= area.y1 - 16 && point.y <= area.y2 + 16) {
+            return true;
+        }
+    }
     return (view_ == View::HandwritingSearch && hw_pad_img_ && lv_obj_hit_test(hw_pad_img_, &point)) ||
            (vol_popup_open_ && vol_slider_ && lv_obj_hit_test(vol_slider_, &point));
 }
@@ -1996,7 +2299,8 @@ bool ScreenMusic::on_enter(const std::string &from_state, const std::string &)
     volume_ = GeneralServices::get_instance().user_volume(volume_);
     set_vol_popup(false);
     set_view(View::Player);
-    if (root_) watch_ui::apply_screen_bg(root_);
+    apply_theme_styles();
+    watch_ui::slide_in_x(panel_, 24, 150);
     lv_screen_load(root_);
     bt_position_time_us_ = 0;
     bt_position_query_us_ = 0;
@@ -2043,7 +2347,6 @@ bool ScreenMusic::on_enter(const std::string &from_state, const std::string &)
             if (!is_active_.load(std::memory_order_acquire)) return;
             lv_obj_invalidate(root_);
             if (auto *refresh = lv_display_get_refr_timer(lv_obj_get_display(root_))) lv_timer_ready(refresh);
-            watch_ui::slide_in_x(panel_, 24, 150);
         }), false,
         "Failed to activate LVGL display source"
     );
@@ -2053,6 +2356,8 @@ bool ScreenMusic::on_enter(const std::string &from_state, const std::string &)
 bool ScreenMusic::on_exit(const std::string &, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
+    orbital_ring_.stop_spin();
+    eq_.stop();
     progress_dragging_ = false;
     ++*track_scan_request_;
     set_vol_popup(false);
