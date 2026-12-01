@@ -5,6 +5,9 @@
  */
 #include "ui_widgets.hpp"
 
+#include <cmath>
+#include "modules/display/display.hpp"
+
 extern lv_font_t font_ui_14;
 
 namespace watch_ui {
@@ -207,38 +210,74 @@ lv_obj_t *create_solid_pill(lv_obj_t *parent, const char *text, uint32_t bg_hex,
 
 namespace {
 
-void orbital_rot_exec_cb(void *var, int32_t v)
-{
-    lv_arc_set_rotation(static_cast<lv_obj_t *>(var), static_cast<uint32_t>(v % 360));
-}
-
 void eq_height_exec_cb(void *var, int32_t v)
 {
     lv_obj_set_height(static_cast<lv_obj_t *>(var), v);
 }
 
+static constexpr int kBeadSizes[OrbitalRing::kBeadCount] = {6, 6, 5, 5, 4, 4, 3};
+static constexpr lv_opa_t kBeadOpas[OrbitalRing::kBeadCount] = {
+    LV_OPA_COVER, LV_OPA_90, LV_OPA_80, LV_OPA_60, LV_OPA_50, LV_OPA_40, LV_OPA_30
+};
+
 } // namespace
+
+void OrbitalRing::position_beads()
+{
+    const float r = static_cast<float>(diameter_px) * 0.5f - 2.0f;
+    static constexpr float kDegToRad = 3.14159265f / 180.0f;
+    for (int i = 0; i < kBeadCount; ++i) {
+        if (!beads[i]) continue;
+        const int deg = (angle_deg - i * 4 + 360) % 360;
+        const float rad = static_cast<float>(deg) * kDegToRad;
+        const int d = kBeadSizes[i];
+        const int px = 180 + static_cast<int>(std::lround(r * std::cos(rad))) - d / 2;
+        const int py = 180 + static_cast<int>(std::lround(r * std::sin(rad))) - d / 2;
+        lv_obj_set_pos(beads[i], px, py);
+    }
+}
 
 void OrbitalRing::attach(lv_obj_t *parent, int diameter, int width)
 {
     destroy();
     if (!parent) return;
 
+    /* Hug the outer 360px circular glass bezel so interior cards never collide with the ring */
+    diameter_px = (diameter < 356) ? 356 : diameter;
+    const int track_w = (width > 3) ? 3 : 2;
+
     arc = lv_arc_create(parent);
     lv_obj_remove_style_all(arc);
-    lv_obj_set_size(arc, diameter, diameter);
+    lv_obj_set_size(arc, diameter_px, diameter_px);
     lv_obj_center(arc);
     lv_arc_set_mode(arc, LV_ARC_MODE_NORMAL);
     lv_arc_set_bg_angles(arc, 0, 360);
     lv_arc_set_rotation(arc, 270);
-    lv_arc_set_angles(arc, 0, 68);
-    lv_obj_set_style_arc_width(arc, width, LV_PART_MAIN);
+    lv_arc_set_angles(arc, 0, 1);
+    lv_obj_set_style_arc_width(arc, track_w, LV_PART_MAIN);
     lv_obj_set_style_arc_width(arc, width, LV_PART_INDICATOR);
     lv_obj_set_style_arc_rounded(arc, true, LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(arc, LV_OPA_TRANSP, LV_PART_KNOB);
     lv_obj_set_style_pad_all(arc, 0, LV_PART_KNOB);
     lv_obj_remove_flag(arc, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(arc, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 7 micro-beads forming a smooth gliding comet arc along r=176 (invalidates <0.5% of LCD) */
+    for (int i = 0; i < kBeadCount; ++i) {
+        beads[i] = lv_obj_create(parent);
+        lv_obj_remove_style_all(beads[i]);
+        lv_obj_set_size(beads[i], kBeadSizes[i], kBeadSizes[i]);
+        lv_obj_set_style_radius(beads[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(beads[i], kBeadOpas[i], 0);
+        lv_obj_remove_flag(beads[i], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(beads[i], LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(beads[i], LV_OBJ_FLAG_HIDDEN);
+    }
+
+    progress_mode = false;
+    progress_pct = -1;
+    angle_deg = 270;
+    position_beads();
     restyle();
 }
 
@@ -247,40 +286,50 @@ void OrbitalRing::restyle()
     if (!arc) return;
     const auto &t = theme();
     lv_obj_set_style_arc_color(arc, lv_col(t.rim), LV_PART_MAIN);
-    lv_obj_set_style_arc_opa(arc, LV_OPA_50, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(arc, LV_OPA_40, LV_PART_MAIN);
     const uint32_t ind = color_override ? color_override : t.accent;
     lv_obj_set_style_arc_color(arc, lv_col(ind), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(arc, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(arc, progress_mode ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_INDICATOR);
+    for (int i = 0; i < kBeadCount; ++i) {
+        if (beads[i]) {
+            lv_obj_set_style_bg_color(beads[i], lv_col(ind), 0);
+        }
+    }
 }
 
 void OrbitalRing::start_spin(bool fast)
 {
     if (!arc) return;
-    if (spinning && !progress_mode && fast_spin == fast) {
+    if (spinning && !progress_mode && fast_spin == fast && spin_timer) {
         return;
     }
     stop_spin();
     progress_mode = false;
+    progress_pct = -1;
     spinning = true;
     fast_spin = fast;
-    lv_arc_set_angles(arc, 0, 68);
     restyle();
+    for (int i = 0; i < kBeadCount; ++i) {
+        if (beads[i]) lv_obj_remove_flag(beads[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    position_beads();
 
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, arc);
-    lv_anim_set_exec_cb(&a, orbital_rot_exec_cb);
-    lv_anim_set_values(&a, 0, 360);
-    lv_anim_set_time(&a, fast ? 4800 : 10000);
-    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-    lv_anim_set_path_cb(&a, lv_anim_path_linear);
-    lv_anim_start(&a);
+    /* ~18 FPS (55ms) micro-bead timer; automatically yields during any touch/drag/scroll */
+    spin_timer = lv_timer_create([](lv_timer_t *tmr) {
+        auto *self = static_cast<OrbitalRing *>(lv_timer_get_user_data(tmr));
+        if (!self || !self->arc || !self->spinning || self->progress_mode) return;
+        if (lv_obj_get_screen(self->arc) != lv_screen_active()) return;
+        if (Display::get_instance().is_interaction_busy()) return;
+        self->angle_deg = (self->angle_deg + (self->fast_spin ? 6 : 3)) % 360;
+        self->position_beads();
+    }, 55, this);
 }
 
 void OrbitalRing::stop_spin()
 {
-    if (arc) {
-        lv_anim_delete(arc, orbital_rot_exec_cb);
+    if (spin_timer) {
+        lv_timer_delete(spin_timer);
+        spin_timer = nullptr;
     }
     spinning = false;
 }
@@ -288,12 +337,18 @@ void OrbitalRing::stop_spin()
 void OrbitalRing::set_progress(int pct, uint32_t color_override_hex)
 {
     if (!arc) return;
-    stop_spin();
-    progress_mode = true;
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
+    if (progress_mode && progress_pct == pct && color_override == color_override_hex) {
+        return;
+    }
+    stop_spin();
+    progress_mode = true;
     progress_pct = pct;
     color_override = color_override_hex;
+    for (int i = 0; i < kBeadCount; ++i) {
+        if (beads[i]) lv_obj_add_flag(beads[i], LV_OBJ_FLAG_HIDDEN);
+    }
     lv_arc_set_rotation(arc, 270);
     const int deg = (pct * 360) / 100;
     lv_arc_set_angles(arc, 0, deg > 0 ? deg : 1);
@@ -304,7 +359,11 @@ void OrbitalRing::destroy()
 {
     stop_spin();
     arc = nullptr;
+    for (int i = 0; i < kBeadCount; ++i) {
+        beads[i] = nullptr;
+    }
     progress_mode = false;
+    progress_pct = -1;
     color_override = 0;
 }
 

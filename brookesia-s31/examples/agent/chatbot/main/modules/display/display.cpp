@@ -822,6 +822,36 @@ void Display::notify_scroll_activity()
     last_scroll_us_.store(esp_timer_get_time(), std::memory_order_release);
 }
 
+bool Display::is_interaction_busy() const
+{
+    if (pointer_pressed_ || is_follow_drag() || follow_settling_ || is_input_locked()) {
+        return true;
+    }
+    return (esp_timer_get_time() - last_scroll_us_.load(std::memory_order_acquire)) < 240000;
+}
+
+void Display::heal_stale_follow_settling()
+{
+    if (!follow_settling_) {
+        follow_settling_since_us_ = 0;
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    if (follow_settling_since_us_ == 0) {
+        follow_settling_since_us_ = now;
+        return;
+    }
+    /* Watchdog self-heal: a settle animation is <=175ms; never allow gesture deadlock >450ms */
+    if ((now - follow_settling_since_us_) > 450000) {
+        ESP_LOGW("Display", "Auto-healing stale follow_settling_ state after %lld ms",
+                 static_cast<long long>((now - follow_settling_since_us_) / 1000));
+        follow_settling_ = false;
+        follow_settling_since_us_ = 0;
+        follow_active_.store(false, std::memory_order_release);
+        follow_mode_.store(0, std::memory_order_relaxed);
+    }
+}
+
 bool Display::is_click_allowed() const
 {
     if (is_input_locked() || is_follow_drag() || follow_settling_ || press_braked_scroll_) {
@@ -839,6 +869,7 @@ bool Display::is_click_allowed() const
 void Display::wrapped_indev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
     auto &self = Display::get_instance();
+    self.heal_stale_follow_settling();
     if (self.orig_indev_read_cb_ != nullptr) {
         self.orig_indev_read_cb_(indev, data);
     }
@@ -1089,6 +1120,7 @@ void Display::handle_gesture(const GestureInfo &info)
     if (!ui_state_machine_ || boot_splash_active_.load(std::memory_order_acquire)) {
         return;
     }
+    heal_stale_follow_settling();
     if (info.event_type == GestureEventType::Press) {
         gesture_moved_ = false;
         gesture_consumed_ = is_input_locked() || is_follow_drag() || follow_settling_;
@@ -1376,9 +1408,10 @@ bool Display::start_ui_state_machine()
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_alarm, screen_alarm->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_timer, screen_timer->get_name()), false, "Failed to add transition");
 
-    /* MinusOne transitions (slides right from left; dismiss leftward) */
+    /* MinusOne transitions (slides right from left; dismiss leftward OR via intuitive left-edge right swipe) */
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_scroll_left, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_edge_scroll_left, screen_emote->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_edge_scroll_right, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_back_to_emote, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_open_alarm, screen_alarm->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_open_music, screen_music->get_name()), false, "Failed to add transition");
@@ -1911,7 +1944,7 @@ bool Display::trigger_ui_action(const std::string &action)
         return true;
     }
     if (cur == kMinusOne && (mapped_action == kScrollUp || mapped_action == kScrollDown ||
-                             mapped_action == kScrollRight || mapped_action == kEdgeScrollRight)) {
+                             mapped_action == kScrollRight)) {
         return true;
     }
     if (is_plain_swipe &&
@@ -2131,8 +2164,9 @@ bool Display::handle_follow_pressing(const GestureInfo &info)
                 return true;
             }
         } else if (cur == kMinus) {
-            const bool scrolling_ver = (esp_timer_get_time() - last_scroll_us_.load(std::memory_order_acquire)) < 160000;
-            if (!scrolling_ver && dx <= -18 && adx * 10 > ady * 14) {
+            const bool strong_hor = (dx <= -22 && adx * 10 > ady * 11);
+            const bool scrolling_ver = (esp_timer_get_time() - last_scroll_us_.load(std::memory_order_acquire)) < 120000;
+            if ((strong_hor || (!scrolling_ver && dx <= -16 && adx > ady))) {
                 /* MinusOne -> pull LEFT -> dismiss 1:1 leftward (0..-360) */
                 const int init_off = std::clamp(dx, -round_ui::kScreenSize, 0);
                 follow_start_pos_ = info.start_x;
@@ -2145,8 +2179,9 @@ bool Display::handle_follow_pressing(const GestureInfo &info)
                 return true;
             }
         } else if (cur == kLauncher) {
-            const bool scrolling_ver = (esp_timer_get_time() - last_scroll_us_.load(std::memory_order_acquire)) < 160000;
-            if (!scrolling_ver && dx >= 18 && adx * 10 > ady * 14) {
+            const bool strong_hor = (dx >= 22 && adx * 10 > ady * 11);
+            const bool scrolling_ver = (esp_timer_get_time() - last_scroll_us_.load(std::memory_order_acquire)) < 120000;
+            if ((strong_hor || (!scrolling_ver && dx >= 16 && adx > ady))) {
                 /* Launcher -> pull RIGHT -> dismiss 1:1 rightward (0..+360) */
                 const int init_off = std::clamp(dx, 0, round_ui::kScreenSize);
                 follow_start_pos_ = info.start_x;
@@ -2221,6 +2256,7 @@ void Display::handle_follow_release(const GestureInfo &info)
                         (delta >= kFollowFlickMinPx && info.speed_px_per_ms >= kFollowFlickSpeed));
 
     follow_settling_ = true;
+    follow_settling_since_us_ = esp_timer_get_time();
     handle_follow_pressing(info);
     auto settle = [this, mode, commit]() {
         if (!is_follow_drag() || !follow_settling_) {
@@ -2254,8 +2290,13 @@ DisplayAction Display::get_ui_action_from_gesture(const GestureInfo &info) const
     };
     const bool back_edge = info.direction == GestureDirection::Right && from_edge(GestureArea::LeftEdge);
 
-    if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Launcher) ||
-        current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::MinusOne)) {
+    if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Launcher)) {
+        if (info.direction == GestureDirection::Right) return DisplayAction::ScrollRight;
+        return DisplayAction::Max;
+    }
+    if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::MinusOne)) {
+        if (info.direction == GestureDirection::Left) return DisplayAction::ScrollLeft;
+        if (back_edge) return DisplayAction::EdgeScrollRight;
         return DisplayAction::Max;
     }
     if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::ControlCenter)) {

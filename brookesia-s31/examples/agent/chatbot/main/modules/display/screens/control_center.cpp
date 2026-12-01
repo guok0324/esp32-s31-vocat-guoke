@@ -837,7 +837,7 @@ void ScreenControlCenter::set_drag_offset(int offset)
 
 void ScreenControlCenter::settle_drag(bool commit, bool dismissing)
 {
-    if (!panel_) {
+    if (!panel_ || !is_active_.load(std::memory_order_acquire)) {
         Display::get_instance().follow_settling_ = false;
         return;
     }
@@ -900,7 +900,17 @@ void ScreenControlCenter::settle_drag(bool commit, bool dismissing)
             lv_timer_resume(self->refresh_timer_);
         }
     });
-    lv_anim_start(&a);
+    if (lv_anim_start(&a) == nullptr) {
+        lv_obj_set_y(panel_, target);
+        Display::get_instance().follow_settling_ = false;
+        watch_ui::reset_round_dial_drag(panel_, bg_emote_img_);
+        if (go_emote) {
+            Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote));
+        } else {
+            show_frozen_emote(false);
+            if (refresh_timer_) lv_timer_resume(refresh_timer_);
+        }
+    }
 }
 
 bool ScreenControlCenter::on_enter(const std::string &from_state, const std::string &)
@@ -995,6 +1005,7 @@ bool ScreenControlCenter::on_exit(const std::string &to_state, const std::string
 {
     is_active_.store(false, std::memory_order_release);
     slider_dragging_.store(false, std::memory_order_release);
+    Display::get_instance().follow_settling_ = false;
     if (refresh_timer_) {
         lv_timer_delete(refresh_timer_);
         refresh_timer_ = nullptr;

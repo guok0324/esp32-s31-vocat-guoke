@@ -58,6 +58,7 @@ using VideoDecoderHelper = esp_brookesia::service::helper::VideoDecoder<0>;
 #define XIAO_ZHI_AUDIO_URL_PREFIX "file://littlefs/xiaozhi/"
 
 static std::atomic<bool> s_conversation_enabled{true};
+static std::atomic<bool> s_agent_activated_once{false};
 static std::atomic<bool> s_hold_emoji_after_navigation{false};
 static std::atomic<bool> s_pending_agent_restart{false};
 static std::atomic<bool> s_agent_awake{false};
@@ -617,17 +618,20 @@ void AI_Agents::process_agent_general_suspend_status_changed()
 
 bool AI_Agents::start_agent()
 {
-    // Ensure target agent is activated after switching
-    auto activate_handler = [this](service::FunctionResult && result) {
-        if (!result.success) {
-            BROOKESIA_LOGE("Failed to activate agent: %1%", result.error_message);
-        }
-    };
-    auto activate_result = AgentHelper::call_function_async(
-                               AgentHelper::FunctionId::TriggerGeneralAction,
-                               BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Activate), activate_handler
-                           );
-    BROOKESIA_CHECK_FALSE_RETURN(activate_result, false, "Failed to activate agent");
+    // Only dispatch Activate once per boot; subsequent reconnects jump straight to Start
+    // so swiping desktop / Wi-Fi hiccups never flash "激活小智中" on the Emote page.
+    if (!s_agent_activated_once.load(std::memory_order_acquire)) {
+        auto activate_handler = [this](service::FunctionResult && result) {
+            if (!result.success) {
+                BROOKESIA_LOGE("Failed to activate agent: %1%", result.error_message);
+            }
+        };
+        auto activate_result = AgentHelper::call_function_async(
+                                   AgentHelper::FunctionId::TriggerGeneralAction,
+                                   BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Activate), activate_handler
+                               );
+        BROOKESIA_CHECK_FALSE_RETURN(activate_result, false, "Failed to activate agent");
+    }
 
     auto start_handler = [this](service::FunctionResult && result) {
         if (!result.success) {
@@ -979,11 +983,13 @@ void AI_Agents::process_emote_when_general_action_triggered()
             );
             break;
         case AgentHelper::GeneralAction::Activate:
-            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "winking");
-            EmoteHelper::call_function_async(
-                EmoteHelper::FunctionId::SetEventMessage,
-                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "激活小智中"
-            );
+            if (!s_agent_activated_once.load(std::memory_order_acquire)) {
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "winking");
+                EmoteHelper::call_function_async(
+                    EmoteHelper::FunctionId::SetEventMessage,
+                    BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "激活小智中"
+                );
+            }
             break;
         case AgentHelper::GeneralAction::Start:
             s_last_start_us.store(esp_timer_get_time());
@@ -1111,6 +1117,7 @@ void AI_Agents::process_emote_when_general_event_happened()
             break;
         }
         case AgentHelper::GeneralEvent::Activated: {
+            s_agent_activated_once.store(true, std::memory_order_release);
             EmoteHelper::call_function_async(
                 EmoteHelper::FunctionId::SetEventMessage,
                 BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "小智已激活"
@@ -1118,6 +1125,7 @@ void AI_Agents::process_emote_when_general_event_happened()
             break;
         }
         case AgentHelper::GeneralEvent::Started: {
+            s_agent_activated_once.store(true, std::memory_order_release);
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
             EmoteHelper::call_function_async(
                 EmoteHelper::FunctionId::SetEventMessage,

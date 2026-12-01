@@ -113,6 +113,8 @@ public:
     bool trigger_ui_action(const std::string &action);
     bool open_app(const std::string &app_id, std::string &active_app, std::string &error, bool keep_agent_awake = false);
     void show_camera_status(const std::string &text, uint32_t auto_hide_ms = 0);
+    /* True while user is touching, dragging, settling, or recently scrolled (decor anims yield). */
+    bool is_interaction_busy() const;
     void force_lvgl_overlay(bool enable);
     TimerSnapshot timer_snapshot() const;
     std::string current_screen_name() const;
@@ -236,6 +238,8 @@ private:
     int follow_start_pos_ = 0;
     std::atomic<int> follow_offset_{0};
     bool follow_settling_ = false;
+    int64_t follow_settling_since_us_ = 0;
+    void heal_stale_follow_settling();
     bool handle_follow_pressing(const GestureInfo &info);
     void handle_follow_release(const GestureInfo &info);
     void apply_follow_offset(int offset);

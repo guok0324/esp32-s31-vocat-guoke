@@ -58,8 +58,8 @@ const Entry kEntries[] = {
     {WI_INFO,     "关于", "硬件电量存储", watch_ui::C_TEAL,   "OpenAbout"},
 };
 
-constexpr int kItemW = 304;
-constexpr int kMaxCapsuleInset = 38;
+constexpr int kItemW = 286;
+constexpr int kMaxCapsuleInset = 36;
 constexpr int kCapsuleFalloff = 136;
 constexpr int kItemH = 78;
 constexpr int kItemGap = 10;
@@ -355,10 +355,10 @@ void ScreenLauncher::build_ui()
     lv_obj_set_style_radius(batt_nub_, 1, 0);
     lv_obj_remove_flag(batt_nub_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Classic curved vertical capsule list (starts cleanly below top_bar to avoid sibling overlap overdraw) */
+    /* Classic curved vertical capsule list (cleanly inside 356px outer ring: y = 48..320) */
     lv_obj_t *list = lv_obj_create(panel_);
     lv_obj_remove_style_all(list);
-    lv_obj_set_size(list, 360, 280);
+    lv_obj_set_size(list, 360, 272);
     lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 48);
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_top(list, 24, 0);

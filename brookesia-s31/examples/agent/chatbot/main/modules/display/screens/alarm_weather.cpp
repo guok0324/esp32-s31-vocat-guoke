@@ -798,7 +798,6 @@ void ScreenWeather::open_city_view(bool open)
         rebuild_city_list();
         lv_obj_remove_flag(city_view_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(city_view_);
-        if (orbital_ring_.arc) lv_obj_move_foreground(orbital_ring_.arc);
     } else {
         lv_obj_add_flag(city_view_, LV_OBJ_FLAG_HIDDEN);
     }
