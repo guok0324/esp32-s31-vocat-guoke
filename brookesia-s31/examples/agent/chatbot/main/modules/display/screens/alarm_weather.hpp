@@ -42,7 +42,6 @@ private:
     lv_obj_t *empty_label_ = nullptr;
     lv_obj_t *add_btn_ = nullptr;
     lv_obj_t *add_lbl_ = nullptr;
-    watch_ui::OrbitalRing orbital_ring_{};
 
     lv_obj_t *editor_view_ = nullptr;
     lv_obj_t *ed_hour_label_ = nullptr;
@@ -86,7 +85,6 @@ private:
     lv_obj_t *page_dots_[4]{};
 
     /* Page 0: Realtime hero (Orbital Kinetic v4.0) */
-    watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *city_pill_ = nullptr;
     lv_obj_t *city_label_ = nullptr;
     lv_obj_t *hero_cond_label_ = nullptr;

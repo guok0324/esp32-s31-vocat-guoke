@@ -198,8 +198,6 @@ void ScreenAlbum::build_ui()
     lv_obj_center(grid_empty_lbl_);
     lv_obj_add_flag(grid_empty_lbl_, LV_OBJ_FLAG_HIDDEN);
 
-    /* Signature Watch OS v4.0 rotating orbital ring on gallery view */
-    orbital_ring_.attach(grid_view_, 344, 3);
 
     /* ======================= VIEW 2/3: FULL-SCREEN PHOTO ZOOM & VIDEO PLAYER ======================= */
     viewer_view_ = lv_obj_create(root_);
@@ -437,7 +435,6 @@ void ScreenAlbum::apply_theme_styles()
     const auto &t = watch_ui::theme();
     watch_ui::apply_screen_bg(root_);
     watch_ui::apply_screen_bg(grid_view_);
-    orbital_ring_.restyle();
     watch_ui::restyle_top_pill(grid_pill_, grid_pill_lbl_, false);
     if (grid_empty_lbl_) {
         lv_obj_set_style_text_color(grid_empty_lbl_, watch_ui::lv_col(t.text_sub), 0);
@@ -480,7 +477,6 @@ void ScreenAlbum::update_filter_buttons()
 
 void ScreenAlbum::destroy_ui()
 {
-    orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -1204,7 +1200,6 @@ bool ScreenAlbum::on_enter(const std::string &from_state, const std::string &act
     saved_grid_scroll_y_ = 0;
     show_grid_view();
     lv_screen_load(root_);
-    orbital_ring_.start_spin(false);
 
     BROOKESIA_CHECK_FALSE_RETURN(
         Display::get_instance().set_active_source_role(Display::DrawSource::Lvgl), false,
@@ -1221,7 +1216,6 @@ bool ScreenAlbum::on_exit(const std::string &to_state, const std::string &action
     BROOKESIA_LOGI("Exiting '%1%' to '%2%' with action '%3%'", get_name(), to_state, action);
 
     is_active_.store(false, std::memory_order_release);
-    orbital_ring_.stop_spin();
     ++*decode_request_;
     stop_video_playback();
     close_delete_modal();

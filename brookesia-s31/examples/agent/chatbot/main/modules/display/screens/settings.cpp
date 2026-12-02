@@ -210,7 +210,6 @@ bool ScreenSettings::on_enter(const std::string &from_state, const std::string &
         "Failed to activate LVGL display source"
     );
     lv_screen_load(root_);
-    orbital_ring_.start_spin(false);
     watch_ui::slide_in_y(start_page == Page::Bluetooth ? page_bluetooth_ : page_main_, 16, 180);
 
     if (refresh_timer_ == nullptr) {
@@ -257,7 +256,6 @@ bool ScreenSettings::on_exit(const std::string &to_state, const std::string &act
         lv_timer_delete(refresh_timer_);
         refresh_timer_ = nullptr;
     }
-    orbital_ring_.stop_spin();
 
     lv_screen_load(init_screen_);
 
@@ -1140,8 +1138,8 @@ void ScreenSettings::build_ui()
         if (self) self->show_page(Page::Ota);
     }, LV_EVENT_CLICKED, this);
 
-    /* Signature Watch OS v4.0 rotating orbital ring (becomes live OTA progress arc on Page::Ota!) */
     orbital_ring_.attach(root_, 344, 3);
+    if (orbital_ring_.arc) lv_obj_add_flag(orbital_ring_.arc, LV_OBJ_FLAG_HIDDEN);
 
     show_page(Page::Main);
     apply_theme_styles();
@@ -1283,11 +1281,8 @@ void ScreenSettings::show_page(Page page)
         }
     }
     if (orbital_ring_.arc) {
-        lv_obj_move_foreground(orbital_ring_.arc);
-        if (page != Page::Ota) {
-            orbital_ring_.color_override = 0;
-            orbital_ring_.start_spin(false);
-        }
+        lv_obj_add_flag(orbital_ring_.arc, LV_OBJ_FLAG_HIDDEN);
+        if (page == Page::Ota) lv_obj_move_foreground(orbital_ring_.arc);
     }
 
     refresh_value_labels();
@@ -1400,14 +1395,17 @@ void ScreenSettings::refresh_cloud_and_about()
             }
         }
 
+        if (orbital_ring_.arc) {
+            if (is_downloading || is_ready) lv_obj_remove_flag(orbital_ring_.arc, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(orbital_ring_.arc, LV_OBJ_FLAG_HIDDEN);
+        }
+
         if (is_downloading || is_ready) {
             lv_obj_remove_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
             lv_bar_set_value(bar_about_ota_, is_ready ? 100 : cs.ota_progress, LV_ANIM_OFF);
             orbital_ring_.set_progress(is_ready ? 100 : cs.ota_progress, is_ready ? t.success : t.accent);
         } else {
             lv_obj_add_flag(bar_about_ota_, LV_OBJ_FLAG_HIDDEN);
-            orbital_ring_.color_override = 0;
-            orbital_ring_.start_spin(false);
         }
 
         if (label_ota_bg_hint_) {

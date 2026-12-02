@@ -762,8 +762,6 @@ void ScreenAbout::build_ui()
     lv_obj_set_style_bg_opa(panel_, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Signature v4.0 perimeter orbital ring hugging outer glass bezel */
-    orbital_ring_.attach(panel_, 356, 3);
 
     /* Pinned clean title centered at top (right swipe returns smoothly) */
     title_label_ = lv_label_create(panel_);
@@ -918,7 +916,6 @@ void ScreenAbout::apply_theme_styles()
     if (!root_) return;
     const auto &t = watch_ui::theme();
     watch_ui::apply_screen_bg(root_);
-    orbital_ring_.restyle();
     if (title_label_) lv_obj_set_style_text_color(title_label_, col(t.text), 0);
 
     if (hero_card_) watch_ui::apply_solid_accent_card(hero_card_, false, 20);
@@ -953,7 +950,6 @@ void ScreenAbout::apply_theme_styles()
 
 void ScreenAbout::destroy_ui()
 {
-    orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -1062,7 +1058,6 @@ bool ScreenAbout::on_enter(const std::string &, const std::string &)
     apply_theme_styles();
     if (scroll_) lv_obj_scroll_to_y(scroll_, 0, LV_ANIM_OFF);
     lv_screen_load(root_);
-    orbital_ring_.start_spin(false);
     refresh_telemetry();
 
     if (timer_ == nullptr) {
@@ -1084,7 +1079,6 @@ bool ScreenAbout::on_enter(const std::string &, const std::string &)
 bool ScreenAbout::on_exit(const std::string &, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
-    orbital_ring_.stop_spin();
     if (timer_ != nullptr) {
         lv_timer_delete(timer_);
         timer_ = nullptr;

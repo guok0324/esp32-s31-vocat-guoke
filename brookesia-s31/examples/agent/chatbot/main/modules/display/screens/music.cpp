@@ -311,9 +311,6 @@ void ScreenMusic::build_ui()
     lv_obj_set_style_bg_opa(panel_, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Signature Watch OS v4.0 rotating perimeter orbital ring */
-    orbital_ring_.attach(panel_, 344, 3);
-
     build_player_view();
     build_ext_view();
     build_handwriting_view();
@@ -784,7 +781,6 @@ void ScreenMusic::apply_theme_styles()
     if (!root_) return;
     const auto &t = watch_ui::theme();
     watch_ui::apply_screen_bg(root_);
-    orbital_ring_.restyle();
     eq_.restyle();
     if (hdr_title_) lv_obj_set_style_text_color(hdr_title_, col(t.text_sub), 0);
     if (seg_wrap_) watch_ui::apply_theme_card(seg_wrap_, false, 15);
@@ -1153,7 +1149,6 @@ void ScreenMusic::build_local_list_view()
 
 void ScreenMusic::destroy_ui()
 {
-    orbital_ring_.destroy();
     eq_.destroy();
     if (root_) {
         lv_obj_delete(root_);
@@ -1843,7 +1838,7 @@ void ScreenMusic::toggle_online_download()
 void ScreenMusic::toggle_play_pause()
 {
     const int64_t now_us = esp_timer_get_time();
-    if (toggle_in_flight_ || now_us < toggle_guard_until_us_) {
+    if ((mode_ == Mode::Watch && toggle_deadline_us_ != 0) || now_us < toggle_guard_until_us_) {
         return;
     }
     toggle_guard_until_us_ = now_us + 320000LL;
@@ -1862,15 +1857,21 @@ void ScreenMusic::toggle_play_pause()
     if (play_state_ == 1 || play_state_ == 2) {
         const auto command = play_state_ == 1 ? AudioPlaybackHelper::FunctionId::Pause
                                              : AudioPlaybackHelper::FunctionId::Resume;
-        toggle_in_flight_ = true;
-        ++playback_poll_generation_;
-        toggle_acknowledged_.store(false, std::memory_order_release);
+        // GMF allows five seconds for the command, plus time for the UI status poll.
+        toggle_deadline_us_ = now_us + 6000000LL;
+        const auto generation = ++playback_poll_generation_;
+        toggle_pending_ack_.store(generation, std::memory_order_release);
         const bool ok = AudioPlaybackHelper::call_function_async(
-            command, [this](service::FunctionResult &&result) {
-                if (!result.success) ESP_LOGW(TAG, "Playback toggle failed");
-                toggle_acknowledged_.store(true, std::memory_order_release);
+            command, [this, generation](service::FunctionResult &&result) {
+                auto pending = generation;
+                if (toggle_pending_ack_.compare_exchange_strong(pending, 0) && !result.success) {
+                    ESP_LOGW(TAG, "Playback toggle failed");
+                }
             });
-        if (!ok) toggle_in_flight_ = false;
+        if (!ok) {
+            toggle_pending_ack_.store(0, std::memory_order_release);
+            toggle_deadline_us_ = 0;
+        }
         return;
     }
 
@@ -1951,11 +1952,20 @@ void ScreenMusic::set_volume_direct(int val, bool finished)
 
 void ScreenMusic::refresh_playback_status(bool state_changed)
 {
-    if (toggle_in_flight_ && !toggle_acknowledged_.load(std::memory_order_acquire)) return;
+    if (toggle_deadline_us_ != 0) {
+        if (esp_timer_get_time() >= toggle_deadline_us_) {
+            ESP_LOGW(TAG, "Playback toggle status timed out");
+            toggle_deadline_us_ = 0;
+            toggle_pending_ack_.store(0, std::memory_order_release);
+            ++playback_poll_generation_;
+        } else if (toggle_pending_ack_.load(std::memory_order_acquire) != 0) {
+            return;
+        }
+    }
     const auto generation = playback_poll_generation_;
     GeneralServices::get_playback_status([this, state_changed, generation](const GeneralServices::PlaybackStatus &status) {
         if (generation != playback_poll_generation_) return;
-        toggle_in_flight_ = false;
+        toggle_deadline_us_ = 0;
         auto &session = media::MusicSession::get_instance();
         session.note_watch_playback(status.url, status.state, status.elapsed_ms, local_duration_ms_);
         const auto snap = session.snapshot(false);
@@ -2237,8 +2247,6 @@ void ScreenMusic::update_ui()
     }
     if (is_active_.load(std::memory_order_acquire)) {
         eq_.set_playing(playing && view_ == View::Player);
-        if (playing) orbital_ring_.start_spin(true);
-        else orbital_ring_.stop_spin();
     }
     if (ext_vol_slider_ && view_ == View::Extension && ext_tab_ == ExtTab::Volume) {
         lv_slider_set_value(ext_vol_slider_, volume_, LV_ANIM_OFF);
@@ -2386,7 +2394,6 @@ bool ScreenMusic::on_enter(const std::string &from_state, const std::string &)
 bool ScreenMusic::on_exit(const std::string &, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
-    orbital_ring_.stop_spin();
     eq_.stop();
     progress_dragging_ = false;
     ++*track_scan_request_;

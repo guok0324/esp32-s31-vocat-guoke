@@ -248,75 +248,7 @@ void Display::start_boot_splash()
     lv_anim_set_path_cb(&a_disc, lv_anim_path_overshoot);
     lv_anim_start(&a_disc);
 
-    /* 2. Bold 8px solid bezel energy ring (348x348, R=174 safe circular bezel) + gliding highlight comet */
-    lv_obj_t *outer_arc = lv_arc_create(boot_stage_);
-    lv_obj_set_size(outer_arc, 348, 348);
-    lv_obj_center(outer_arc);
-    lv_arc_set_rotation(outer_arc, 270);
-    lv_arc_set_bg_angles(outer_arc, 0, 360);
-    lv_arc_set_range(outer_arc, 0, 360);
-    lv_arc_set_value(outer_arc, 0);
-    lv_obj_remove_style(outer_arc, nullptr, LV_PART_KNOB);
-    lv_obj_remove_flag(outer_arc, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(outer_arc, 8, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(0x0E1E32), LV_PART_MAIN);
-    lv_obj_set_style_arc_opa(outer_arc, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(outer_arc, 8, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(th.accent), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(outer_arc, true, LV_PART_INDICATOR);
-
-    lv_anim_t a_ring;
-    lv_anim_init(&a_ring);
-    lv_anim_set_var(&a_ring, outer_arc);
-    lv_anim_set_exec_cb(&a_ring, [](void *obj, int32_t v) {
-        lv_arc_set_value(static_cast<lv_obj_t *>(obj), v);
-    });
-    lv_anim_set_values(&a_ring, 0, 360);
-    lv_anim_set_delay(&a_ring, 110);
-    lv_anim_set_duration(&a_ring, 760);
-    lv_anim_set_path_cb(&a_ring, lv_anim_path_ease_out);
-    lv_anim_start(&a_ring);
-
-    /* Gliding bright comet highlight hugging the bold outer band */
-    lv_obj_t *comet_arc = lv_arc_create(boot_stage_);
-    lv_obj_set_size(comet_arc, 344, 344);
-    lv_obj_center(comet_arc);
-    lv_arc_set_rotation(comet_arc, 270);
-    lv_arc_set_bg_angles(comet_arc, 0, 360);
-    lv_arc_set_angles(comet_arc, 0, 56);
-    lv_obj_remove_style(comet_arc, nullptr, LV_PART_KNOB);
-    lv_obj_remove_flag(comet_arc, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(comet_arc, 4, LV_PART_MAIN);
-    lv_obj_set_style_arc_opa(comet_arc, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(comet_arc, 4, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(comet_arc, lv_color_hex(0xE8F9FF), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(comet_arc, LV_OPA_TRANSP, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(comet_arc, true, LV_PART_INDICATOR);
-
-    lv_anim_t a_copa;
-    lv_anim_init(&a_copa);
-    lv_anim_set_var(&a_copa, comet_arc);
-    lv_anim_set_exec_cb(&a_copa, [](void *obj, int32_t v) {
-        lv_obj_set_style_arc_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), LV_PART_INDICATOR);
-    });
-    lv_anim_set_values(&a_copa, 0, 220);
-    lv_anim_set_delay(&a_copa, 360);
-    lv_anim_set_duration(&a_copa, 260);
-    lv_anim_start(&a_copa);
-
-    lv_anim_t a_crot;
-    lv_anim_init(&a_crot);
-    lv_anim_set_var(&a_crot, comet_arc);
-    lv_anim_set_exec_cb(&a_crot, [](void *obj, int32_t v) {
-        lv_arc_set_rotation(static_cast<lv_obj_t *>(obj), static_cast<uint32_t>(v % 360));
-    });
-    lv_anim_set_values(&a_crot, 270, 270 + 420);
-    lv_anim_set_delay(&a_crot, 340);
-    lv_anim_set_duration(&a_crot, 1780);
-    lv_anim_set_path_cb(&a_crot, lv_anim_path_ease_in_out);
-    lv_anim_start(&a_crot);
-
-    /* 3. Solid High-Contrast Cat Mascot Medallion (bright solid accent disc + crisp solid white cat + expressive eyes) */
+    /* 2. Solid High-Contrast Cat Mascot Medallion (bright solid accent disc + crisp solid white cat + expressive eyes) */
     lv_obj_t *emblem = lv_obj_create(boot_stage_);
     lv_obj_remove_style_all(emblem);
     lv_obj_set_size(emblem, 112, 112);

@@ -54,7 +54,6 @@ private:
     lv_obj_t *list_ = nullptr;
 
     /* Flagship Now-Playing Card with live 3-bar KineticEq + seekable progress slider */
-    watch_ui::OrbitalRing orbital_ring_{};
     watch_ui::KineticEq music_eq_{};
     lv_obj_t *music_card_ = nullptr;
     lv_obj_t *music_disc_ = nullptr;

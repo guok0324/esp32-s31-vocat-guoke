@@ -62,7 +62,6 @@ void ScreenNotifications::on_incoming_cloud_alert()
         if (list_) {
             lv_obj_scroll_to_y(list_, 0, LV_ANIM_OFF);
         }
-        orbital_ring_.start_spin(true);
     }
 }
 
@@ -220,8 +219,6 @@ void ScreenNotifications::build_ui()
     lv_obj_set_size(panel_, 360, 360);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Signature Watch OS v4.0 rotating perimeter orbital ring (350px hugging circular bezel) */
-    orbital_ring_.attach(panel_, 350, 3);
 
     top_pill_ = watch_ui::create_top_pill(panel_, "通知中心", 28, 146, &top_pill_lbl_, false);
     if (top_pill_) {
@@ -259,7 +256,7 @@ void ScreenNotifications::build_ui()
     lv_label_set_text(empty_sub, "提醒与媒体播控显示在此");
     lv_obj_align(empty_sub, LV_ALIGN_TOP_MID, 0, 102);
 
-    /* ---------------- Scrollable Feed (W=228 strictly inside circular orbital inner chord!) ---------------- */
+    /* ---------------- Scrollable Feed (W=228 inside the circular display!) ---------------- */
     list_ = lv_obj_create(panel_);
     lv_obj_remove_style_all(list_);
     lv_obj_set_size(list_, 228, 242);
@@ -437,7 +434,6 @@ void ScreenNotifications::apply_theme_styles()
     const auto &t = watch_ui::theme();
 
     watch_ui::apply_screen_bg(panel_);
-    orbital_ring_.restyle();
     music_eq_.restyle();
     watch_ui::restyle_top_pill(top_pill_, top_pill_lbl_, false);
     watch_ui::restyle_grab_bar(bottom_grab_);
@@ -474,7 +470,6 @@ void ScreenNotifications::apply_theme_styles()
 
 void ScreenNotifications::destroy_ui()
 {
-    orbital_ring_.destroy();
     music_eq_.destroy();
     if (root_) {
         lv_obj_delete(root_);
@@ -912,7 +907,6 @@ bool ScreenNotifications::on_enter(const std::string &from_state, const std::str
         watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Vertical, offset);
     }
     lv_screen_load(root_);
-    orbital_ring_.start_spin(false);
     last_dynamic_hash_ = 0;
     refresh_content();
 
@@ -945,7 +939,6 @@ bool ScreenNotifications::on_enter(const std::string &from_state, const std::str
 bool ScreenNotifications::on_exit(const std::string &to_state, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
-    orbital_ring_.stop_spin();
     music_eq_.stop();
     seek_dragging_.store(false, std::memory_order_release);
     if (refresh_timer_) {

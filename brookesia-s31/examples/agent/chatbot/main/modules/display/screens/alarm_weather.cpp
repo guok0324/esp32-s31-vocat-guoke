@@ -100,7 +100,6 @@ ScreenAlarm::ScreenAlarm()
         const auto &t = watch_ui::theme();
         if (root_) watch_ui::apply_screen_bg(root_);
         if (panel_) watch_ui::apply_screen_bg(panel_);
-        orbital_ring_.restyle();
         if (add_btn_) lv_obj_set_style_bg_color(add_btn_, col(t.accent), 0);
         if (add_lbl_) lv_obj_set_style_text_color(add_lbl_, col(t.accent_fg), 0);
         rebuild_list();
@@ -128,7 +127,6 @@ void ScreenAlarm::build_ui()
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
     watch_ui::apply_screen_bg(panel_);
 
-    orbital_ring_.attach(panel_, 344, 3);
 
     const auto &t = watch_ui::theme();
 
@@ -302,7 +300,6 @@ void ScreenAlarm::build_ui()
 
 void ScreenAlarm::destroy_ui()
 {
-    orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -458,7 +455,6 @@ bool ScreenAlarm::on_enter(const std::string &, const std::string &)
     }
     if (root_) watch_ui::apply_screen_bg(root_);
     if (panel_) watch_ui::apply_screen_bg(panel_);
-    orbital_ring_.start_spin(false);
     close_editor();
     rebuild_list();
     watch_ui::slide_in_x(panel_, 24, 140);
@@ -476,7 +472,6 @@ bool ScreenAlarm::on_enter(const std::string &, const std::string &)
 bool ScreenAlarm::on_exit(const std::string &, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
-    orbital_ring_.stop_spin();
     if (init_screen_) {
         lv_screen_load(init_screen_);
     }
@@ -526,8 +521,6 @@ void ScreenWeather::build_ui()
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
     watch_ui::apply_screen_bg(panel_);
 
-    /* Signature Watch OS v4.0 rotating perimeter orbital ring */
-    orbital_ring_.attach(panel_, 344, 3);
 
     /* ---------------- 4-Page Vertical Scroll Container ---------------- */
     main_scroll_ = lv_obj_create(panel_);
@@ -756,7 +749,6 @@ void ScreenWeather::build_ui()
 
 void ScreenWeather::destroy_ui()
 {
-    orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -908,7 +900,6 @@ void ScreenWeather::refresh_weather_ui()
 
     watch_ui::apply_screen_bg(root_);
     watch_ui::apply_screen_bg(panel_);
-    orbital_ring_.restyle();
     if (city_pill_) lv_obj_set_style_bg_color(city_pill_, col(t.surface), 0);
     if (city_label_) {
         lv_obj_set_style_text_color(city_label_, col(t.text), 0);
@@ -1122,7 +1113,6 @@ bool ScreenWeather::on_enter(const std::string &, const std::string &)
     watch_weather::WeatherService::get_instance().request_refresh(false);
     last_rendered_update_us_ = -1;
     refresh_weather_ui();
-    orbital_ring_.start_spin(false);
     watch_ui::slide_in_x(panel_, 24, 140);
     lv_screen_load(root_);
 
@@ -1147,7 +1137,6 @@ bool ScreenWeather::on_enter(const std::string &, const std::string &)
 bool ScreenWeather::on_exit(const std::string &, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
-    orbital_ring_.stop_spin();
     if (refresh_timer_) {
         lv_timer_delete(refresh_timer_);
         refresh_timer_ = nullptr;

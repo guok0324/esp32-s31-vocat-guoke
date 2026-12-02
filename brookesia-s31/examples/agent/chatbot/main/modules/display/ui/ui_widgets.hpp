@@ -50,33 +50,16 @@ lv_obj_t *create_accent_stripe(lv_obj_t *parent, int height, uint32_t color_hex,
 lv_obj_t *create_solid_pill(lv_obj_t *parent, const char *text, uint32_t bg_hex, uint32_t fg_hex,
                             int w, int h, lv_obj_t **label_out = nullptr);
 
-/* Signature Watch OS v4.0 perimeter orbital ring (356x356 hugging the glass bezel).
- * Spinning mode keeps the 356x356 track 100% STATIC and orbits 7 tiny micro-beads
- * along r=176 at ~18 FPS (<0.5% screen dirty area, ZERO interior widget redraws!)
- * while auto-yielding during touch/drag/scroll for 60 FPS input responsiveness.
- * Progress mode uses the static arc indicator and short-circuits unchanged pcts. */
+/* Perimeter arc for actual timer, battery and update progress. */
 struct OrbitalRing {
-    static constexpr int kBeadCount = 7;
     lv_obj_t *arc = nullptr;
-    lv_obj_t *beads[kBeadCount] = {};
-    lv_timer_t *spin_timer = nullptr;
-    int diameter_px = 356;
-    int angle_deg = 270;
-    bool spinning = false;
-    bool fast_spin = false;
-    bool progress_mode = false;
     int progress_pct = -1;
     uint32_t color_override = 0;
 
     void attach(lv_obj_t *parent, int diameter = 356, int width = 3);
     void restyle();
-    void start_spin(bool fast = false);
-    void stop_spin();
     void set_progress(int pct, uint32_t color_override_hex = 0);
     void destroy();
-
-private:
-    void position_beads();
 };
 
 /* Solid kinetic audio equalizer (5-bar main Music hero or 3-bar mini MinusOne/Notifications). */

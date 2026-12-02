@@ -278,8 +278,6 @@ void ScreenLauncher::build_ui()
     lv_obj_set_style_bg_opa(panel_, LV_OPA_COVER, 0);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Keep original Launcher layout, elevated with rotating orbital perimeter ring */
-    orbital_ring_.attach(panel_, 344, 3);
 
     /* Subtle top watch header */
     lv_obj_t *top_bar = lv_obj_create(panel_);
@@ -484,7 +482,6 @@ void ScreenLauncher::apply_theme_styles()
     if (!panel_) return;
     const auto &t = watch_ui::theme();
     watch_ui::apply_screen_bg(panel_);
-    orbital_ring_.restyle();
     if (top_bar_) {
         lv_obj_set_style_bg_color(top_bar_, watch_ui::lv_col(t.bg), 0);
     }
@@ -515,7 +512,6 @@ void ScreenLauncher::apply_theme_styles()
 
 void ScreenLauncher::destroy_ui()
 {
-    orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -631,7 +627,6 @@ bool ScreenLauncher::on_enter(const std::string &from_state, const std::string &
         }
     }
     lv_screen_load(root_);
-    orbital_ring_.start_spin(false);
     if (!follow) {
         refresh_header();
         if (!from_emote && panel_ != nullptr) {
@@ -695,7 +690,6 @@ bool ScreenLauncher::on_exit(const std::string &to_state, const std::string &act
     BROOKESIA_LOGI("Exiting '%1%' to '%2%' with action '%3%'", get_name(), to_state, action);
 
     is_active_.store(false, std::memory_order_release);
-    orbital_ring_.stop_spin();
     if (clock_timer_ != nullptr) {
         lv_timer_delete(clock_timer_);
         clock_timer_ = nullptr;

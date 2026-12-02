@@ -58,7 +58,6 @@ private:
     int last_front_idx_ = -1;
 
     /* Card 0: Mini Music (with live KineticEq!) */
-    watch_ui::OrbitalRing orbital_ring_{};
     watch_ui::KineticEq music_eq_{};
     lv_obj_t *music_disc_ = nullptr;
     lv_obj_t *music_disc_ico_ = nullptr;

@@ -5,7 +5,7 @@
 **基于 ESP32-S31 的 1.85 寸 360×360 圆屏 AI 桌面萌宠伙伴开源固件与云端协同平台**
 
 [![Chip](https://img.shields.io/badge/Chip-ESP32--S31-E7352C?style=flat-square&logo=espressif&logoColor=white)](https://www.espressif.com/)
-[![Version](https://img.shields.io/badge/Watch%20OS-v4.0.7-0071E3?style=flat-square)](https://vocat.yqreal.top)
+[![Version](https://img.shields.io/badge/Watch%20OS-v4.0.8-0071E3?style=flat-square)](https://vocat.yqreal.top)
 [![Display](https://img.shields.io/badge/Display-360%C3%97360%20Round%20Touch-21C65A?style=flat-square)](#-硬件规格与分区布局)
 [![Cloud](https://img.shields.io/badge/Cloud%20Console-vocat.yqreal.top-0D9488?style=flat-square)](https://vocat.yqreal.top)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-FF5500?style=flat-square)](LICENSE)
@@ -18,7 +18,7 @@
 
 ## ✨ 界面与主题展示
 
-> 本项目内置 1:1 像素级 HTML 圆屏交互模拟器（新版 v4.0 星环动效模拟器 [`docs/ui_simulator_v4.html`](docs/ui_simulator_v4.html) / 经典版 [`docs/ui_simulator.html`](docs/ui_simulator.html)），浏览器双击即可直接体验全套页面、手势跟手过渡与三套主题切换；你也可以访问官网 👉 **[https://vocat.yqreal.top](https://vocat.yqreal.top)** 体验动态交互预览。
+> 浏览器可预览圆屏布局、手势转场和三套主题。v4.0.8 的手表界面保留表情、转场、均衡条和进度显示，移除了持续旋转的装饰边框。 [v4.0 界面模拟器](docs/ui_simulator_v4.html) · [经典版](docs/ui_simulator.html) · [官网](https://vocat.yqreal.top)
 
 ### 1. 三套可热切换视觉主题
 

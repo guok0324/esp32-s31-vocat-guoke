@@ -385,6 +385,16 @@ if(CONFIG_CODEC_DATA_ADC_SUPPORT)
     )
 endif()
 
+if(CONFIG_BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_IMPL)
+    foreach(_av_processor IN ITEMS av_processor jason-mao__av_processor)
+        brookesia_hal_adaptor_apply_component_patch(${_av_processor}
+            ${COMPONENT_DIR}/tools/av_processor_resume_pacing.patch
+            src/audio_processor.c
+            REQUIRED
+        )
+    endforeach()
+endif()
+
 if(CONFIG_BROOKESIA_HAL_ADAPTOR_ENABLE_VIDEO_DEVICE AND
    CONFIG_BROOKESIA_HAL_ADAPTOR_VIDEO_ENABLE_ENCODER_IMPL)
     # av_processor 0.7.0 only considers stream mode "running", so its public

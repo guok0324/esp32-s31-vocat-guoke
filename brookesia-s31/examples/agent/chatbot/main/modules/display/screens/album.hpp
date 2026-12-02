@@ -95,7 +95,6 @@ private:
 
     /* ---- Grid Preview View ---- */
     lv_obj_t *grid_view_ = nullptr;
-    watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *grid_scroll_ = nullptr;
     lv_obj_t *grid_pill_ = nullptr;
     lv_obj_t *grid_pill_lbl_ = nullptr;

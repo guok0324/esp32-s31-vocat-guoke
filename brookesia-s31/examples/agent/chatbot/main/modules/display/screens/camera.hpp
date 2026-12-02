@@ -35,7 +35,6 @@ private:
 
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
-    watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *image_ = nullptr;
     lv_obj_t *title_ = nullptr;
     lv_obj_t *status_ = nullptr;

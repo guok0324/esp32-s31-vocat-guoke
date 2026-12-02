@@ -39,7 +39,6 @@ private:
     lv_obj_t *bg_emote_img_ = nullptr;
     lv_image_dsc_t bg_emote_dsc_{};
     lv_obj_t *panel_ = nullptr;
-    watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *menu_ = nullptr;
     lv_obj_t *top_bar_{nullptr};
     lv_obj_t *time_label_ = nullptr;

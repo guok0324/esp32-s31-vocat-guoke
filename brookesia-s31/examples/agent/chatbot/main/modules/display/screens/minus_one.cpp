@@ -34,7 +34,7 @@ static constexpr const char *kWdays[7] = {"周日", "周一", "周二", "周三"
 
 /* Clean non-overlapping circular-safe vertical card flow (zero Z-clipping / zero ring collision):
  * - Pinned top date pill: y = 14..42 (outside scroll_ so cards never scroll over it)
- * - Scrollable viewport:  y = 48..320 (cleanly clipped inside the 356px outer orbital ring)
+ * - Scrollable viewport:  y = 48..320 (clipped inside the round display)
  * - Card width:           244px (strictly inside circular chord for y = 52..314)
  * - Cards stacked cleanly with 10px gaps: Weather (82) -> Music (108) -> Alarm (86) -> Timer (86) */
 constexpr int kCardW      = 244;
@@ -91,8 +91,6 @@ void ScreenMinusOne::build_ui()
     lv_obj_set_size(panel_, round_ui::kScreenSize, round_ui::kScreenSize);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Signature Watch OS v4.0 rotating perimeter orbital ring (356px outer bezel) */
-    orbital_ring_.attach(panel_, 356, 3);
 
     /* ================= Top Centered Date Pill (Pinned cleanly above scroll viewport) ================= */
     date_pill_ = watch_ui::create_top_pill(panel_, "11月25日 · 周三", 14, 160, &date_label_, false);
@@ -321,7 +319,6 @@ void ScreenMinusOne::apply_theme_styles()
     const auto &t = watch_ui::theme();
 
     watch_ui::apply_screen_bg(panel_);
-    orbital_ring_.restyle();
     music_eq_.restyle();
     watch_ui::restyle_top_pill(date_pill_, date_label_, false);
 
@@ -380,7 +377,6 @@ void ScreenMinusOne::layout_stacked_deck(bool)
 
 void ScreenMinusOne::destroy_ui()
 {
-    orbital_ring_.destroy();
     music_eq_.destroy();
     if (root_) {
         lv_obj_delete(root_);
@@ -628,7 +624,6 @@ bool ScreenMinusOne::on_enter(const std::string &from_state, const std::string &
     watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Horizontal, init_x);
 
     lv_screen_load(root_);
-    orbital_ring_.start_spin(false);
 
     if (!refresh_timer_) {
         refresh_timer_ = lv_timer_create([](lv_timer_t *t) {
@@ -681,7 +676,6 @@ bool ScreenMinusOne::on_enter(const std::string &from_state, const std::string &
 bool ScreenMinusOne::on_exit(const std::string &to_state, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
-    orbital_ring_.stop_spin();
     music_eq_.stop();
     Display::get_instance().follow_settling_ = false;
     if (scroll_) {

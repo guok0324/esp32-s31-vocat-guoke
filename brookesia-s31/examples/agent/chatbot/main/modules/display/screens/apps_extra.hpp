@@ -129,8 +129,6 @@ private:
     lv_obj_t *local_view_ = nullptr;
     lv_obj_t *vol_overlay_ = nullptr;
 
-    /* Orbital Kinetic v4.0 primitives */
-    watch_ui::OrbitalRing orbital_ring_{};
     watch_ui::KineticEq eq_{};
     lv_obj_t *prev_btn_ = nullptr;
     lv_obj_t *next_btn_ = nullptr;
@@ -238,8 +236,8 @@ private:
     bool progress_dragging_ = false;
     int64_t seek_guard_until_us_ = 0;
     int64_t toggle_guard_until_us_ = 0;
-    bool toggle_in_flight_ = false;
-    std::atomic<bool> toggle_acknowledged_{false};
+    int64_t toggle_deadline_us_ = 0;
+    std::atomic<uint32_t> toggle_pending_ack_{0};
     std::atomic<bool> playback_refresh_requested_{false};
     uint32_t playback_poll_generation_ = 0;
     std::string playback_url_;
@@ -381,7 +379,6 @@ private:
     lv_obj_t *root_ = nullptr;
     lv_obj_t *panel_ = nullptr;
     lv_obj_t *scroll_ = nullptr;
-    watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *title_label_ = nullptr;
     lv_obj_t *hero_card_ = nullptr;
     lv_obj_t *hero_title_ = nullptr;

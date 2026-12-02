@@ -1,0 +1,64 @@
+--- a/src/audio_processor.c
++++ b/src/audio_processor.c
+@@ -9,6 +9,7 @@
+ #include <string.h>
+ #include <inttypes.h>
+ #include <limits.h>
++#include <stdatomic.h>
+ #include "esp_err.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/event_groups.h"
+@@ -105,7 +106,7 @@
+
+ struct audio_play_s {
+     esp_asp_handle_t           player;
+-    enum audio_play_state_e    state;
++    _Atomic enum audio_play_state_e state;
+     esp_gmf_pool_handle_t      pool;
+ #if CONFIG_AUDIO_HLS_ENABLE
+     uint32_t                   hls_last_format;
+@@ -528,7 +529,6 @@
+     }
+     esp_err_t err = esp_audio_simple_player_resume(resume->player);
+     if (err == ESP_OK) {
+-        resume->state = AUDIO_RUN_STATE_PLAYING;
+         resume->policy_paused = false;
+         ESP_LOGI(TAG, "Policy resumed player, priority:%d", resume->config.priority);
+     } else {
+@@ -992,6 +992,8 @@
+ {
+     audio_play_handle_t player = (audio_play_handle_t)ctx;
+     if (player->state != AUDIO_RUN_STATE_PLAYING || !audio_policy_can_player_output(player)) {
++        // Without a sink write to pace decoding, block for a tick so lower priorities can run.
++        vTaskDelay(1);
+         ESP_LOGD(TAG, "Audio playback is not playing, skip write");
+         return ESP_OK;
+     }
+@@ -1022,6 +1024,10 @@
+             player->state = AUDIO_RUN_STATE_IDLE;
+             player->policy_paused = false;
+             audio_policy_resume_paused_players();
++        } else if (st == ESP_ASP_STATE_RUNNING) {
++            // Resume runs this callback on the decoder before waking the control task.
++            enum audio_play_state_e expected = AUDIO_RUN_STATE_PAUSED;
++            atomic_compare_exchange_strong(&player->state, &expected, AUDIO_RUN_STATE_PLAYING);
+         }
+         if (player->config.event_cb) {
+             audio_play_state_t state = AUDIO_PLAY_STATE_IDLE;
+@@ -1939,7 +1945,7 @@
+         ESP_LOGE(TAG, "Failed to allocate audio playback handle");
+         return ESP_ERR_NO_MEM;
+     }
+-    player->state = AUDIO_RUN_STATE_CLOSED;
++    atomic_init(&player->state, AUDIO_RUN_STATE_CLOSED);
+     player->config = *config;
+
+     esp_err_t err = av_audio_playback_pool_init(&player->pool);
+@@ -2066,7 +2072,6 @@
+     }
+     esp_err_t err = esp_audio_simple_player_resume(player->player);
+     ESP_GMF_RET_ON_NOT_OK(TAG, err, {return ESP_FAIL;}, "Failed to resume player");
+-    player->state = AUDIO_RUN_STATE_PLAYING;
+     player->policy_paused = false;
+     return ESP_OK;
+ }
