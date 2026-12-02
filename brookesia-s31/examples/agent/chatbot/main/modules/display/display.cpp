@@ -550,7 +550,7 @@ bool Display::start_lvgl_display_source()
     config.tick_period_ms = 1;
     config.task_min_delay_ms = 1;
     config.task_max_delay_ms = 5;
-    config.task_stack_size = 9216;
+    config.task_stack_size = 8192;
     config.stack_in_psram = false;
     /* Double-buffered 180-line PSRAM EDMA strips (2 * 360 * 180 * 2 = 259.2 KB PSRAM, 64B aligned):
        paired with spi_display.max_transfer_sz=129600 so a full 360x360 refresh takes exactly

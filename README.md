@@ -5,7 +5,7 @@
 **基于 ESP32-S31 的 1.85 寸 360×360 圆屏 AI 桌面萌宠伙伴开源固件与云端协同平台**
 
 [![Chip](https://img.shields.io/badge/Chip-ESP32--S31-E7352C?style=flat-square&logo=espressif&logoColor=white)](https://www.espressif.com/)
-[![Version](https://img.shields.io/badge/Watch%20OS-v4.0.2-0071E3?style=flat-square)](https://vocat.yqreal.top)
+[![Version](https://img.shields.io/badge/Watch%20OS-v4.0.3-0071E3?style=flat-square)](https://vocat.yqreal.top)
 [![Display](https://img.shields.io/badge/Display-360%C3%97360%20Round%20Touch-21C65A?style=flat-square)](#-硬件规格与分区布局)
 [![Cloud](https://img.shields.io/badge/Cloud%20Console-vocat.yqreal.top-0D9488?style=flat-square)](https://vocat.yqreal.top)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-FF5500?style=flat-square)](LICENSE)
@@ -32,7 +32,7 @@
 
 ---
 
-## 🚀 核心功能亮点（v4.0.2 · Orbital Kinetic）
+## 🚀 核心功能亮点（v4.0.3 · Orbital Kinetic）
 
 - **全局星环光轨与圆屏安全无穿模美学**：全面去除空心描边方框，全套界面采用严格契合 360×360 圆屏安全弦宽的高对比无边框实心卡片、对称直立 Wi-Fi 图标、可滚动控制中心（等宽亮度/音量双滑条 + 云端提醒卡片）与旋转外圈星环光轨。
 - **零花屏定制开机动画**：上电先向屏幕刷入纯黑画面再开启背光（Recovery OTA 升级器同样全程熄屏静默刷新），彻底告别启动花屏，随后流畅呈现双轨旋转光环、实心猫耳徽章与 **`ESP32-S31 喵伴 / by guok0324`** 品牌动画。
