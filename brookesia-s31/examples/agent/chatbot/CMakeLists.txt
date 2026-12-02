@@ -19,8 +19,17 @@ if(CMAKE_HOST_WIN32)
     set(CONFIGDEP_ENABLE 0 CACHE BOOL "Disable esp-idf-configdep for Windows AUX path compatibility" FORCE)
 endif()
 
-set(PROJECT_VER "4.0.10-beta.2")
+set(PROJECT_VER "4.0.10")
 project(example_agent_chatbot)
+
+# LVGL's QR encoder exports the same symbols used by the Emote QR wrapper.
+# Keep the LVGL copy because its widget also needs the version-size helpers.
+if(CONFIG_LV_USE_QRCODE)
+    idf_component_get_property(emote_gfx_lib espressif2022__esp_emote_gfx COMPONENT_LIB)
+    get_target_property(emote_gfx_sources "${emote_gfx_lib}" SOURCES)
+    list(FILTER emote_gfx_sources EXCLUDE REGEX "/qrcodegen[.]c$")
+    set_property(TARGET "${emote_gfx_lib}" PROPERTY SOURCES "${emote_gfx_sources}")
+endif()
 
 # Temporary workaround for `espressif__mcp-c-sdk` stringop-truncation warning
 idf_build_set_property(COMPILE_OPTIONS -Wno-error=stringop-truncation APPEND)

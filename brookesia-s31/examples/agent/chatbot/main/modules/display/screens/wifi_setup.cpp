@@ -15,6 +15,9 @@
 #include "brookesia/service_helper/network/wifi.hpp"
 #include "modules/display/display.hpp"
 #include "wifi_setup.hpp"
+#include "modules/display/ui/ui_widgets.hpp"
+#include "modules/display/ui/ui_theme.hpp"
+#include "modules/wifi_provisioning.hpp"
 
 using namespace esp_brookesia;
 using WifiHelper = service::helper::Wifi;
@@ -123,6 +126,10 @@ ScreenWifi::~ScreenWifi()
 
 void ScreenWifi::stop_timers()
 {
+    if (connection_dialog_) {
+        lv_obj_delete(connection_dialog_);
+        connection_dialog_ = nullptr;
+    }
     if (info_timer_ != nullptr) {
         lv_timer_delete(info_timer_);
         info_timer_ = nullptr;
@@ -422,8 +429,43 @@ void ScreenWifi::build_keyboard()
     }, this);
 }
 
+void ScreenWifi::show_connection_dialog(const char *text, bool awaiting)
+{
+    if (connection_dialog_) lv_obj_delete(connection_dialog_);
+    const auto &theme = watch_ui::theme();
+    connection_dialog_ = lv_obj_create(root_);
+    lv_obj_remove_style_all(connection_dialog_);
+    lv_obj_set_size(connection_dialog_, 360, 360);
+    lv_obj_set_style_bg_color(connection_dialog_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(connection_dialog_, LV_OPA_80, 0);
+    lv_obj_remove_flag(connection_dialog_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(connection_dialog_, LV_OBJ_FLAG_CLICKABLE);
+
+    auto *card = lv_obj_create(connection_dialog_);
+    watch_ui::apply_theme_card(card, true, 22);
+    lv_obj_set_size(card, 228, 142);
+    lv_obj_center(card);
+    auto *title = lv_label_create(card);
+    lv_obj_set_style_text_font(title, &font_ui_20, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(awaiting ? theme.text : theme.success), 0);
+    lv_label_set_text(title, text);
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, -21);
+    auto *network = lv_label_create(card);
+    lv_obj_set_width(network, 196);
+    lv_label_set_long_mode(network, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(network, &font_ui_14, 0);
+    lv_obj_set_style_text_color(network, lv_color_hex(theme.text_sub), 0);
+    lv_obj_set_style_text_align(network, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(network, watch_ui::sanitize_text(ssid_, &font_ui_14).c_str());
+    lv_obj_align(network, LV_ALIGN_CENTER, 0, 20);
+}
+
 void ScreenWifi::set_status(const char *text, uint32_t color_hex)
 {
+    if (connection_dialog_) {
+        lv_obj_delete(connection_dialog_);
+        connection_dialog_ = nullptr;
+    }
     if (status_label_ != nullptr) {
         lv_label_set_text(status_label_, text ? text : "");
         lv_obj_set_style_text_color(status_label_, lv_color_hex(color_hex), 0);
@@ -569,7 +611,7 @@ void ScreenWifi::on_wifi_general_event(const std::string &general_event)
             lv_timer_delete(connect_timeout_timer_);
             connect_timeout_timer_ = nullptr;
         }
-        set_status("已连接", C_GREEN);
+        show_connection_dialog("Wi-Fi 已连接", false);
         if (connect_label_ != nullptr) {
             lv_label_set_text(connect_label_, "已连接");
         }
@@ -578,7 +620,14 @@ void ScreenWifi::on_wifi_general_event(const std::string &general_event)
             if (self != nullptr) {
                 self->auto_back_timer_ = nullptr;
                 if (self->active_) {
-                    Display::get_instance().trigger_ui_action("ScrollRight");
+                    auto &display = Display::get_instance();
+                    if (WifiProvisioning::get_instance().finish_first_manual_setup()) {
+                        std::string target;
+                        std::string error;
+                        display.open_app("emote", target, error);
+                    } else {
+                        display.trigger_ui_action("ScrollRight");
+                    }
                 }
             }
         }, 1200, this);
@@ -615,7 +664,7 @@ void ScreenWifi::submit()
     busy_ = true;
     waiting_disconnect_ = false;
     waiting_start_ = false;
-    set_status("正在连接...", C_GREEN);
+    show_connection_dialog("正在连接 Wi-Fi…", true);
     if (connect_label_ != nullptr) {
         lv_label_set_text(connect_label_, "连接中");
     }

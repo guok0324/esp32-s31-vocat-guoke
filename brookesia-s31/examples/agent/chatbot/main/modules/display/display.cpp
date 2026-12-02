@@ -34,6 +34,7 @@
 #include "screens/files.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/cloud/intercom.hpp"
+#include "modules/wifi_provisioning.hpp"
 #include "esp_heap_caps.h"
 
 extern lv_font_t font_ui_14;
@@ -549,6 +550,7 @@ void Display::finish_boot_splash()
     if (target == DrawSource::Emote && EmoteHelper::is_available()) {
         EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
     }
+    WifiProvisioning::get_instance().show_first_setup_if_needed();
 }
 
 bool Display::start_display_service()
@@ -1169,7 +1171,19 @@ void Display::queue_gesture(const GestureInfo &info)
 
 void Display::handle_gesture(const GestureInfo &info)
 {
-    if (watch_intercom::foreground_call()) return;
+    if (WifiProvisioning::get_instance().setup_open()) {
+        const int dx = info.stop_x - info.start_x;
+        const int dy = info.stop_y - info.start_y;
+        if (info.event_type == GestureEventType::Release && dx >= 54 && dx > std::abs(dy)) {
+            send_display_task([]() { WifiProvisioning::get_instance().close_setup_page(); });
+        }
+        gesture_consumed_ = true;
+        return;
+    }
+    if (watch_intercom::foreground_call() || watch_intercom::monitor_page_visible()) {
+        gesture_consumed_ = true;
+        return;
+    }
     if (!ui_state_machine_ || boot_splash_active_.load(std::memory_order_acquire)) {
         return;
     }
@@ -1458,6 +1472,8 @@ bool Display::start_ui_state_machine()
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_edge_scroll_right, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_back_to_emote, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_music, screen_music->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_settings, screen_settings->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_settings->get_name(), action_back_to_notifications, screen_notifications->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_alarm, screen_alarm->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_timer, screen_timer->get_name()), false, "Failed to add transition");
 
@@ -1816,7 +1832,7 @@ bool Display::start_ui_state_machine()
 
 bool Display::trigger_ui_action(const std::string &action)
 {
-    if (watch_intercom::foreground_call()) return false;
+    if (watch_intercom::foreground_call() || watch_intercom::monitor_page_visible()) return false;
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
     BROOKESIA_CHECK_NULL_RETURN(ui_state_machine_, false, "State machine is not created");
@@ -1896,6 +1912,9 @@ bool Display::trigger_ui_action(const std::string &action)
                             : ((settings_entry_screen_ == kLauncher)
                                    ? BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher)
                                    : BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote));
+        if (settings_entry_screen_ == kNotifications) {
+            mapped_action = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToNotifications);
+        }
         BROOKESIA_LOGI("Settings exit -> %1% (entry='%2%')", mapped_action, settings_entry_screen_);
     } else if (cur == kWifiList && ((action == kScrollRight) || (action == kEdgeScrollRight))) {
         if (wifi_list_entry_screen_ == kControlCenter) {
@@ -2429,6 +2448,15 @@ bool Display::send_display_task(esp_brookesia::lib_utils::TaskScheduler::OnceTas
 bool Display::post_backend_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task)
 {
     return task_scheduler_ && task_scheduler_->post(std::move(task));
+}
+
+void Display::open_binding_or_update(bool binding)
+{
+    const auto current = current_screen_name();
+    if (!screen_settings_ || (current != "Emote" && current != "Settings" &&
+                              current != "Notifications" && current != "Launcher")) return;
+    screen_settings_->open_binding_or_update(binding, current == "Settings");
+    if (current != "Settings") trigger_ui_action("OpenSettings");
 }
 
 void Display::force_lvgl_overlay(bool enable)

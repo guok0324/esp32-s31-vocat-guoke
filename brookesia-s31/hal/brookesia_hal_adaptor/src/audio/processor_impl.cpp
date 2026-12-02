@@ -462,17 +462,19 @@ void AudioProcessorCore::close_common()
     is_opened_ = false;
 }
 
-bool AudioProcessorCore::read_voice_pcm(int16_t *samples, size_t count)
+bool AudioProcessorCore::read_voice_pcm(int16_t *samples, size_t count, int16_t *reference)
 {
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_HIFI_48K_MODE && BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
     std::lock_guard lock(mutex_);
     if (!is_opened_ || is_encoder_started_ || !decimate_48k_to_16k_ || !samples || count > 320) return false;
     const auto &layout = recorder_iface_->get_info().mic_layout;
     const auto mic = layout.find('M');
-    if (mic >= kDecimSlots) return false;
+    const auto ref = layout.find('R');
+    if (mic >= kDecimSlots || (reference && ref >= kDecimSlots)) return false;
     int32_t pcm[320 * kDecimSlots];
     if (!read_and_decimate_48k_to_16k(reinterpret_cast<uint8_t *>(pcm), count * kDecimSlots * sizeof(int32_t))) return false;
     for (size_t i = 0; i < count; ++i) {
+        if (reference) reference[i] = static_cast<int16_t>(pcm[i * kDecimSlots + ref] >> 16);
         samples[i] = static_cast<int16_t>(pcm[i * kDecimSlots + mic] >> 16);
     }
     return true;

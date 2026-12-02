@@ -678,6 +678,10 @@ const PLAYLIST = [
 ];
 
 const SCREENS = [
+  { id: 'setup', label: '首次连接 Wi-Fi' },
+  { id: 'setup_qr', label: '二维码配网' },
+  { id: 'xiaozhi', label: '小智绑定' },
+  { id: 'remote_view', label: '远程查看' },
   { id: 'music', label: '音乐 · 主屏' },
   { id: 'music_ext', label: '音乐 · 左滑扩展' },
   { id: 'weather', label: '天气 · 实况主屏' },
@@ -793,6 +797,47 @@ function renderScreenHtml(scrId) {
   const tr = PLAYLIST[st.trackIdx];
   const city = CITIES[st.cityIdx];
   const clock = nowHM();
+
+  const watchButton = (text, action, primary = false) =>
+    `<button type="button" class="w-pill-btn ${primary ? 'accent' : ''}" style="min-height:48px"
+      data-act="${action}" data-hit>${text}</button>`;
+  if (scrId === 'setup' || scrId === 'setup_qr' || scrId === 'setup_password') {
+    const qrPage = scrId === 'setup_qr';
+    const passwordPage = scrId === 'setup_password';
+    const joining = st.setupJoining;
+    return `<div class="w-page" style="justify-content:center;gap:12px;text-align:center">
+      <div class="w-title" style="margin:0">${qrPage ? '二维码配网' : '连接 Wi-Fi'}</div>
+      ${qrPage ? `
+        <div style="font-size:14px;line-height:1.45">连接热点：<br>ESP32-S31 喵伴-guok0324</div>
+        <div style="display:grid;place-items:center;width:116px;height:116px;background:#fff;color:#151515;font-size:14px">二维码位置</div>
+        <small style="font-size:14px;color:var(--w-sub)">未弹出网页？打开 192.168.4.1</small>
+        <div style="display:flex;gap:10px">${watchButton('退出配网','go_setup')}${watchButton('模拟已连接','setup_bound',true)}</div>` : passwordPage ? `
+        <input type="password" aria-label="Wi-Fi 密码" placeholder="Wi-Fi 密码" style="width:180px;padding:12px;border-radius:10px" />
+        ${watchButton('连接','setup_connect',true)}${watchButton('返回','go_setup')}
+        ${joining ? `<div class="w-modal"><strong style="font-size:20px">${joining === 'done' ? 'Wi-Fi 已连接' : '正在连接 Wi-Fi…'}</strong>
+          <span style="font-size:14px;color:var(--w-sub)">家庭 Wi-Fi</span></div>` : ''}` : `
+        ${watchButton('二维码配网','go_setup_qr',true)}
+        ${watchButton('输入 Wi-Fi 密码','go_setup_password')}
+        ${watchButton('稍后','go_emote')}`}
+    </div>`;
+  }
+
+  if (scrId === 'xiaozhi' || scrId === 'remote_view') {
+    const confirmed = st.viewConfirm;
+    return scrId === 'xiaozhi' ? `<div class="w-page" style="justify-content:center;gap:15px;text-align:center">
+      <div class="w-title" style="margin:0">小智绑定</div>
+      <strong style="font-size:28px">${st.xiaozhiActivated ? '小智已绑定' : '012 345'}</strong>
+      <span style="font-size:14px;line-height:1.4;color:var(--w-sub)">${st.xiaozhiActivated ? '回到表盘开始对话' : 'xiaozhi.me<br>智能体 → 添加设备'}</span>
+      ${watchButton(st.xiaozhiActivated ? '完成' : '模拟激活',st.xiaozhiActivated ? 'go_emote' : 'xz_activate',true)}
+    </div>` : `<div class="w-page" style="justify-content:center;gap:12px;text-align:center">
+      <div style="font-size:14px"><i style="display:inline-block;width:8px;height:8px;background:#f7455a;border-radius:50%"></i> 实时</div>
+      <div style="color:var(--w-accent)">${IC.cam}</div>
+      <strong style="font-size:20px">${confirmed ? '结束远程查看？' : '远程查看中'}</strong>
+      <span style="font-size:14px;color:var(--w-sub)">${confirmed ? '结束后将关闭摄像头与对讲' : st.viewMuted ? '手表麦克风已关' : '手表麦克风已开'}</span>
+      <div style="display:flex;gap:10px">${watchButton(confirmed ? '继续查看' : st.viewMuted ? '开启收音' : '关闭收音','view_mic',true)}
+        ${watchButton(confirmed ? '确认结束' : '结束查看','view_stop')}</div>
+    </div>`;
+  }
 
   if (scrId === 'music') {
     return `
@@ -1183,8 +1228,8 @@ function renderScreenHtml(scrId) {
         ${orbitalSvg({ fast: false })}
         <div class="w-page" style="justify-content:center;gap:14px;">
           <div class="w-title" style="margin:0;">云端绑定</div>
-          <div class="w-row solid-accent" style="width:236px;flex-direction:column;align-items:center;gap:6px;padding:14px;border-radius:20px;">
-            <span style="font-size:12px;font-weight:700;opacity:0.8;">设备号 · vocat.yqreal.top</span>
+          <div class="w-row" style="width:236px;flex-direction:column;align-items:center;gap:6px;padding:14px;border-radius:20px;">
+            <span style="font-size:14px;color:var(--w-sub)">vocat.yqreal.top/console</span>
             <span class="mono" style="font-size:17.5px;font-weight:800;">VC-XXXX-XXXX-XXXX</span>
           </div>
           <div style="font-size:13px;color:var(--w-sub);text-align:center;">
@@ -1201,6 +1246,11 @@ function renderScreenHtml(scrId) {
       <div class="w-page">
         <div class="w-title" style="margin-bottom:8px;">系统设置</div>
         <div class="w-scroll">
+          ${[['Wi-Fi','已连接','go_setup_password',IC.wifi],['二维码配网','','go_setup_qr',IC.wifi],
+            ['蓝牙','关闭','go_control',IC.bt],['小智绑定',st.xiaozhiActivated ? '已绑定' : '待绑定','go_xiaozhi',IC.chat]]
+            .map(([title,state,action,icon]) => `<button type="button" class="w-row" style="border-radius:16px;min-height:56px"
+               data-act="${action}" data-hit><span style="color:var(--w-accent)">${icon}</span>
+               <strong style="flex:1;text-align:left">${title}</strong><span style="color:var(--w-sub)">${state}</span></button>`).join('')}
           <button type="button" class="w-row" style="border-radius:22px;padding:7px 11px;" data-act="cycle_theme" data-hit>
             <span class="w-ico-disc" style="background:#39BEF7;">${IC.sun}</span>
             <div style="flex:1;min-width:0;"><div class="w-row-title">主题风格</div><div class="w-row-sub">${THEMES[st.themeId].short || THEMES[st.themeId].name}</div></div>
@@ -1232,17 +1282,15 @@ function renderScreenHtml(scrId) {
       <div class="w-page">
         <div class="w-title" style="margin-bottom:8px;">系统更新</div>
         <div class="w-scroll" style="max-height:172px;padding-bottom:8px;-webkit-mask-image:none;mask-image:none;">
-          <div class="w-row solid-accent" style="flex-direction:column;align-items:center;text-align:center;gap:2px;padding:8px 10px;border-radius:18px;">
-            <span style="font-size:11.5px;font-weight:700;opacity:0.82;">${st.otaState === 'ready' ? '下载校验完成 · 待重启' : (st.otaState === 'dl' ? `后台下载中 ${st.otaPct}%` : '发现新版本')}</span>
-            <strong class="mono" style="font-size:21px;line-height:1.15;">v4.0.0</strong>
-            <span style="font-size:11.5px;opacity:0.82;">当前 v3.2.3 · 安装包 10.4 MB</span>
+          <div class="w-row" style="flex-direction:column;align-items:center;text-align:center;gap:4px;padding:12px 10px;border-radius:18px;">
+            <span style="font-size:14px;color:var(--w-sub)">已安装</span>
+            <strong class="mono" style="font-size:20px;line-height:1.15;">v4.0.10-beta.3</strong>
+            <span style="font-size:14px;color:var(--w-sub)">更新渠道  稳定版</span>
           </div>
           <div class="w-row" style="flex-direction:column;align-items:flex-start;gap:3px;padding:7px 11px;">
-            <span style="font-size:11.5px;font-weight:700;color:var(--w-accent);">更新内容</span>
+            <span style="font-size:14px;font-weight:700;color:var(--w-accent);">发现新版本 v4.0.10</span>
             <div class="w-row-sub" style="color:var(--w-text);line-height:1.45;margin-top:0;">
-              1. 全新星环动效音乐与左滑扩展<br/>
-              2. 极简星环天气与多天预报详情<br/>
-              3. 全局实心高质感卡片与防抖修复
+              首次配网与小智绑定
             </div>
           </div>
         </div>
@@ -1366,7 +1414,29 @@ function renderWatch() {
       else if (a === 'cycle_theme') return applyTheme((st.themeId + 1) % THEMES.length);
       else if (a === 'sp_cloud') st.settingsPage = 'cloud';
       else if (a === 'sp_main') st.settingsPage = 'main';
-      else if (a === 'tog_bound') { st.bound = !st.bound; document.getElementById('chkBound').checked = st.bound; }
+      else if (a === 'setup_bound') { goScreen('settings','anim-u'); st.settingsPage = 'cloud'; return renderWatch(); }
+      else if (a === 'setup_connect') {
+        if (st.setupJoining) return;
+        st.setupJoining = 'loading';
+        setTimeout(() => {
+          st.setupJoining = 'done';
+          if (st.screen === 'setup_password') renderWatch();
+          setTimeout(() => {
+            st.setupJoining = '';
+            if (st.screen === 'setup_password') { goScreen('settings','anim-u'); st.settingsPage = 'cloud'; renderWatch(); }
+          }, 900);
+        }, 900);
+      }
+      else if (a === 'xz_activate') st.xiaozhiActivated = true;
+      else if (a === 'view_mic') {
+        if (st.viewConfirm) st.viewConfirm = false;
+        else st.viewMuted = !st.viewMuted;
+      }
+      else if (a === 'view_stop') {
+        if (st.viewConfirm) { st.viewConfirm = false; return goScreen('emote','anim-l'); }
+        st.viewConfirm = true;
+      }
+      else if (a === 'tog_bound') { st.bound = !st.bound; document.getElementById('chkBound').checked = st.bound; if (st.bound) return goScreen('xiaozhi','anim-u'); }
       else if (a === 'ota_go' && st.otaState === 'avail') { startOtaDemo(); return; }
       else if (a === 'ota_go' && st.otaState === 'ready') st.otaModal = true;
       else if (a === 'ota_later') { st.otaModal = false; st.otaState = 'avail'; st.otaPct = 0; }
@@ -1438,6 +1508,8 @@ function handleSwipe(dir) {
     if (s === 'emote') return goScreen('launcher', 'anim-r');
     if (s === 'minus_one') return goScreen('emote', 'anim-r');
   } else if (dir === 'right') {
+    if (s === 'setup_qr' || s === 'setup_password') return goScreen('setup', 'anim-l');
+    if (s === 'remote_view') return goScreen('emote', 'anim-l');
     if (s === 'music_ext') return goScreen('music', 'anim-l');
     if (s === 'weather_more') return goScreen('weather', 'anim-l');
     if (s === 'emote') return goScreen('minus_one', 'anim-l');

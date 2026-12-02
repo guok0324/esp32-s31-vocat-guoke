@@ -15,11 +15,13 @@ struct Config {
     int cam_quality = 65;           // 35..92
     int cam_stream_fps = 15;        // 2..25
     int cam_orientation = 1;        // 0=none, 1=mirror_x, 2=mirror_y, 3=180
+    bool monitor_auto_open = true;
     bool cam_fullscreen = false;
     bool web_stream_enabled = true; // Controls LAN Port 81 /stream availability
     int ui_theme = 0;               // 0=Obsidian, 1=Nocturne, 2=Swiss
     std::string cloud_secret;       // 32-hex NVS auth secret for vocat.yqreal.top
     std::string ota_channel = "stable"; // "stable" or "beta"
+    std::string ignored_ota_release;
     bool cloud_guide_seen = false;  // First-boot optional cloud bind wizard dismissed/done
     uint32_t revision = 0;
 };

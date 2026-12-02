@@ -213,8 +213,10 @@ void SoftAp::set_provision_connect_status(ProvisionConnectStatus status)
         auto task_scheduler = hal->get_task_scheduler();
         BROOKESIA_CHECK_NULL_EXIT(task_scheduler, "Invalid task scheduler");
 
-        auto task = [this]() {
+        const auto session = provision_session_.load();
+        auto task = [this, session]() {
             BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+            if (session != provision_session_.load()) return;
 
             BROOKESIA_LOGI("%1% seconds later, close provision...", BROOKESIA_HAL_ADAPTOR_WIFI_SOFTAP_PROVISION_SUCCESS_CLOSE_DELAY_MS / 1000);
 
@@ -259,8 +261,10 @@ void SoftAp::trigger_provision_connect(const std::string &ssid, const std::strin
     auto task_scheduler = hal->get_task_scheduler();
     BROOKESIA_CHECK_NULL_EXIT(task_scheduler, "Invalid task scheduler");
 
-    auto task = [this, hal, ssid, password]() {
+    const auto session = provision_session_.load();
+    auto task = [this, hal, ssid, password, session]() {
         BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+        if (session != provision_session_.load()) return;
         hal->set_target_connect_ap_info(wifi::ConnectApInfo(ssid, password));
         auto result = hal->request_station_action(wifi::StationAction::Connect);
         BROOKESIA_CHECK_FALSE_EXIT(result, "Failed to trigger connect general action");
@@ -286,6 +290,7 @@ bool SoftAp::start_soft_ap_provision()
         stop_soft_ap_provision();
     });
 
+    provision_session_.fetch_add(1);
     is_softap_provision_running_ = true;
 
     /* Trigger disconnect action before starting provision. Auto-connect policy is owned by the service. */
@@ -323,6 +328,7 @@ bool SoftAp::stop_soft_ap_provision()
     BROOKESIA_CHECK_NULL_RETURN(hal, false, "Invalid WifiEspBackend pointer");
 
     /* Clean up provision servers and stop SoftAP */
+    provision_session_.fetch_add(1);
     cleanup_provision_servers();
     stop_soft_ap();
 

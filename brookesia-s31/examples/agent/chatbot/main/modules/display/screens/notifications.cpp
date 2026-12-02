@@ -18,6 +18,8 @@
 #include "modules/display/ui/ui_widgets.hpp"
 #include "modules/general_services.hpp"
 #include "modules/media/music_session.hpp"
+#include "modules/cloud/intercom.hpp"
+#include "modules/cloud/cloud_client.hpp"
 
 extern lv_font_t font_ui_14;
 extern lv_font_t font_ui_20;
@@ -700,7 +702,16 @@ void ScreenNotifications::refresh_content()
         h = fnv_mix(h, a.id);
     }
 
-    const bool has_any = show_music || !upcoming.empty() || show_timer || !alerts.empty() || notice_dismissing_;
+    const auto cloud = watch_cloud::CloudClient::get_instance().snapshot();
+    const bool xiaozhi_pending = cloud.xiaozhi_state.starts_with("pending");
+    const bool viewing = watch_cloud::CloudClient::get_instance().viewing();
+    h = fnv_mix(h, xiaozhi_pending ? 1u : 0u);
+    h = fnv_mix(h, cloud.ota_notice ? 1u : 0u);
+    for (unsigned char c : cloud.xiaozhi_code) h = fnv_mix(h, c);
+    if (cloud.ota_notice) for (unsigned char c : cloud.latest_version) h = fnv_mix(h, c);
+    h = fnv_mix(h, viewing ? (watch_intercom::monitor_talking() ? 3u : watch_intercom::monitor_mic_on() ? 2u : 1u) : 0u);
+    const bool has_any = viewing || xiaozhi_pending || cloud.ota_notice || show_music ||
+        !upcoming.empty() || show_timer || !alerts.empty() || notice_dismissing_;
     if (top_pill_lbl_) {
         char hbuf[32];
         if (!alerts.empty()) {
@@ -726,6 +737,37 @@ void ScreenNotifications::refresh_content()
         last_dynamic_hash_ = h;
         countdown_label_ = nullptr;
         lv_obj_clean(dynamic_box_);
+        if (xiaozhi_pending) {
+            const auto &theme = watch_ui::theme();
+            const auto message = cloud.xiaozhi_code.empty() ? std::string("小智待绑定") :
+                "小智绑定码 " + cloud.xiaozhi_code;
+            auto *open = watch_ui::create_solid_pill(dynamic_box_, message.c_str(), theme.surface_hi, theme.text, 210, 48);
+            lv_obj_add_event_cb(open, [](lv_event_t *) {
+                Display::get_instance().open_binding_or_update(true);
+            }, LV_EVENT_SHORT_CLICKED, nullptr);
+        }
+        if (cloud.ota_notice) {
+            const auto &theme = watch_ui::theme();
+            const auto message = "更新 v" + cloud.latest_version;
+            auto *open = watch_ui::create_solid_pill(dynamic_box_, message.c_str(), theme.accent, theme.accent_fg, 210, 48);
+            lv_obj_add_event_cb(open, [](lv_event_t *) {
+                Display::get_instance().open_binding_or_update(false);
+            }, LV_EVENT_SHORT_CLICKED, nullptr);
+            auto *ignore = watch_ui::create_solid_pill(dynamic_box_, "忽略此版本", theme.surface_hi, theme.text, 210, 48);
+            lv_obj_add_event_cb(ignore, [](lv_event_t *event) {
+                watch_cloud::CloudClient::get_instance().ignore_ota_notice();
+                static_cast<ScreenNotifications *>(lv_event_get_user_data(event))->refresh_content();
+            }, LV_EVENT_SHORT_CLICKED, this);
+        }
+        if (viewing) {
+            const auto &theme = watch_ui::theme();
+            auto *open = watch_ui::create_solid_pill(dynamic_box_, watch_intercom::monitor_talking() ?
+                "远程查看中 · 对讲" : watch_intercom::monitor_mic_on() ? "远程查看中 · 收音" : "远程查看中",
+                theme.accent, theme.accent_fg, 210, 46);
+            lv_obj_add_event_cb(open, [](lv_event_t *) { watch_intercom::show_monitor_page(); }, LV_EVENT_SHORT_CLICKED, nullptr);
+            auto *stop = watch_ui::create_solid_pill(dynamic_box_, "结束查看", theme.surface_hi, theme.text, 210, 44);
+            lv_obj_add_event_cb(stop, [](lv_event_t *) { watch_intercom::show_monitor_page(true); }, LV_EVENT_SHORT_CLICKED, nullptr);
+        }
 
         /* 1. Pushed Cloud Alerts FIRST — newest alert renders as a flagship spotlight card! */
         for (size_t idx = 0; idx < alerts.size(); ++idx) {

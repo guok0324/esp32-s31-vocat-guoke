@@ -47,7 +47,7 @@ public:
     bool stop();
     bool seek(uint64_t byte_pos);
     uint64_t get_stream_size() const;
-    bool read_voice_pcm(int16_t *samples, size_t count);
+    bool read_voice_pcm(int16_t *samples, size_t count, int16_t *reference = nullptr);
 
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
     std::vector<std::string> get_afe_wake_words();

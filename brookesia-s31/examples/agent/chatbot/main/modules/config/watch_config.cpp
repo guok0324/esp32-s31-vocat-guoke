@@ -111,11 +111,13 @@ bool write_to_nvs_on_internal_stack(const Config &snapshot)
     check_set("cam_q", nvs_set_i32(h, "cam_q", snapshot.cam_quality));
     check_set("cam_fps", nvs_set_i32(h, "cam_fps", snapshot.cam_stream_fps));
     check_set("cam_ori", nvs_set_i32(h, "cam_ori", snapshot.cam_orientation));
+    check_set("monitor_page", nvs_set_u8(h, "monitor_page", snapshot.monitor_auto_open));
     check_set("cam_fs", nvs_set_u8(h, "cam_fs", snapshot.cam_fullscreen ? 1 : 0));
     check_set("web_cam", nvs_set_u8(h, "web_cam", snapshot.web_stream_enabled ? 1 : 0));
     check_set("ui_thm", nvs_set_i32(h, "ui_thm", snapshot.ui_theme));
     check_set("cld_sec", nvs_set_str(h, "cld_sec", snapshot.cloud_secret.c_str()));
     check_set("ota_ch", nvs_set_str(h, "ota_ch", snapshot.ota_channel.c_str()));
+    check_set("ota_ignore", nvs_set_str(h, "ota_ignore", snapshot.ignored_ota_release.c_str()));
     check_set("cld_gde", nvs_set_u8(h, "cld_gde", snapshot.cloud_guide_seen ? 1 : 0));
     check_set("cfg_rev", nvs_set_u32(h, "cfg_rev", snapshot.revision));
     if (ok) {
@@ -265,12 +267,14 @@ void init()
             loaded.caiyun_api_token = read_nvs_str(h, "cy_tok", loaded.caiyun_api_token);
             loaded.cloud_secret = read_nvs_str(h, "cld_sec", loaded.cloud_secret);
             loaded.ota_channel = read_nvs_str(h, "ota_ch", loaded.ota_channel);
+            loaded.ignored_ota_release = read_nvs_str(h, "ota_ignore", "");
             int32_t iv = 0;
             if (nvs_get_i32(h, "cam_q", &iv) == ESP_OK) loaded.cam_quality = iv;
             if (nvs_get_i32(h, "cam_fps", &iv) == ESP_OK) loaded.cam_stream_fps = iv;
             if (nvs_get_i32(h, "cam_ori", &iv) == ESP_OK) loaded.cam_orientation = iv;
             if (nvs_get_i32(h, "ui_thm", &iv) == ESP_OK) loaded.ui_theme = iv;
             uint8_t uv = 0;
+            if (nvs_get_u8(h, "monitor_page", &uv) == ESP_OK) loaded.monitor_auto_open = uv != 0;
             if (nvs_get_u8(h, "cam_fs", &uv) == ESP_OK) loaded.cam_fullscreen = (uv != 0);
             if (nvs_get_u8(h, "web_cam", &uv) == ESP_OK) loaded.web_stream_enabled = (uv != 0);
             if (nvs_get_u8(h, "cld_gde", &uv) == ESP_OK) loaded.cloud_guide_seen = (uv != 0);

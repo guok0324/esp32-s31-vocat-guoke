@@ -40,12 +40,14 @@ public:
     /* Direct sub-page entry (e.g. long-pressing Bluetooth in Control Center):
      * opens directly into Bluetooth and returns straight back to caller on back. */
     void request_direct_bluetooth_page();
+    void open_binding_or_update(bool binding, bool already_in_settings);
 
 private:
     enum class Page {
         Main,
         Theme,
         Cloud,
+        XiaoZhi,
         Wifi,
         Bluetooth,
         Sound,
@@ -107,6 +109,10 @@ private:
     lv_obj_t *page_main_ = nullptr;
     lv_obj_t *page_theme_ = nullptr;
     lv_obj_t *page_cloud_ = nullptr;
+    lv_obj_t *page_xiaozhi_ = nullptr;
+    lv_obj_t *label_xiaozhi_value_ = nullptr;
+    lv_obj_t *label_xiaozhi_code_ = nullptr;
+    lv_obj_t *label_xiaozhi_hint_ = nullptr;
     lv_obj_t *page_wifi_ = nullptr;
     lv_obj_t *page_bluetooth_ = nullptr;
     lv_obj_t *page_sound_ = nullptr;
@@ -115,6 +121,7 @@ private:
     lv_obj_t *page_about_ = nullptr;
 
     lv_obj_t *label_theme_value_ = nullptr;
+    lv_obj_t *label_monitor_value_ = nullptr;
     lv_obj_t *label_cloud_value_ = nullptr;
     lv_obj_t *label_wifi_value_ = nullptr;
     lv_obj_t *label_bt_value_ = nullptr;

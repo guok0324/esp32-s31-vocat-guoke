@@ -459,7 +459,7 @@ bool XiaoZhi::on_activate()
         service::EventItemMap{
             {
                 "Code",
-                info.activation_code
+                std::string(info.activation_code ? info.activation_code : "")
             }
         });
         BROOKESIA_CHECK_FALSE_RETURN(result, true, "Failed to publish activation code received event, retry later");

@@ -117,6 +117,8 @@ public:
     /* True while user is touching, dragging, settling, or recently scrolled (decor anims yield). */
     bool is_interaction_busy() const;
     void force_lvgl_overlay(bool enable);
+    bool booting() const { return boot_splash_active_.load(); }
+    void open_binding_or_update(bool binding);
     TimerSnapshot timer_snapshot() const;
     std::string current_screen_name() const;
 

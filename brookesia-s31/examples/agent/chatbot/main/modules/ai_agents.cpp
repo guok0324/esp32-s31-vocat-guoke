@@ -38,6 +38,7 @@
 #include "modules/cloud/cloud_client.hpp"
 #include "modules/web/web_console.hpp"
 #include "ai_agents.hpp"
+#include "wifi_provisioning.hpp"
 
 using namespace esp_brookesia;
 
@@ -465,50 +466,8 @@ void AI_Agents::init_xiaozhi()
     auto activation_code_received_slot = [this](const std::string & event_name, const std::string & code) {
         BROOKESIA_LOG_TRACE_GUARD();
 
-        BROOKESIA_LOGD("Params: event_name(%1%), code(%2%)", event_name, code);
-
-        BROOKESIA_LOGI("[Agent] Got activation code: %1%", code);
-
-        if (EmoteHelper::is_available()) {
-            EmoteHelper::call_function_async(
-                EmoteHelper::FunctionId::SetEventMessage,
-                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), code
-            );
-        }
-
-        if (BtSpeakerHelper::is_available()) {
-            auto state_result = BtSpeakerHelper::call_function_sync<boost::json::object>(
-                                    BtSpeakerHelper::FunctionId::GetState
-                                );
-            if (!state_result) {
-                BROOKESIA_LOGW("BtSpeaker GetState failed: %1%", state_result.error());
-            } else {
-                BtSpeakerHelper::State state;
-                if (!BROOKESIA_DESCRIBE_FROM_JSON(*state_result, state)) {
-                    BROOKESIA_LOGW("Failed to parse BtSpeaker state");
-                } else if (state.is_connected) {
-                    return;
-                }
-            }
-        }
-
-        // Build URL list: activation.mp3 followed by digit files (0.mp3 - 9.mp3)
-        std::vector<std::string> urls;
-        urls.reserve(code.size() + 1);
-        BROOKESIA_LOGW("==================================================");
-        BROOKESIA_LOGW("XIAOZHI ACTIVATION CODE: %1%", code);
-        BROOKESIA_LOGW("==================================================");
-        urls.push_back(XIAO_ZHI_AUDIO_URL_PREFIX "activation.mp3");
-        for (char c : code) {
-            if (c >= '0' && c <= '9') {
-                urls.push_back(XIAO_ZHI_AUDIO_URL_PREFIX + std::string(1, c) + ".mp3");
-            }
-        }
-        AudioPlaybackHelper::call_function_async(
-            AudioPlaybackHelper::FunctionId::PlayUrls,
-            BROOKESIA_DESCRIBE_TO_JSON(urls).as_array(),
-            BROOKESIA_DESCRIBE_TO_JSON(AudioHelper::PlayUrlConfig{}).as_object()
-        );
+        (void)event_name;
+        watch_cloud::CloudClient::get_instance().set_xiaozhi_binding(code, false);
     };
     auto activation_code_received_connection = XiaoZhiHelper::subscribe_event(
                 XiaoZhiHelper::EventId::ActivationCodeReceived, activation_code_received_slot
@@ -681,6 +640,11 @@ bool ai_agents_is_bt_music_playing()
     return s_bt_music_playing.load(std::memory_order_acquire);
 }
 
+bool ai_agents_conversation_active()
+{
+    return s_agent_awake.load(std::memory_order_acquire);
+}
+
 bool ai_agents_is_any_music_playing()
 {
     return s_bt_music_playing.load(std::memory_order_acquire) ||
@@ -690,6 +654,12 @@ bool ai_agents_is_any_music_playing()
 void ai_agents_refresh_bt_emote_banner()
 {
     if (!EmoteHelper::is_available()) {
+        return;
+    }
+    if (watch_cloud::CloudClient::get_instance().viewing()) {
+        s_emote_music_banner_shown.store(true);
+        EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEventMessage,
+            BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Music), std::string("远程查看中～"));
         return;
     }
     /* Do not overwrite or clear active XiaoZhi wake/listening/speaking prompts when music pauses on wake-up. */
@@ -1127,6 +1097,13 @@ void AI_Agents::process_emote_when_general_event_happened()
         }
         case AgentHelper::GeneralEvent::Activated: {
             s_agent_activated_once.store(true, std::memory_order_release);
+            AgentHelper::call_function_async(AgentHelper::FunctionId::GetTargetAgent,
+                [](service::FunctionResult &&result) {
+                    if (result.success && result.has_data() &&
+                        result.get_data<std::string>() == XiaoZhiHelper::get_name()) {
+                        watch_cloud::CloudClient::get_instance().set_xiaozhi_binding("", true);
+                    }
+                });
             EmoteHelper::call_function_async(
                 EmoteHelper::FunctionId::SetEventMessage,
                 BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "小智已激活"
@@ -1609,13 +1586,16 @@ void AI_Agents::process_wifi_events()
             is_wifi_connected_ = true;
             task_func = [this]() {
                 BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-                web::WebConsole::get_instance().start();
+                if (!WifiProvisioning::get_instance().portal_using_http_port()) {
+                    web::WebConsole::get_instance().start();
+                }
                 watch_cloud::CloudClient::get_instance().start();
                 BROOKESIA_CHECK_FALSE_EXIT(start_agent(), "Failed to start agent");
             };
             break;
         }
         case WifiHelper::GeneralEvent::Disconnected: {
+            watch_cloud::CloudClient::get_instance().clear_xiaozhi_binding();
             if (!ai_agents_is_any_music_playing()) {
                 emote_message = is_unexpected ? "检测WiFi中" : "WiFi已断开";
             }
@@ -1666,58 +1646,6 @@ void AI_Agents::process_wifi_events()
         service_connections_.push_back(std::move(scan_state_conn));
     }
 
-    auto soft_ap_event_happened_slot =
-    [this](const std::string & event_name, const std::string & soft_ap_event) {
-        BROOKESIA_LOG_TRACE_GUARD();
-
-        BROOKESIA_LOGD("Params: event_name(%1%), soft_ap_event(%2%)", event_name, soft_ap_event);
-
-        WifiHelper::SoftApEvent soft_ap_event_enum;
-        auto convert_result = BROOKESIA_DESCRIBE_STR_TO_ENUM(soft_ap_event, soft_ap_event_enum);
-        BROOKESIA_CHECK_FALSE_EXIT(convert_result, "Failed to convert soft AP event: %1%", soft_ap_event);
-
-        switch (soft_ap_event_enum) {
-        case WifiHelper::SoftApEvent::Started: {
-            auto task_func = [this]() {
-                BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-                auto get_soft_ap_params_result = WifiHelper::call_function_sync<boost::json::object>(
-                                                     WifiHelper::FunctionId::GetSoftApParams
-                                                 );
-                BROOKESIA_CHECK_FALSE_EXIT(get_soft_ap_params_result, "Failed to get soft AP params");
-
-                WifiHelper::SoftApParams soft_ap_params;
-                auto parse_result = BROOKESIA_DESCRIBE_FROM_JSON(get_soft_ap_params_result.value(), soft_ap_params);
-                BROOKESIA_CHECK_FALSE_EXIT(parse_result, "Failed to parse soft AP params");
-
-                auto emote_message = (boost::format("[WiFi] SoftAP started. Please scan the QR code or connect to %1%(PWD:%2%)") %
-                                      soft_ap_params.ssid % soft_ap_params.password).str();
-                auto set_emote_result = EmoteHelper::call_function_async(
-                                            EmoteHelper::FunctionId::SetEventMessage,
-                                            BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), emote_message
-                                        );
-                BROOKESIA_CHECK_FALSE_EXIT(set_emote_result, "Failed to set event message");
-
-                std::string qr_string = "WIFI:T:nopass;S:" + soft_ap_params.ssid + ";P:" + soft_ap_params.password + ";;";
-                auto set_qr_result = EmoteHelper::call_function_async(
-                                         EmoteHelper::FunctionId::SetQrcode, qr_string
-                                     );
-                BROOKESIA_CHECK_FALSE_EXIT(set_qr_result, "Failed to set QR code");
-            };
-            auto result = task_scheduler_->post(std::move(task_func));
-            BROOKESIA_CHECK_FALSE_EXIT(result, "Failed to post task function");
-            break;
-        }
-        default:
-            break;
-        }
-    };
-    auto soft_ap_event_happened_connection = WifiHelper::subscribe_event(
-                WifiHelper::EventId::SoftApEventHappened, soft_ap_event_happened_slot
-            );
-    BROOKESIA_CHECK_FALSE_EXIT(
-        soft_ap_event_happened_connection.connected(), "Failed to subscribe to Agent WiFi soft AP event happened event"
-    );
-    service_connections_.push_back(std::move(soft_ap_event_happened_connection));
 }
 
 boost::json::object AI_Agents::get_agent_coze_info()

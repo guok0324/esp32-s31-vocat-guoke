@@ -6,6 +6,7 @@
 #pragma once
 
 #include <bitset>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -130,6 +131,7 @@ private:
 
     // Provision related
     bool is_softap_provision_running_ = false;
+    std::atomic<uint32_t> provision_session_{0};
     ProvisionConnectStatus provision_connect_status_ = ProvisionConnectStatus::Idle;
     std::string provision_connect_error_msg_;
     void *provision_httpd_ = nullptr;

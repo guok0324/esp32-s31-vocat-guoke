@@ -36,6 +36,8 @@
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/general_services.hpp"
+#include "modules/cloud/cloud_client.hpp"
+#include "modules/cloud/intercom.hpp"
 #include "modules/media/music_session.hpp"
 #include "modules/power/battery.hpp"
 #include "modules/storage/storage_manager.hpp"
@@ -548,6 +550,11 @@ esp_err_t handle_control(httpd_req_t *req)
     std::string msg = "OK";
     bool ok = true;
 
+    if ((action == "reboot" && (watch_intercom::busy() || watch_cloud::CloudClient::get_instance().viewing())) ||
+        (action == "open_app" && watch_intercom::foreground_call())) {
+        cJSON_Delete(body);
+        return send_error_json(req, "409 Conflict", "请先结束远程查看或通话");
+    }
     if (action == "open_app") {
         cJSON *japp = cJSON_GetObjectItemCaseSensitive(body, "app");
         const std::string app = (cJSON_IsString(japp) && japp->valuestring) ? japp->valuestring : "";
@@ -1071,6 +1078,7 @@ esp_err_t handle_music_search(httpd_req_t *req)
 
 esp_err_t handle_music_play(httpd_req_t *req)
 {
+    if (watch_intercom::foreground_call() || watch_intercom::monitor_talking()) return send_error_json(req, "409 Conflict", "通话占用音频输出");
     cJSON *body = nullptr;
     std::string err;
     if (!read_json_body(req, &body, err)) {
@@ -1093,6 +1101,7 @@ esp_err_t handle_music_play(httpd_req_t *req)
 
 esp_err_t handle_music_control(httpd_req_t *req)
 {
+    if (watch_intercom::foreground_call() || watch_intercom::monitor_talking()) return send_error_json(req, "409 Conflict", "通话占用音频输出");
     cJSON *body = nullptr;
     std::string err;
     if (!read_json_body(req, &body, err)) {

@@ -1,4 +1,5 @@
 #include "modules/cloud/cloud_client.hpp"
+#include "modules/wifi_provisioning.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -8,6 +9,7 @@
 #include <deque>
 #include <dirent.h>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <strings.h>
 #include <sys/select.h>
@@ -39,6 +41,8 @@
 #include "modules/alarm/alarm_manager.hpp"
 #include "modules/camera_capture.hpp"
 #include "modules/cloud/intercom.hpp"
+
+void ai_agents_refresh_bt_emote_banner();
 #include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
@@ -74,14 +78,19 @@ std::deque<std::string> s_tx_queue;
 std::atomic<bool> s_running{false};
 std::atomic<bool> s_force_reconnect{false};
 std::atomic<bool> s_ota_busy{false};
-std::atomic<bool> s_ota_autochecked{false};
+std::atomic<int64_t> s_next_ota_check_us{0};
+int64_t s_xiaozhi_expires_us = 0;
+std::string s_last_ota_alert;
 std::atomic<bool> s_guide_shown_boot{false};
 std::atomic<bool> s_auth_rejected{false};
 std::atomic<bool> s_session_welcomed{false};
 TaskHandle_t s_wss_task = nullptr;
 
 /* Cloud live camera streaming (owner-only remote monitor) */
+std::string s_view_id; // Protected by s_cam_mu
+std::atomic<bool> s_remote_view{false};
 std::atomic<bool> s_cam_streaming{false};
+std::atomic<int64_t> s_cam_frame_sent_us{0};
 std::atomic<int> s_cam_fps{10};
 std::atomic<int> s_cam_quality{60};
 constexpr size_t kCloudCamMaxFrameBytes = 90000;
@@ -321,6 +330,7 @@ cJSON *build_telemetry_json(bool include_details)
 
     cJSON_AddStringToObject(t, "device_id", dev_id.c_str());
     cJSON_AddStringToObject(t, "fw_version", fw_ver.c_str());
+    cJSON_AddBoolToObject(t, "monitor_auto_open", cfg.monitor_auto_open);
     cJSON_AddNumberToObject(t, "ui_theme", cfg.ui_theme);
     cJSON_AddNumberToObject(t, "config_revision", cfg.revision);
     cJSON_AddStringToObject(t, "ota_channel", cfg.ota_channel.c_str());
@@ -671,7 +681,7 @@ void show_bind_confirm_overlay(const std::string &req_id, const std::string &use
 
 void maybe_show_first_boot_guide()
 {
-    if (s_guide_shown_boot.exchange(true)) return;
+    if (s_guide_shown_boot.load() || WifiProvisioning::get_instance().setup_open()) return;
     const auto cfg = watch_config::get();
     if (cfg.cloud_guide_seen) return;
 
@@ -681,7 +691,11 @@ void maybe_show_first_boot_guide()
     }
 
     Display::get_instance().send_display_task([]() {
-        if (s_bind_overlay || s_guide_overlay) return;
+        if (s_bind_overlay || s_guide_overlay || watch_intercom::foreground_call() ||
+            WifiProvisioning::get_instance().setup_open() ||
+            Display::get_instance().current_screen_name() != "Emote" ||
+            CloudClient::get_instance().snapshot().bound ||
+            s_guide_shown_boot.exchange(true)) return;
         const bool on_emote = (Display::get_instance().current_screen_name() ==
                                BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote));
         s_guide_was_emote = on_emote;
@@ -713,13 +727,13 @@ void maybe_show_first_boot_guide()
         lv_obj_set_style_text_align(sub, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(sub, &font_ui_14, 0);
         lv_obj_set_style_text_color(sub, lv_color_hex(t.text_sub), 0);
-        lv_label_set_text(sub, "访问 vocat.yqreal.top\n输入下方设备号即可远程管理");
+        lv_label_set_text(sub, "vocat.yqreal.top/console\n登录后添加下方设备号");
         lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 70);
 
         /* SOLID Accent Hero Device-ID Card (ZERO wireframe green border!) */
         lv_obj_t *id_card = lv_obj_create(s_guide_overlay);
         lv_obj_remove_style_all(id_card);
-        watch_ui::apply_solid_accent_card(id_card, false, 20);
+        watch_ui::apply_theme_card(id_card, false, 20);
         lv_obj_set_size(id_card, 248, LV_SIZE_CONTENT);
         lv_obj_set_style_pad_ver(id_card, 14, 0);
         lv_obj_set_style_pad_hor(id_card, 14, 0);
@@ -731,13 +745,13 @@ void maybe_show_first_boot_guide()
 
         lv_obj_t *id_cap = lv_label_create(id_card);
         lv_obj_set_style_text_font(id_cap, &font_ui_14, 0);
-        lv_obj_set_style_text_color(id_cap, lv_color_hex(t.accent_fg), 0);
+        lv_obj_set_style_text_color(id_cap, lv_color_hex(t.text_sub), 0);
         lv_obj_set_style_text_opa(id_cap, LV_OPA_80, 0);
         lv_label_set_text(id_cap, "设备号");
 
         lv_obj_t *id_val = lv_label_create(id_card);
         lv_obj_set_style_text_font(id_val, &font_ui_20, 0);
-        lv_obj_set_style_text_color(id_val, lv_color_hex(t.accent_fg), 0);
+        lv_obj_set_style_text_color(id_val, lv_color_hex(t.text), 0);
         const std::string dev_id = watch_config::permanent_device_id();
         lv_label_set_text(id_val, dev_id.c_str());
 
@@ -801,13 +815,28 @@ void send_rpc_reply(const std::string &req_id, bool ok, cJSON *data, const std::
 void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON *params)
 {
     ESP_LOGI(TAG, "RPC cmd=%s req=%s", cmd.c_str(), req_id.c_str());
-    if (watch_intercom::foreground_call() && (cmd == "music_control" || cmd == "music_play")) {
+    const char *audio_action = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "action"));
+    const bool volume_only = audio_action && (strcmp(audio_action, "volume") == 0 || strcmp(audio_action, "mute") == 0);
+    if ((watch_intercom::foreground_call() || watch_intercom::monitor_talking()) &&
+        (cmd == "music_play" || (cmd == "music_control" && !volume_only))) {
         send_rpc_reply(req_id, false, nullptr, "手表正在通话，结束后可继续操作音乐", "intercom_busy");
         return;
     }
 
     if (cmd == "status") {
         send_rpc_reply(req_id, true, build_telemetry_json(true));
+        return;
+    }
+
+    if (cmd == "xiaozhi_binding") {
+        const auto state = CloudClient::get_instance().snapshot();
+        cJSON *reply = cJSON_CreateObject();
+        cJSON_AddStringToObject(reply, "state", state.xiaozhi_state.c_str());
+        if (!state.xiaozhi_code.empty()) {
+            cJSON_AddStringToObject(reply, "code", state.xiaozhi_code.c_str());
+            cJSON_AddNumberToObject(reply, "ttl", state.xiaozhi_ttl);
+        }
+        send_rpc_reply(req_id, true, reply);
         return;
     }
 
@@ -825,6 +854,7 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         }
         const auto result = watch_config::update_and_save_at_revision([&](watch_config::Config &c) {
             if (!params) return;
+            if (auto *v = cJSON_GetObjectItemCaseSensitive(params, "monitor_auto_open"); cJSON_IsBool(v)) c.monitor_auto_open = cJSON_IsTrue(v);
             if (cJSON *jt = cJSON_GetObjectItemCaseSensitive(params, "ui_theme"); cJSON_IsNumber(jt)) {
                 c.ui_theme = std::clamp(jt->valueint, 0, 2);
                 new_theme = c.ui_theme;
@@ -851,6 +881,11 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             return;
         }
         const bool saved = result == watch_config::SaveResult::Saved;
+        if (saved && cJSON_HasObjectItem(params, "ota_channel")) {
+            std::lock_guard<std::mutex> lock(s_mu);
+            s_snap.ota_channel = watch_config::get().ota_channel;
+            s_next_ota_check_us.store(0);
+        }
         if (saved && new_theme >= 0) {
             Display::get_instance().send_display_task([]() {
                 watch_ui::set_theme_on_lvgl(static_cast<watch_ui::ThemeId>(watch_config::get().ui_theme));
@@ -966,6 +1001,10 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         return;
     }
 
+    if (cmd == "reboot" && (watch_intercom::busy() || s_cam_streaming.load() || s_ota_busy.load())) {
+        send_rpc_reply(req_id, false, nullptr, "请先结束通话、查看或升级", "device_busy");
+        return;
+    }
     if (cmd == "reboot") {
         send_rpc_reply(req_id, true, nullptr);
         vTaskDelay(pdMS_TO_TICKS(600));
@@ -1445,15 +1484,14 @@ void report_ota_progress(const char *stage, int pct, const std::string &msg, Ota
     enqueue_tx(json_to_string_free(ev));
 }
 
-void ota_check_worker(void *)
+bool query_ota()
 {
     const auto dev_id = watch_config::permanent_device_id();
     const auto cur_ver = watch_config::firmware_version();
-    const auto ch = watch_config::get().ota_channel;
-
+    const auto channel = CloudClient::get_instance().snapshot().ota_channel;
     char url[256];
     snprintf(url, sizeof(url), "https://%s/api/ota/latest?channel=%s&ver=%s&device_id=%s",
-             kCloudHost, ch.c_str(), cur_ver.c_str(), dev_id.c_str());
+             kCloudHost, channel.c_str(), cur_ver.c_str(), dev_id.c_str());
 
     esp_http_client_config_t hc{};
     hc.url = url;
@@ -1461,78 +1499,89 @@ void ota_check_worker(void *)
     hc.crt_bundle_attach = esp_crt_bundle_attach;
     hc.buffer_size = 2048;
     hc.buffer_size_tx = 1024;
-
-    esp_http_client_handle_t client = esp_http_client_init(&hc);
     std::string body;
-    bool ok = false;
-    if (client) {
+    if (auto client = esp_http_client_init(&hc)) {
         if (esp_http_client_open(client, 0) == ESP_OK) {
             esp_http_client_fetch_headers(client);
-            const int status = esp_http_client_get_status_code(client);
-            if (status == 200) {
+            if (esp_http_client_get_status_code(client) == 200) {
                 char buf[512];
-                int n = 0;
-                while ((n = esp_http_client_read(client, buf, sizeof(buf))) > 0) {
-                    if (body.size() + n < 8192) body.append(buf, n);
+                int count;
+                while ((count = esp_http_client_read(client, buf, sizeof(buf))) > 0 && body.size() < 32768) {
+                    body.append(buf, count);
                 }
-                ok = true;
+                if (!esp_http_client_is_complete_data_received(client)) body.clear();
             }
             esp_http_client_close(client);
         }
         esp_http_client_cleanup(client);
     }
 
-    if (!ok || body.empty()) {
-        std::lock_guard<std::mutex> lock(s_mu);
-        s_snap.ota_stage = OtaStage::Error;
-        s_snap.ota_status = "检测失败 · 请检查网络";
-        s_ota_busy.store(false);
-        vTaskDelete(nullptr);
-        return;
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_Parse(body.c_str()), cJSON_Delete);
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (s_snap.ota_channel != channel) {
+        s_snap.ota_stage = OtaStage::Idle;
+        s_next_ota_check_us.store(0);
+        return false;
     }
-
-    cJSON *root = cJSON_Parse(body.c_str());
-    if (!root) {
-        std::lock_guard<std::mutex> lock(s_mu);
+    const char *actual_channel = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "channel"));
+    if (!actual_channel || !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root.get(), "ok"))) {
         s_snap.ota_stage = OtaStage::Error;
-        s_snap.ota_status = "服务器响应解析失败";
-        s_ota_busy.store(false);
-        vTaskDelete(nullptr);
-        return;
+        s_snap.ota_status = "检查失败，请稍后重试";
+        s_next_ota_check_us.store(esp_timer_get_time() + 15 * 60 * 1000000LL);
+        return false;
     }
+    const char *ver = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "version"));
+    const char *cl = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "changelog"));
+    const char *app_url = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "app_url"));
+    const char *app_sha = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "app_sha256"));
+    const auto *size = cJSON_GetObjectItemCaseSensitive(root.get(), "app_size");
 
-    const bool has_upd = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "has_update"));
-    const char *ver = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "version"));
-    const char *cl = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "changelog"));
-    const char *app_url = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "app_url"));
-    const char *app_sha = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "app_sha256"));
-    cJSON *jsz = cJSON_GetObjectItemCaseSensitive(root, "app_size");
+    s_snap.ota_channel = actual_channel;
+    s_snap.latest_version = ver ? ver : "";
+    s_snap.changelog = cl ? sanitize_watch_text(cl) : "";
+    s_snap.ota_has_update = ver && app_url && app_url[0] &&
+        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root.get(), "has_update"));
+    s_ota_url = app_url ? app_url : "";
+    s_ota_sha256 = app_sha ? app_sha : "";
+    s_ota_size = cJSON_IsNumber(size) && size->valuedouble > 0 ? static_cast<size_t>(size->valuedouble) : 0;
+    s_snap.ota_total_bytes = s_ota_size;
+    s_next_ota_check_us.store(esp_timer_get_time() + 6 * 60 * 60 * 1000000LL);
+    if (s_snap.ota_has_update) {
+        s_snap.ota_stage = OtaStage::Available;
+        s_snap.ota_status = "发现新版本 v" + s_snap.latest_version;
+    } else {
+        s_snap.ota_stage = ver ? OtaStage::UpToDate : OtaStage::NoRelease;
+        s_snap.ota_status = ver ? "订阅渠道暂无更高版本" : "订阅渠道暂无发布";
+    }
+    ESP_LOGI(TAG, "OTA checked channel=%s latest=%s update=%d",
+             s_snap.ota_channel.c_str(), s_snap.latest_version.c_str(), s_snap.ota_has_update);
+    return s_snap.ota_has_update;
+}
 
-    {
-        std::lock_guard<std::mutex> lock(s_mu);
-        s_snap.latest_version = ver ? ver : cur_ver;
-        s_snap.changelog = cl ? sanitize_watch_text(cl) : "";
-        s_snap.ota_has_update = has_upd && app_url && app_url[0] != '\0';
-        s_ota_url = app_url ? app_url : "";
-        s_ota_sha256 = app_sha ? app_sha : "";
-        s_ota_size = (cJSON_IsNumber(jsz) && jsz->valuedouble > 0) ? static_cast<size_t>(jsz->valuedouble) : 0;
-        s_snap.ota_total_bytes = s_ota_size;
-
-        if (s_snap.ota_has_update) {
-            if (!s_snap.ota_ready_to_install) {
-                s_snap.ota_stage = OtaStage::Available;
-                s_snap.ota_status = "发现新版本 v" + s_snap.latest_version;
+void ota_check_worker(void *download)
+{
+    const bool available = query_ota();
+    s_ota_busy.store(false);
+    if (available && download) CloudClient::get_instance().start_ota_async();
+    if (available && !download) {
+        const auto current = CloudClient::get_instance().snapshot();
+        const auto release = current.ota_channel + "/" + current.latest_version;
+        bool announce = false;
+        {
+            std::lock_guard<std::mutex> lock(s_mu);
+            if (current.ota_notice && s_last_ota_alert != release) {
+                s_last_ota_alert = release;
+                announce = true;
             }
-        } else {
-            s_snap.ota_ready_to_install = false;
-            s_snap.ota_stage = OtaStage::UpToDate;
-            s_snap.ota_status = "已是最新版本 v" + cur_ver;
+        }
+        if (announce && Display::get_instance().current_screen_name() == "Emote") {
+            using EmoteHelper = esp_brookesia::service::helper::ExpressionEmote;
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System),
+                std::string("发现系统更新 · 下拉查看"));
         }
     }
-
-    cJSON_Delete(root);
-    s_ota_busy.store(false);
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 struct OtaJobArgs {
@@ -1818,7 +1867,9 @@ bool ws_send_frame(esp_tls_t *tls, uint8_t opcode, const uint8_t *payload, size_
 void stop_cloud_cam_stream()
 {
     std::lock_guard<std::mutex> lock(s_cam_mu);
+    s_remote_view.store(false);
     s_cam_streaming.store(false, std::memory_order_release);
+    s_cam_frame_sent_us.store(0);
     s_cam_pending_jpeg.clear();
 }
 
@@ -1836,6 +1887,7 @@ void cloud_cam_worker(void *)
             break;
         }
         uint32_t last_sequence = 0;
+        const int64_t first_frame_start = esp_timer_get_time();
         while (s_cam_streaming.load(std::memory_order_acquire) && s_running.load(std::memory_order_acquire)) {
             const int64_t now_us = esp_timer_get_time();
             if (now_us - s_cam_last_ka_us.load(std::memory_order_acquire) > 18000000LL) {
@@ -1860,6 +1912,8 @@ void cloud_cam_worker(void *)
             size_t frame_bytes = 0;
             if (camera_capture::capture_jpeg_frame(jpg, q, false) && !jpg.empty() &&
                 jpg.size() <= kCloudCamMaxFrameBytes) {
+                if (!last_sequence) ESP_LOGI(TAG, "First cloud JPEG after camera acquire: %lld ms, %u bytes",
+                                             (esp_timer_get_time() - first_frame_start) / 1000, static_cast<unsigned>(jpg.size()));
                 last_sequence = sequence;
                 frame_bytes = jpg.size();
                 std::lock_guard<std::mutex> lock(s_cam_mu);
@@ -1883,6 +1937,7 @@ void cloud_cam_worker(void *)
         }
     }
     std::vector<uint8_t>().swap(jpg);
+    ai_agents_refresh_bt_emote_banner();
     ESP_LOGI(TAG, "Cloud camera monitor stopped");
     vTaskDeleteWithCaps(nullptr);
 }
@@ -2016,7 +2071,10 @@ void handle_server_json(const std::string &raw)
             s_snap.connected = true;
             s_snap.bound = bound;
             s_snap.owner = owner ? owner : "";
-            if (ch && ch[0] != '\0') s_snap.ota_channel = ch;
+            if (ch && s_snap.ota_channel != ch) {
+                s_snap.ota_channel = ch;
+                s_next_ota_check_us.store(0);
+            }
             s_snap.last_error.clear();
         }
         s_auth_rejected.store(false, std::memory_order_release);
@@ -2024,9 +2082,6 @@ void handle_server_json(const std::string &raw)
         ESP_LOGI(TAG, "Cloud welcome: bound=%d owner=%s ch=%s", bound ? 1 : 0, owner ? owner : "", ch ? ch : "stable");
         if (!bound) {
             maybe_show_first_boot_guide();
-        }
-        if (!s_ota_autochecked.exchange(true)) {
-            CloudClient::get_instance().check_ota_async();
         }
     } else if (mtype == "bind_request") {
         const char *rid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "req_id"));
@@ -2049,6 +2104,14 @@ void handle_server_json(const std::string &raw)
                 s_snap.owner = owner ? owner : "";
             }
             watch_alarm::AlarmManager::get_instance().push_notification("云端绑定成功", "已绑定账号: " + std::string(owner ? owner : ""), "云端");
+            watch_config::update_and_save([](watch_config::Config &c) { c.cloud_guide_seen = true; });
+            Display::get_instance().send_display_task([]() {
+                hide_guide_overlay_on_ui();
+                if (!watch_intercom::foreground_call() &&
+                    CloudClient::get_instance().snapshot().xiaozhi_state != "activated") {
+                    Display::get_instance().open_binding_or_update(true);
+                }
+            });
         }
     } else if (mtype == "intercom_invite" || mtype == "intercom_cancel") {
         const char *token = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "token"));
@@ -2081,8 +2144,22 @@ void handle_server_json(const std::string &raw)
         if (act && std::strcmp(act, "start") == 0) {
             cJSON *jfps = cJSON_GetObjectItemCaseSensitive(msg, "fps");
             cJSON *jq = cJSON_GetObjectItemCaseSensitive(msg, "quality");
+            const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "view_id"));
+            { std::lock_guard lock(s_cam_mu); s_view_id = id ? id : ""; }
+            const auto *video = cJSON_GetObjectItemCaseSensitive(msg, "video_call");
+            const bool regular = cJSON_IsBool(video) ? !cJSON_IsTrue(video) : !watch_intercom::video_call();
+            if (regular && watch_intercom::foreground_call()) return;
+            s_remote_view.store(regular);
             start_cloud_cam_stream(cJSON_IsNumber(jfps) ? jfps->valueint : 5,
                                    cJSON_IsNumber(jq) ? jq->valueint : 62);
+            if (regular && s_cam_streaming.load()) watch_intercom::monitor_started();
+        } else if (act && std::strcmp(act, "profile") == 0 && s_remote_view.load()) {
+            auto *fps = cJSON_GetObjectItemCaseSensitive(msg, "fps");
+            auto *q = cJSON_GetObjectItemCaseSensitive(msg, "quality");
+            if (cJSON_IsNumber(fps) && cJSON_IsNumber(q)) {
+                s_cam_fps.store(std::clamp(fps->valueint, 1, 18));
+                s_cam_quality.store(std::clamp(q->valueint, 30, 82));
+            }
         } else if (act && std::strcmp(act, "keepalive") == 0) {
             s_cam_last_ka_us.store(esp_timer_get_time(), std::memory_order_release);
         } else if (act && std::strcmp(act, "stop") == 0) {
@@ -2094,6 +2171,7 @@ void handle_server_json(const std::string &raw)
             watch_config::update_and_save([ch](watch_config::Config &c) { c.ota_channel = ch; });
             std::lock_guard<std::mutex> lock(s_mu);
             s_snap.ota_channel = ch;
+            s_next_ota_check_us.store(0);
         }
     } else if (mtype == "notify") {
         const char *title = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "title"));
@@ -2184,7 +2262,7 @@ void cloud_wss_task(void *)
             cJSON_AddStringToObject(hello, "fw_version", watch_config::firmware_version().c_str());
             cJSON_AddStringToObject(hello, "ota_channel", cfg.ota_channel.c_str());
             cJSON_AddBoolToObject(hello, "intercom", true);
-            cJSON_AddNumberToObject(hello, "intercom_revision", 2);
+            cJSON_AddNumberToObject(hello, "intercom_revision", 3);
             cJSON_AddItemToObject(hello, "telemetry", build_telemetry_json(false));
             const std::string htxt = json_to_string_free(hello);
             ws_send_frame(tls, 0x01, reinterpret_cast<const uint8_t *>(htxt.data()), htxt.size());
@@ -2218,15 +2296,21 @@ void cloud_wss_task(void *)
                         camera_jpeg.swap(s_cam_pending_jpeg);
                     }
                 }
-                if (!camera_jpeg.empty() && !ws_send_frame(tls, 0x02, camera_jpeg.data(), camera_jpeg.size())) {
-                    goto disconnect;
+                if (!camera_jpeg.empty()) {
+                    if (!ws_send_frame(tls, 0x02, camera_jpeg.data(), camera_jpeg.size())) goto disconnect;
+                    s_cam_frame_sent_us.store(esp_timer_get_time());
                 }
             }
 
             /* 2. Periodic keepalive ping & telemetry */
             const int64_t now = esp_timer_get_time();
+            if (s_session_welcomed.load() && now >= s_next_ota_check_us.load()) {
+                s_next_ota_check_us.store(now + 30 * 1000000LL);
+                CloudClient::get_instance().check_ota_async();
+            }
             if (now - last_ping_us >= 25000000LL) {
                 last_ping_us = now;
+                if (s_session_welcomed.load()) maybe_show_first_boot_guide();
                 const char *p = "{\"type\":\"ping\"}";
                 if (!ws_send_frame(tls, 0x01, reinterpret_cast<const uint8_t *>(p), std::strlen(p))) goto disconnect;
             }
@@ -2288,6 +2372,35 @@ disconnect:
 
 } // namespace
 
+bool CloudClient::viewing() const
+{
+    return s_remote_view.load() && s_cam_streaming.load();
+}
+
+bool CloudClient::viewing_live() const
+{
+    const auto sent = s_cam_frame_sent_us.load();
+    return viewing() && sent != 0 && esp_timer_get_time() - sent < 2500000;
+}
+
+void CloudClient::end_viewing()
+{
+    std::string id;
+    {
+        std::lock_guard lock(s_cam_mu);
+        if (!s_remote_view.exchange(false)) return;
+        id = s_view_id;
+        s_cam_streaming.store(false);
+        s_cam_frame_sent_us.store(0);
+        s_cam_pending_jpeg.clear();
+    }
+    if (!watch_intercom::foreground_call()) watch_intercom::cancel();
+    auto *event = cJSON_CreateObject();
+    cJSON_AddStringToObject(event, "type", "monitor_stopped");
+    cJSON_AddStringToObject(event, "view_id", id.c_str());
+    enqueue_tx(json_to_string_free(event));
+}
+
 CloudClient &CloudClient::get_instance()
 {
     static CloudClient inst;
@@ -2330,8 +2443,40 @@ void CloudClient::reconnect_now()
 
 CloudSnapshot CloudClient::snapshot() const
 {
+    const auto ignored = watch_config::get().ignored_ota_release;
     std::lock_guard<std::mutex> lock(s_mu);
-    return s_snap;
+    auto result = s_snap;
+    const int64_t ttl = (s_xiaozhi_expires_us - esp_timer_get_time()) / 1000000;
+    if (ttl <= 0) result.xiaozhi_code.clear();
+    result.xiaozhi_ttl = ttl > 0 ? static_cast<int>(ttl) : 0;
+    result.ota_notice = result.ota_stage == OtaStage::Available &&
+        ignored != result.ota_channel + "/" + result.latest_version;
+    return result;
+}
+
+void CloudClient::ignore_ota_notice()
+{
+    const auto current = snapshot();
+    watch_config::update_and_save([&](watch_config::Config &cfg) {
+        cfg.ignored_ota_release = current.ota_channel + "/" + current.latest_version;
+    });
+}
+
+void CloudClient::set_xiaozhi_binding(const std::string &code, bool activated)
+{
+    const bool valid = code.size() == 6 && code.find_first_not_of("0123456789") == std::string::npos;
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_snap.xiaozhi_state = activated ? "activated" : "pending";
+    s_snap.xiaozhi_code = valid && !activated ? code : "";
+    s_xiaozhi_expires_us = esp_timer_get_time() + 30 * 1000000LL;
+}
+
+void CloudClient::clear_xiaozhi_binding()
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_snap.xiaozhi_code.clear();
+    s_snap.xiaozhi_state = s_snap.xiaozhi_state.starts_with("pending") ? "pending_offline" : "offline";
+    s_xiaozhi_expires_us = 0;
 }
 
 void CloudClient::request_local_unbind()
@@ -2346,17 +2491,22 @@ void CloudClient::request_local_unbind()
     enqueue_tx("{\"type\":\"local_unbind\"}");
 }
 
-void CloudClient::check_ota_async()
+void CloudClient::check_ota_async(bool download)
 {
     if (watch_intercom::busy()) return;
     if (s_ota_busy.exchange(true)) return;
     {
         std::lock_guard<std::mutex> lock(s_mu);
+        if (s_snap.ota_ready_to_install) {
+            s_ota_busy.store(false);
+            return;
+        }
         s_snap.ota_stage = OtaStage::Checking;
         s_snap.ota_status = "正在检测更新…";
         s_snap.ota_progress = 0;
     }
-    if (xTaskCreatePinnedToCoreWithCaps(ota_check_worker, "ota_chk", 8192, nullptr, 4, nullptr, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+    if (xTaskCreatePinnedToCoreWithCaps(ota_check_worker, "ota_chk", 8192, download ? this : nullptr,
+                                      4, nullptr, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
         std::lock_guard<std::mutex> lock(s_mu);
         s_snap.ota_stage = OtaStage::Error;
         s_snap.ota_status = "内存不足";

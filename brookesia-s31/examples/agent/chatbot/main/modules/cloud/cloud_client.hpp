@@ -13,6 +13,7 @@ enum class OtaStage {
     Idle = 0,
     Checking,
     UpToDate,
+    NoRelease,
     Available,
     Downloading,
     Verifying,
@@ -36,6 +37,10 @@ struct CloudSnapshot {
     size_t ota_downloaded_bytes = 0;
     bool ota_has_update = false;
     bool ota_ready_to_install = false;
+    bool ota_notice = false;
+    std::string xiaozhi_state = "unknown";
+    std::string xiaozhi_code;
+    int xiaozhi_ttl = 0;
 };
 
 enum class OtaStartResult { Accepted, Busy, Failed };
@@ -52,6 +57,9 @@ public:
 
     /** Wake loop to reconnect immediately (e.g., user tapped retry in Settings -> Cloud). */
     void reconnect_now();
+    bool viewing() const;
+    bool viewing_live() const;
+    void end_viewing();
 
     /** Thread-safe snapshot for Watch About / Settings UI. */
     CloudSnapshot snapshot() const;
@@ -60,7 +68,10 @@ public:
     void request_local_unbind();
 
     /** Check latest firmware on https://vocat.yqreal.top/api/ota/latest asynchronously. */
-    void check_ota_async();
+    void check_ota_async(bool download = false);
+    void ignore_ota_notice();
+    void set_xiaozhi_binding(const std::string &code, bool activated);
+    void clear_xiaozhi_binding();
 
     /** Download & stage latest (or specified) OTA firmware to /sdcard/.ota/update.bin (continues in background). */
     OtaStartResult start_ota_async(const std::string &version = "", const std::string &url = "",

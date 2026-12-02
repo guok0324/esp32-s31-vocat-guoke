@@ -1260,8 +1260,6 @@ CONFIG_PARTITION_TABLE_MD5=y
 # Example Configuration
 #
 # default:
-# CONFIG_EXAMPLE_VOCAT_BMI270_BOOT_DIAGNOSTICS is not set
-# default:
 # CONFIG_EXAMPLE_I2C_ACK_DIAGNOSTICS is not set
 # default:
 # CONFIG_EXAMPLE_AGENTS_ENABLE_COZE is not set
@@ -5709,8 +5707,6 @@ CONFIG_ESP_PAINTER_BASIC_FONT_12=y
 # Audio Codec Device Configuration
 #
 # default:
-# CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE is not set
-# default:
 CONFIG_CODEC_ES8311_SUPPORT=y
 # default:
 CONFIG_CODEC_ES7210_SUPPORT=y
@@ -6840,8 +6836,7 @@ CONFIG_LV_USE_LODEPNG=y
 # CONFIG_LV_BIN_DECODER_RAM_LOAD is not set
 # default:
 # CONFIG_LV_USE_RLE is not set
-# default:
-# CONFIG_LV_USE_QRCODE is not set
+CONFIG_LV_USE_QRCODE=y
 # default:
 # CONFIG_LV_USE_BARCODE is not set
 # default:

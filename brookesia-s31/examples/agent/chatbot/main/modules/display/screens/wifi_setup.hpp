@@ -34,6 +34,7 @@ private:
     void refresh_input();
     void refresh_info();
     void set_status(const char *text, uint32_t color_hex);
+    void show_connection_dialog(const char *text, bool awaiting);
     void stop_timers();
     void append_char(char c);
     void backspace();
@@ -51,6 +52,7 @@ private:
     lv_timer_t *auto_back_timer_ = nullptr;
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
+    lv_obj_t *connection_dialog_ = nullptr;
     lv_obj_t *title_label_ = nullptr;
     lv_obj_t *ssid_label_ = nullptr;
     lv_obj_t *field_box_ = nullptr;
