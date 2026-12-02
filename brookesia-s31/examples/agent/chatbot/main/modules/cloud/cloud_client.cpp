@@ -74,6 +74,8 @@ std::atomic<bool> s_force_reconnect{false};
 std::atomic<bool> s_ota_busy{false};
 std::atomic<bool> s_ota_autochecked{false};
 std::atomic<bool> s_guide_shown_boot{false};
+std::atomic<bool> s_auth_rejected{false};
+std::atomic<bool> s_session_welcomed{false};
 TaskHandle_t s_wss_task = nullptr;
 
 /* Cloud live camera streaming (owner-only remote monitor) */
@@ -1990,6 +1992,8 @@ void handle_server_json(const std::string &raw)
             if (ch && ch[0] != '\0') s_snap.ota_channel = ch;
             s_snap.last_error.clear();
         }
+        s_auth_rejected.store(false, std::memory_order_release);
+        s_session_welcomed.store(true, std::memory_order_release);
         ESP_LOGI(TAG, "Cloud welcome: bound=%d owner=%s ch=%s", bound ? 1 : 0, owner ? owner : "", ch ? ch : "stable");
         if (!bound) {
             maybe_show_first_boot_guide();
@@ -2061,9 +2065,16 @@ void handle_server_json(const std::string &raw)
             handle_rpc_command(rid, cmd, params);
         }
     } else if (mtype == "error") {
+        const char *ecode = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "code"));
         const char *emsg = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "msg"));
-        std::lock_guard<std::mutex> lock(s_mu);
-        s_snap.last_error = emsg ? emsg : "云端鉴权异常";
+        ESP_LOGW(TAG, "Cloud server error (%s): %s", ecode ? ecode : "unknown", emsg ? emsg : "云端鉴权异常");
+        {
+            std::lock_guard<std::mutex> lock(s_mu);
+            s_snap.last_error = emsg ? emsg : "云端鉴权异常";
+        }
+        if (ecode && std::strcmp(ecode, "secret_mismatch") == 0) {
+            s_auth_rejected.store(true, std::memory_order_release);
+        }
     }
 
     cJSON_Delete(msg);
@@ -2113,7 +2124,7 @@ void cloud_wss_task(void *)
             continue;
         }
 
-        backoff_ms = 2500;
+        s_session_welcomed.store(false, std::memory_order_release);
         /* Send initial hello with immutable eFuse Device ID + NVS secret */
         {
             const auto cfg = watch_config::get();
@@ -2203,11 +2214,21 @@ disconnect:
             std::lock_guard<std::mutex> lock(s_mu);
             s_snap.connected = false;
         }
+        if (s_session_welcomed.load(std::memory_order_acquire)) {
+            backoff_ms = 2500;
+        } else if (s_auth_rejected.load(std::memory_order_acquire)) {
+            /* Gentle 10s poll on secret_mismatch: avoids hammering WSS while auto-recovering once owner resets secret */
+            backoff_ms = 10000;
+        }
         ESP_LOGW(TAG, "Cloud WSS disconnected, reconnecting in %d ms", backoff_ms);
         for (int slept = 0; slept < backoff_ms && s_running.load() && !s_force_reconnect.load(); slept += 250) {
             vTaskDelay(pdMS_TO_TICKS(250));
         }
-        backoff_ms = std::min(backoff_ms * 2, 30000);
+        if (s_force_reconnect.load()) {
+            backoff_ms = 2500;
+        } else if (!s_auth_rejected.load(std::memory_order_acquire)) {
+            backoff_ms = std::min(backoff_ms * 2, 30000);
+        }
     }
 
     s_wss_task = nullptr;

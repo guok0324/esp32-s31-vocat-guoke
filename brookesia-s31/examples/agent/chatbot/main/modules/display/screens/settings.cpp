@@ -1318,6 +1318,8 @@ void ScreenSettings::refresh_cloud_and_about()
             lv_label_set_text(label_cloud_value_, "已绑定");
         } else if (cs.connected) {
             lv_label_set_text(label_cloud_value_, "未绑定");
+        } else if (cs.last_error.find("密钥") != std::string::npos) {
+            lv_label_set_text(label_cloud_value_, "密钥异常");
         } else {
             lv_label_set_text(label_cloud_value_, "离线");
         }
@@ -1325,6 +1327,7 @@ void ScreenSettings::refresh_cloud_and_about()
 
     if (current_page_ == Page::Cloud && label_cloud_status_ && btn_cloud_action_ && label_cloud_btn_) {
         std::string st;
+        bool warn_status = false;
         if (cs.bound) {
             st = (cs.connected ? "云端在线 · 已绑定账号\n" : "云端离线 · 已绑定账号\n") +
                  (cs.owner.empty() ? std::string("当前用户") : cs.owner);
@@ -1332,12 +1335,14 @@ void ScreenSettings::refresh_cloud_and_about()
             lv_obj_set_style_text_color(label_cloud_btn_, col(0xFFFFFF), 0);
             lv_label_set_text(label_cloud_btn_, "解除云端绑定");
         } else {
+            warn_status = !cs.connected && !cs.last_error.empty();
             st = cs.connected ? "云端在线 · 等待绑定\n在网页输入上方设备号即可"
                               : (cs.last_error.empty() ? "未连接云端 · 请确认 Wi-Fi" : cs.last_error);
             lv_obj_set_style_bg_color(btn_cloud_action_, col(t.accent), 0);
             lv_obj_set_style_text_color(label_cloud_btn_, col(t.accent_fg), 0);
             lv_label_set_text(label_cloud_btn_, "重新连接云端");
         }
+        lv_obj_set_style_text_color(label_cloud_status_, warn_status ? col(0xFBBF24) : col(t.text_sub), 0);
         lv_label_set_text(label_cloud_status_, st.c_str());
     }
 
