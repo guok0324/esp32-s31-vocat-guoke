@@ -179,7 +179,9 @@ ScreenMusic::ScreenMusic()
     if (AudioPlaybackHelper::is_available()) {
         play_state_conn_ = AudioPlaybackHelper::subscribe_event(
             AudioPlaybackHelper::EventId::PlayStateChanged,
-            [this](const std::string &, const std::string &) { refresh_playback_status(true); });
+            [this](const std::string &, const std::string &) {
+                playback_refresh_requested_.store(true, std::memory_order_release);
+            });
 
         vol_conn_ = AudioPlaybackHelper::subscribe_event(
             AudioPlaybackHelper::EventId::VolumeChanged,
@@ -220,6 +222,7 @@ ScreenMusic::ScreenMusic()
                         return;
                     }
                     const bool was_connected = bt_connected_;
+                    if (mode_ == Mode::Bluetooth && playing != bt_playing_) toggle_guard_until_us_ = 0;
                     bt_connected_ = connected;
                     bt_playing_ = playing;
                     bt_peer_ = peer;
@@ -1638,6 +1641,7 @@ void ScreenMusic::refresh_bt_state()
         Display::get_instance().send_display_task([this, connected, playing, peer, title, artist, album, duration_ms, position_ms, time_us]() {
             if (!is_active_.load(std::memory_order_acquire)) return;
             const bool track_changed = (title != bt_title_) || (duration_ms != bt_duration_ms_);
+            if (mode_ == Mode::Bluetooth && playing != bt_playing_) toggle_guard_until_us_ = 0;
             bt_connected_ = connected;
             bt_playing_ = playing;
             bt_peer_ = peer;
@@ -1847,48 +1851,24 @@ void ScreenMusic::toggle_play_pause()
 
     if (mode_ == Mode::Bluetooth) {
         if (!bt_connected_ || !BtSpeakerHelper::is_available()) return;
-        if (bt_playing_) {
-            BtSpeakerHelper::call_function_async(BtSpeakerHelper::FunctionId::Pause);
-            bt_playing_ = false;
-        } else {
-            BtSpeakerHelper::call_function_async(BtSpeakerHelper::FunctionId::Resume);
-            bt_playing_ = true;
+        const auto command = bt_playing_ ? BtSpeakerHelper::FunctionId::Pause : BtSpeakerHelper::FunctionId::Resume;
+        if (BtSpeakerHelper::call_function_async(command)) {
+            // Wait for remote playback state, with the same fallback interval as AVRCP status polling.
+            toggle_guard_until_us_ = now_us + 3000000LL;
         }
-        update_ui();
-        refresh_bt_state();
         return;
     }
 
-    if (play_state_ == 1) {
-        /* Immediate optimistic UI feedback + single guarded Pause to avoid GMF double-pause deadlock */
+    if (play_state_ == 1 || play_state_ == 2) {
+        const auto command = play_state_ == 1 ? AudioPlaybackHelper::FunctionId::Pause
+                                             : AudioPlaybackHelper::FunctionId::Resume;
         toggle_in_flight_ = true;
-        play_state_ = 2;
-        sync_emote_music_banner();
-        update_ui();
+        ++playback_poll_generation_;
+        toggle_acknowledged_.store(false, std::memory_order_release);
         const bool ok = AudioPlaybackHelper::call_function_async(
-            AudioPlaybackHelper::FunctionId::Pause,
-            [this](service::FunctionResult &&) {
-                Display::get_instance().send_display_task([this]() {
-                    toggle_in_flight_ = false;
-                    refresh_playback_status(true);
-                });
-            });
-        if (!ok) toggle_in_flight_ = false;
-        return;
-    }
-
-    if (play_state_ == 2) {
-        toggle_in_flight_ = true;
-        play_state_ = 1;
-        sync_emote_music_banner();
-        update_ui();
-        const bool ok = AudioPlaybackHelper::call_function_async(
-            AudioPlaybackHelper::FunctionId::Resume,
-            [this](service::FunctionResult &&) {
-                Display::get_instance().send_display_task([this]() {
-                    toggle_in_flight_ = false;
-                    refresh_playback_status(true);
-                });
+            command, [this](service::FunctionResult &&result) {
+                if (!result.success) ESP_LOGW(TAG, "Playback toggle failed");
+                toggle_acknowledged_.store(true, std::memory_order_release);
             });
         if (!ok) toggle_in_flight_ = false;
         return;
@@ -1971,7 +1951,11 @@ void ScreenMusic::set_volume_direct(int val, bool finished)
 
 void ScreenMusic::refresh_playback_status(bool state_changed)
 {
-    GeneralServices::get_playback_status([this, state_changed](const GeneralServices::PlaybackStatus &status) {
+    if (toggle_in_flight_ && !toggle_acknowledged_.load(std::memory_order_acquire)) return;
+    const auto generation = playback_poll_generation_;
+    GeneralServices::get_playback_status([this, state_changed, generation](const GeneralServices::PlaybackStatus &status) {
+        if (generation != playback_poll_generation_) return;
+        toggle_in_flight_ = false;
         auto &session = media::MusicSession::get_instance();
         session.note_watch_playback(status.url, status.state, status.elapsed_ms, local_duration_ms_);
         const auto snap = session.snapshot(false);
@@ -2328,7 +2312,6 @@ bool ScreenMusic::owns_drag_at(const lv_point_t &point) const
 bool ScreenMusic::on_enter(const std::string &from_state, const std::string &)
 {
     is_active_.store(true, std::memory_order_release);
-    toggle_in_flight_ = false;
     toggle_guard_until_us_ = 0;
     if (root_ == nullptr) {
         init_screen_ = lv_screen_active();
@@ -2377,7 +2360,8 @@ bool ScreenMusic::on_enter(const std::string &from_state, const std::string &)
             }
             self->bt_elapsed_tick_us_ = esp_timer_get_time();
             if (self->view_ == View::Player) {
-                if (self->mode_ == Mode::Watch) self->refresh_playback_status();
+                if (self->mode_ == Mode::Watch) self->refresh_playback_status(
+                    self->playback_refresh_requested_.exchange(false, std::memory_order_acq_rel));
                 else self->update_playback_progress();
                 self->update_dl_badge();
             } else if (self->view_ == View::SearchResult) {

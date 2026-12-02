@@ -5,7 +5,7 @@
 **基于 ESP32-S31 的 1.85 寸 360×360 圆屏 AI 桌面萌宠伙伴开源固件与云端协同平台**
 
 [![Chip](https://img.shields.io/badge/Chip-ESP32--S31-E7352C?style=flat-square&logo=espressif&logoColor=white)](https://www.espressif.com/)
-[![Version](https://img.shields.io/badge/Watch%20OS-v4.0.4-0071E3?style=flat-square)](https://vocat.yqreal.top)
+[![Version](https://img.shields.io/badge/Watch%20OS-v4.0.5-0071E3?style=flat-square)](https://vocat.yqreal.top)
 [![Display](https://img.shields.io/badge/Display-360%C3%97360%20Round%20Touch-21C65A?style=flat-square)](#-硬件规格与分区布局)
 [![Cloud](https://img.shields.io/badge/Cloud%20Console-vocat.yqreal.top-0D9488?style=flat-square)](https://vocat.yqreal.top)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-FF5500?style=flat-square)](LICENSE)
@@ -32,16 +32,17 @@
 
 ---
 
-## 🚀 核心功能亮点（v4.0.4 · Orbital Kinetic）
+## 功能总览
 
-- **全局星环光轨与圆屏安全无穿模美学**：全面去除空心描边方框，全套界面采用严格契合 360×360 圆屏安全弦宽的高对比无边框实心卡片、对称直立 Wi-Fi 图标、可滚动控制中心（等宽亮度/音量双滑条 + 云端提醒卡片）与旋转外圈星环光轨。
-- **零花屏定制开机动画**：上电先向屏幕刷入纯黑画面再开启背光（Recovery OTA 升级器同样全程熄屏静默刷新），彻底告别启动花屏，随后流畅呈现双轨旋转光环、实心猫耳徽章与 **`ESP32-S31 喵伴 / by guok0324`** 品牌动画。
-- **云端通知自动弹窗与历史记录**：在云端控制台独立「通知推送」工作台下发提醒后，手表会自动进入全新设计的星环通知中心并置顶大卡展示（离线时自动云端暂存、上线自动弹窗），网页端可随时查看历史推送记录与一键重发。
-- **三套圆屏原生主题**：`玄黑精密表盘` / `星夜萌宠拟物` / `瑞士极简几何`，支持圆盘跟手拖拽过渡、底层表情视差、QSPI 零花屏顺滑渲染及常驻内部 RAM NVS 持久化保存。
-- **星环动效音乐与云端联动**：主界面聚焦 5 柱动态音频频谱、细长进度条与防抖零卡顿播控；云端下发播放自动切入手表音乐界面，表情首页底部实时显示当前曲名；左滑直达 **音量 / 搜歌 / 歌单** 三合一扩展页。
-- **极简星环天气 & 经典负一屏**：天气首页升级超大温度字号、5 柱动态温差胶囊与 4 页彩云 v2.6 预报（支持左滑翻页）；负一屏保留经典堆叠布局并加入旋转星环光轨与 3 柱动态频谱卡。
-- **统一相册 + 18 FPS 缩放云端监控 + SD 文件管理**：支持本地拍照录像与低带宽云端相册缩略图预览（服务端缓存省流量）、云端 SD 卡文件上传/下载/管理，以及最高 18 FPS、支持 1×/1.5×/2× 缩放与全屏放大的主人专属远程监控。
-- **手机级无线 OTA 升级**：手表内置「设置 → 系统更新」独立页面，采用实心版本主卡展示新版本号、包体大小（MB）与可滚动更新内容，外圈星环实时显示下载进度；支持退出页面后台静默下载、校验完成后全局弹窗询问重启，并在升级完成后自动清理 SD 卡安装包。
+| 功能 | 可以做什么 |
+| :--- | :--- |
+| **AI 语音与表情** | 用小智语音对话，查看圆屏动态表情，在手表上切换三套主题。 |
+| **音乐** | 播放 MicroSD 中的歌曲、连接手机使用蓝牙音频，或配置音乐服务后在线搜歌。手表和云端控制台都能操作播放。 |
+| **天气与提醒** | 查看彩云天气、按城市切换预报，设置闹钟和计时。可从云端发通知，手表上线后接收离线通知。 |
+| **相机、相册与文件** | 在设备上拍照和录像。绑定账号后可远程查看实时画面和相册，以及上传、下载 MicroSD 文件。 |
+| **局域网管理** | 在同一网络通过浏览器管理设备。入口地址和一次性配对码在手表「设置 → LAN」。 |
+| **云端管理** | 在浏览器绑定手表、查看设备状态、控制主题与媒体、查看账号操作日志。 |
+| **固件更新** | 从手表或控制台发起无线 OTA，也可用浏览器通过 USB 刷写。空板使用出厂整包，已有系统可单独写入主程序。 |
 
 ---
 
@@ -108,7 +109,7 @@
 | **跨网远程管理** | **[远程控制台](https://vocat.yqreal.top/console)** | 实时状态查看、主题切换、天气与音乐配置、城市和闹钟管理、云端通知、远程视频、相册、文件管理和无线 OTA |
 | **局域网高速管理** | `http://<手表局域网IP>` | 高帧率局域网相机预览、照片与录像相册原图下载、MicroSD 卡文件上传/整理 |
 
-v4.0.4 固件的局域网控制台使用手表配对。进入手表「设置 → LAN」，在同一局域网的浏览器打开屏幕显示的地址，并输入六位一次性配对码。局域网入口使用 HTTP，请在可信网络内使用。上传遇到同名文件时，请先为新文件改名。
+进入手表「设置 → LAN」，在同一局域网的浏览器打开屏幕显示的地址，并输入六位一次性配对码。局域网入口使用 HTTP，请在可信网络内使用。上传遇到同名文件时，请先为新文件改名。
 
 ### 📹 云端远程实时视频监控（仅设备主人可用）
 - 在云端控制台选中你已绑定的手表，切换到「**实时监控**」标签页，选择流畅度（省流 5 FPS / 均衡 10 FPS / 流畅 15 FPS / 极速 18 FPS），支持 **`1× / 1.5× / 2×`** 画面缩放、全屏放大看护与一键抓拍保存。
@@ -229,13 +230,13 @@ cd esp32-s31-vocat-guoke
     done
     (cd "$project" && idf.py --preview build)
     (cd brookesia-s31/examples/agent/ota_loader && idf.py --preview build)
-    python tools/build_release_bins.py 4.0.4
+    python tools/build_release_bins.py 4.0.5
 )
 
 # 首次刷机使用全量包，换成实际的串口号。
-esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash --compress 0x0 release/vocat-s31-v4.0.4-full.bin
+esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash --compress 0x0 release/vocat-s31-v4.0.5-full.bin
 # 仅更新主程序：
-# esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash 0x70000 release/vocat-s31-v4.0.4-app.bin
+# esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash 0x70000 release/vocat-s31-v4.0.5-app.bin
 ```
 
 ---

@@ -239,6 +239,9 @@ private:
     int64_t seek_guard_until_us_ = 0;
     int64_t toggle_guard_until_us_ = 0;
     bool toggle_in_flight_ = false;
+    std::atomic<bool> toggle_acknowledged_{false};
+    std::atomic<bool> playback_refresh_requested_{false};
+    uint32_t playback_poll_generation_ = 0;
     std::string playback_url_;
     std::string requested_online_url_;
     uint32_t bt_duration_ms_ = 0;
