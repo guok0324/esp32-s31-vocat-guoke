@@ -207,9 +207,12 @@ lv_obj_t *create_solid_pill(lv_obj_t *parent, const char *text, uint32_t bg_hex,
 
 namespace {
 
+constexpr int kEqRestPct[] = {44, 30, 38, 32, 48};
+
 void eq_height_exec_cb(void *var, int32_t v)
 {
-    lv_obj_set_height(static_cast<lv_obj_t *>(var), v);
+    auto *bar = static_cast<lv_obj_t *>(var);
+    if (lv_obj_get_style_height(bar, LV_PART_MAIN) != v) lv_obj_set_height(bar, v);
 }
 
 } // namespace
@@ -292,11 +295,10 @@ void KineticEq::create(lv_obj_t *parent, int bar_count, int bar_width, int bar_g
     lv_obj_remove_flag(wrap, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(wrap, LV_OBJ_FLAG_SCROLLABLE);
 
-    static constexpr int kRestPct[kMaxBars] = {44, 30, 38, 32, 48};
     for (int i = 0; i < count; ++i) {
         bars[i] = lv_obj_create(wrap);
         lv_obj_remove_style_all(bars[i]);
-        const int rest_h = (max_h * kRestPct[i % kMaxBars]) / 100;
+        const int rest_h = (max_h * kEqRestPct[i]) / 100;
         lv_obj_set_size(bars[i], bar_w, rest_h < 4 ? 4 : rest_h);
         lv_obj_set_style_radius(bars[i], bar_w / 2, 0);
         lv_obj_set_style_bg_opa(bars[i], LV_OPA_COVER, 0);
@@ -322,26 +324,27 @@ void KineticEq::restyle()
 void KineticEq::set_playing(bool playing)
 {
     if (!wrap) return;
-    if (playing == active && playing) {
+    if (active) {
+        if (paused == !playing) return;
+        paused = !playing;
+        for (int i = 0; i < count; ++i) {
+            auto *anim = lv_anim_get(bars[i], eq_height_exec_cb);
+            if (!anim) continue;
+            if (paused) lv_anim_pause(anim);
+            else lv_anim_resume(anim);
+        }
         return;
     }
-    stop();
-    active = playing;
+    if (!playing) return;
+    active = true;
     restyle();
 
     static constexpr int kLowPct[kMaxBars]  = {26, 20, 22, 24, 28};
     static constexpr int kHighPct[kMaxBars] = {82, 58, 96, 68, 90};
     static constexpr uint32_t kDurMs[kMaxBars]   = {460, 390, 520, 420, 490};
     static constexpr uint32_t kDelayMs[kMaxBars] = {0, 120, 230, 340, 80};
-    static constexpr int kRestPct[kMaxBars] = {44, 30, 38, 32, 48};
-
     for (int i = 0; i < count; ++i) {
         if (!bars[i]) continue;
-        if (!playing) {
-            const int rh = (max_h * kRestPct[i % kMaxBars]) / 100;
-            lv_obj_set_height(bars[i], rh < 4 ? 4 : rh);
-            continue;
-        }
         int lo = (max_h * kLowPct[i % kMaxBars]) / 100;
         int hi = (max_h * kHighPct[i % kMaxBars]) / 100;
         if (lo < 4) lo = 4;
@@ -362,12 +365,17 @@ void KineticEq::set_playing(bool playing)
 
 void KineticEq::stop()
 {
+    if (!active) return;
     for (int i = 0; i < count; ++i) {
         if (bars[i]) {
             lv_anim_delete(bars[i], eq_height_exec_cb);
+            const int rest_h = (max_h * kEqRestPct[i]) / 100;
+            eq_height_exec_cb(bars[i], rest_h < 4 ? 4 : rest_h);
         }
     }
     active = false;
+    paused = false;
+    restyle();
 }
 
 void KineticEq::destroy()

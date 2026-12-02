@@ -700,7 +700,8 @@ void ai_agents_refresh_bt_emote_banner()
     const bool local_on = s_local_music_playing.load(std::memory_order_acquire);
     if (!bt_on && !local_on) {
         if (s_emote_music_banner_shown.exchange(false, std::memory_order_acq_rel)) {
-            EmoteHelper::call_function_async(EmoteHelper::FunctionId::HideEventMessage);
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Idle));
         }
         return;
     }
@@ -726,7 +727,7 @@ void ai_agents_refresh_bt_emote_banner()
     s_emote_music_banner_shown.store(true, std::memory_order_release);
     EmoteHelper::call_function_async(
         EmoteHelper::FunctionId::SetEventMessage,
-        BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System),
+        BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Music),
         msg
     );
 }

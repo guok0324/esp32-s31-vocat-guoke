@@ -126,7 +126,7 @@ public:
        or returns status="choose" with candidates when ambiguous. */
     PlayCommandResult play_query(const std::string &query, const std::string &source = "auto", bool open_ui = true);
 
-    /* Unified playback control: "pause", "resume", "play", "stop", "next", "previous". */
+    /* Unified playback control: "toggle", "pause", "resume", "play", "stop", "next", "previous". */
     PlayCommandResult control(const std::string &action);
 
     /* Start or report download for a validated online track_id (or current/last online track if empty). */

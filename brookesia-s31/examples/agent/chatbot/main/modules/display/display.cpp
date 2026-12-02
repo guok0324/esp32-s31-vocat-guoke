@@ -2387,6 +2387,10 @@ DisplayAction Display::get_ui_action_from_gesture(const GestureInfo &info) const
         return DisplayAction::Max;
     }
 
+    if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Music) &&
+        info.direction == GestureDirection::Left && !screen_music_->is_subview_open()) {
+        return DisplayAction::ScrollLeft;
+    }
     if (back_edge) {
         return DisplayAction::EdgeScrollRight;
     }

@@ -23,7 +23,7 @@
 #   define BROOKESIA_LOG_DISABLE_DEBUG_TRACE 1
 #endif
 #include "private/utils.hpp"
-#include "../priv_include/emote_defs.h"
+#include "../priv_include/emote_layout.h"
 #include "brookesia/lib_utils/function_guard.hpp"
 #include "brookesia/lib_utils/plugin.hpp"
 #include "brookesia/expression_emote/emote.hpp"
@@ -705,7 +705,26 @@ std::expected<void, std::string> Emote::function_set_event_msg(const std::string
         return std::unexpected("Invalid event: " + BROOKESIA_DESCRIBE_TO_STR(event));
     }
 
-    auto set_result = emote_set_event_msg(get_native_handle(native_handle_), native_event.c_str(), message.c_str());
+    auto *native = get_native_handle(native_handle_);
+    auto *clock = native->def_objects[EMOTE_DEF_OBJ_LABEL_CLOCK].obj;
+    auto *toast = native->def_objects[EMOTE_DEF_OBJ_LABEL_TOAST].obj;
+    const bool music = event == BROOKESIA_DESCRIBE_TO_STR(AssetMessageType::Music);
+    if (clock && toast && (music || music_clock_position_saved_)) {
+        gfx_emote_lock(native->gfx_handle);
+        if (music && !music_clock_position_saved_) {
+            gfx_obj_get_pos(clock, &music_clock_x_, &music_clock_y_);
+            gfx_obj_align_to(clock, toast, GFX_ALIGN_OUT_BOTTOM_MID, 0, 0);
+            music_clock_position_saved_ = true;
+        } else if (!music) {
+            gfx_obj_set_pos(clock, music_clock_x_, music_clock_y_);
+            music_clock_position_saved_ = false;
+        }
+        gfx_emote_unlock(native->gfx_handle);
+    }
+    auto set_result = emote_set_event_msg(native, native_event.c_str(), message.c_str());
+    if (set_result == ESP_OK && music) {
+        set_result = emote_set_label_clock(native);
+    }
     if (set_result != ESP_OK) {
         return std::unexpected(
                    "Failed to set event message: " + BROOKESIA_DESCRIBE_TO_STR(event) + ", error: " +
@@ -889,6 +908,7 @@ static bool get_native_message_event(const std::string &event, std::string &nati
     case Emote::AssetMessageType::Listen:
         native_event = EMOTE_MGR_EVT_LISTEN;
         break;
+    case Emote::AssetMessageType::Music:
     case Emote::AssetMessageType::System:
         native_event = EMOTE_MGR_EVT_SYS;
         break;

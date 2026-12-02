@@ -132,7 +132,6 @@ private:
     watch_ui::KineticEq eq_{};
     lv_obj_t *prev_btn_ = nullptr;
     lv_obj_t *next_btn_ = nullptr;
-    lv_obj_t *swipe_cue_ = nullptr;
     lv_obj_t *player_dot0_ = nullptr;
     lv_obj_t *player_dot1_ = nullptr;
 
@@ -239,6 +238,8 @@ private:
     int64_t toggle_deadline_us_ = 0;
     std::atomic<uint32_t> toggle_pending_ack_{0};
     std::atomic<bool> playback_refresh_requested_{false};
+    int64_t playback_poll_deadline_us_ = 0;
+    uint32_t playback_poll_id_ = 0;
     uint32_t playback_poll_generation_ = 0;
     std::string playback_url_;
     std::string requested_online_url_;

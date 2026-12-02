@@ -72,6 +72,7 @@ struct KineticEq {
     int gap = 9;
     int max_h = 52;
     bool active = false;
+    bool paused = false;
 
     void create(lv_obj_t *parent, int bar_count = 5, int bar_width = 12,
                 int bar_gap = 9, int max_height = 52);

@@ -35,6 +35,8 @@ private:
     void apply_theme_styles();
     void show_frozen_emote(bool show);
     void refresh_content();
+    lv_obj_t *create_swipe_notice(uint32_t id);
+    void dismiss_swipe_notice(lv_obj_t *row);
     void update_music_progress_ui(uint32_t elapsed_ms, uint32_t duration_ms);
 
     lv_obj_t *init_screen_ = nullptr;
@@ -72,9 +74,14 @@ private:
     uint32_t music_duration_ms_ = 0;
     std::string duration_url_;
     bool duration_req_pending_ = false;
+    std::atomic<bool> music_command_pending_{false};
+    int64_t music_status_deadline_us_ = 0;
+    uint32_t music_status_request_ = 0;
 
     /* Dynamic notification/alarm/timer cards container */
     lv_obj_t *dynamic_box_ = nullptr;
+    lv_obj_t *notice_swiping_ = nullptr;
+    lv_obj_t *notice_dismissing_ = nullptr;
     uint32_t last_dynamic_hash_ = 0;
 
     lv_timer_t *refresh_timer_ = nullptr;

@@ -287,6 +287,11 @@ bool stop_capture()
         s_ppa_pending = false;
         close_camera();
     }
+    {
+        std::lock_guard<std::mutex> copy_lock(s_jpeg_buf_mutex);
+        heap_caps_free(s_jpeg_copy_buf);
+        s_jpeg_copy_buf = nullptr;
+    }
     return true;
 }
 
@@ -1422,6 +1427,7 @@ bool capture_jpeg_frame(std::vector<uint8_t> &out_jpeg, int quality, bool hd)
         return false;
     }
     std::lock_guard<std::mutex> copy_lock(s_jpeg_buf_mutex);
+    if (!s_running.load(std::memory_order_acquire)) return false;
     if (s_jpeg_copy_buf == nullptr) {
         s_jpeg_copy_buf = static_cast<uint16_t *>(heap_caps_aligned_alloc(
             kFrameAlign, kFrameBytes, MALLOC_CAP_SPIRAM));

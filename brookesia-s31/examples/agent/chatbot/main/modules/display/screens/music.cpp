@@ -180,7 +180,12 @@ ScreenMusic::ScreenMusic()
         play_state_conn_ = AudioPlaybackHelper::subscribe_event(
             AudioPlaybackHelper::EventId::PlayStateChanged,
             [this](const std::string &, const std::string &) {
-                playback_refresh_requested_.store(true, std::memory_order_release);
+                if (playback_refresh_requested_.exchange(true)) return;
+                if (!Display::get_instance().send_display_task([this] {
+                        refresh_playback_status(true);
+                    })) {
+                    playback_refresh_requested_.store(false);
+                }
             });
 
         vol_conn_ = AudioPlaybackHelper::subscribe_event(
@@ -496,14 +501,6 @@ void ScreenMusic::build_player_view()
         if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->step_track(1);
     }, LV_EVENT_CLICKED, this);
 
-    /* Subtle right-edge solid swipe cue (tap or swipe left -> Volume / Search / Playlist) */
-    swipe_cue_ = make_btn(player_view_, 316, 156, 20, 48, WI_CHEV_R, t.surface, t.text_sub, &font_icons, [](lv_event_t *e) {
-        if (!Display::get_instance().is_click_allowed()) return;
-        if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->handle_swipe_left();
-    }, this);
-    lv_obj_set_style_radius(swipe_cue_, 10, 0);
-    lv_obj_set_ext_click_area(swipe_cue_, 10);
-
     /* Bottom 2-page indicator dots (active solid capsule + subtle dot) */
     player_dot0_ = lv_obj_create(player_view_);
     lv_obj_remove_style_all(player_dot0_);
@@ -793,10 +790,6 @@ void ScreenMusic::apply_theme_styles()
     if (next_btn_) watch_ui::apply_circle_button(next_btn_, t.surface, t.surface_press);
     if (play_btn_) watch_ui::apply_circle_button(play_btn_, t.accent, t.surface_press);
     if (play_btn_label_) lv_obj_set_style_text_color(play_btn_label_, col(t.accent_fg), 0);
-    if (swipe_cue_) {
-        lv_obj_set_style_bg_color(swipe_cue_, col(t.surface), 0);
-        if (lv_obj_t *l = lv_obj_get_child(swipe_cue_, 0)) lv_obj_set_style_text_color(l, col(t.text_sub), 0);
-    }
     if (player_dot0_) lv_obj_set_style_bg_color(player_dot0_, col(t.accent), 0);
     if (player_dot1_) lv_obj_set_style_bg_color(player_dot1_, col(t.rim), 0);
     if (ext_dot0_) lv_obj_set_style_bg_color(ext_dot0_, col(t.rim), 0);
@@ -1155,7 +1148,7 @@ void ScreenMusic::destroy_ui()
         root_ = nullptr;
     }
     panel_ = player_view_ = ext_view_ = hw_view_ = res_view_ = kb_view_ = local_view_ = vol_overlay_ = nullptr;
-    prev_btn_ = next_btn_ = swipe_cue_ = player_dot0_ = player_dot1_ = nullptr;
+    prev_btn_ = next_btn_ = player_dot0_ = player_dot1_ = nullptr;
     ext_seg_ = ext_vol_pct_ = ext_vol_slider_ = ext_vol_minus_ = ext_vol_plus_ = nullptr;
     ext_search_res_btn_ = ext_search_res_lbl_ = ext_dot0_ = ext_dot1_ = nullptr;
     for (int i = 0; i < 3; ++i) ext_tab_btns_[i] = ext_panes_[i] = nullptr;
@@ -1864,9 +1857,11 @@ void ScreenMusic::toggle_play_pause()
         const bool ok = AudioPlaybackHelper::call_function_async(
             command, [this, generation](service::FunctionResult &&result) {
                 auto pending = generation;
-                if (toggle_pending_ack_.compare_exchange_strong(pending, 0) && !result.success) {
-                    ESP_LOGW(TAG, "Playback toggle failed");
-                }
+                if (!toggle_pending_ack_.compare_exchange_strong(pending, 0)) return;
+                if (!result.success) ESP_LOGW(TAG, "Playback toggle failed");
+                Display::get_instance().send_display_task([this, generation] {
+                    if (generation == playback_poll_generation_) refresh_playback_status(true);
+                });
             });
         if (!ok) {
             toggle_pending_ack_.store(0, std::memory_order_release);
@@ -1952,6 +1947,7 @@ void ScreenMusic::set_volume_direct(int val, bool finished)
 
 void ScreenMusic::refresh_playback_status(bool state_changed)
 {
+    if (state_changed) playback_refresh_requested_.store(false);
     if (toggle_deadline_us_ != 0) {
         if (esp_timer_get_time() >= toggle_deadline_us_) {
             ESP_LOGW(TAG, "Playback toggle status timed out");
@@ -1962,12 +1958,19 @@ void ScreenMusic::refresh_playback_status(bool state_changed)
             return;
         }
     }
+    const auto now = esp_timer_get_time();
+    if (now < playback_poll_deadline_us_ && !state_changed) return;
     const auto generation = playback_poll_generation_;
-    GeneralServices::get_playback_status([this, state_changed, generation](const GeneralServices::PlaybackStatus &status) {
-        if (generation != playback_poll_generation_) return;
+    const auto poll_id = ++playback_poll_id_;
+    playback_poll_deadline_us_ = now + 1000000LL;
+    const bool queued = GeneralServices::get_playback_status(
+        [this, state_changed, generation, poll_id](const GeneralServices::PlaybackStatus &status) {
+        if (poll_id != playback_poll_id_ || generation != playback_poll_generation_) return;
+        playback_poll_deadline_us_ = 0;
         toggle_deadline_us_ = 0;
         auto &session = media::MusicSession::get_instance();
-        session.note_watch_playback(status.url, status.state, status.elapsed_ms, local_duration_ms_);
+        session.note_watch_playback(status.url, status.state, status.elapsed_ms,
+                                    status.url == playback_url_ ? local_duration_ms_ : 0);
         const auto snap = session.snapshot(false);
 
         const bool track_changed = status.url != playback_url_;
@@ -2004,7 +2007,6 @@ void ScreenMusic::refresh_playback_status(bool state_changed)
             GeneralServices::get_instance().read_track_duration(status.url, [this, url = status.url](uint32_t length) {
                 if (playback_url_ == url) {
                     local_duration_ms_ = length;
-                    media::MusicSession::get_instance().note_watch_playback(url, play_state_ == 1 ? "Playing" : (play_state_ == 2 ? "Paused" : "Idle"), local_elapsed_ms_, length);
                     if (is_active_.load(std::memory_order_acquire) && view_ == View::Player) update_playback_progress();
                 }
             });
@@ -2029,6 +2031,7 @@ void ScreenMusic::refresh_playback_status(bool state_changed)
             else update_playback_progress();
         }
     });
+    if (!queued) playback_poll_deadline_us_ = 0;
 }
 
 void ScreenMusic::sync_emote_music_banner()
@@ -2242,11 +2245,17 @@ void ScreenMusic::update_ui()
 
     update_playback_progress();
 
-    if (play_btn_label_) {
-        lv_label_set_text(play_btn_label_, playing ? WI_PAUSE : WI_PLAY);
+    const char *play_icon = playing ? WI_PAUSE : WI_PLAY;
+    if (play_btn_label_ && std::strcmp(lv_label_get_text(play_btn_label_), play_icon) != 0) {
+        lv_label_set_text(play_btn_label_, play_icon);
     }
     if (is_active_.load(std::memory_order_acquire)) {
-        eq_.set_playing(playing && view_ == View::Player);
+        if (view_ != View::Player || (!playing && !buffering_ &&
+                (mode_ == Mode::Bluetooth ? !bt_connected_ : play_state_ == 0))) {
+            eq_.stop();
+        } else {
+            eq_.set_playing(playing);
+        }
     }
     if (ext_vol_slider_ && view_ == View::Extension && ext_tab_ == ExtTab::Volume) {
         lv_slider_set_value(ext_vol_slider_, volume_, LV_ANIM_OFF);
@@ -2266,12 +2275,13 @@ void ScreenMusic::update_playback_progress()
     const uint32_t duration = bluetooth ? bt_duration_ms_ : local_duration_ms_;
     const bool seekable = !bluetooth && duration > 0 && play_state_ != 0;
     if (progress_bar_) {
-        if (seekable) {
-            lv_obj_add_flag(progress_bar_, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_set_style_bg_opa(progress_bar_, LV_OPA_COVER, LV_PART_KNOB);
-        } else {
-            lv_obj_remove_flag(progress_bar_, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_set_style_bg_opa(progress_bar_, LV_OPA_TRANSP, LV_PART_KNOB);
+        if (seekable != lv_obj_has_flag(progress_bar_, LV_OBJ_FLAG_CLICKABLE)) {
+            if (seekable) lv_obj_add_flag(progress_bar_, LV_OBJ_FLAG_CLICKABLE);
+            else lv_obj_remove_flag(progress_bar_, LV_OBJ_FLAG_CLICKABLE);
+        }
+        const auto knob_opa = seekable ? LV_OPA_COVER : LV_OPA_TRANSP;
+        if (lv_obj_get_style_bg_opa(progress_bar_, LV_PART_KNOB) != knob_opa) {
+            lv_obj_set_style_bg_opa(progress_bar_, knob_opa, LV_PART_KNOB);
         }
         if (!progress_dragging_) {
             lv_slider_set_value(progress_bar_, duration == 0 ? 0 :

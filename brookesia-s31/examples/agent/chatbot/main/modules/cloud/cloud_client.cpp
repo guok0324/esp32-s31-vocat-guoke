@@ -11,6 +11,7 @@
 #include <string>
 #include <strings.h>
 #include <sys/select.h>
+#include <lwip/tcp.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -82,6 +83,8 @@ TaskHandle_t s_wss_task = nullptr;
 std::atomic<bool> s_cam_streaming{false};
 std::atomic<int> s_cam_fps{10};
 std::atomic<int> s_cam_quality{60};
+constexpr size_t kCloudCamMaxFrameBytes = 90000;
+constexpr int64_t kCloudCamVideoBitsPerSecond = 4000000;
 
 /* Chunked cloud SD file upload state (active only during an upload, cleaned up on end/disconnect) */
 struct CloudUploadSession {
@@ -1777,6 +1780,11 @@ bool ws_send_frame(esp_tls_t *tls, uint8_t opcode, const uint8_t *payload, size_
         hdr[hlen++] = static_cast<uint8_t>(0x80 | 126);
         hdr[hlen++] = static_cast<uint8_t>((len >> 8) & 0xFF);
         hdr[hlen++] = static_cast<uint8_t>(len & 0xFF);
+    } else if (len <= kCloudCamMaxFrameBytes) {
+        hdr[hlen++] = 0x80 | 127;
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            hdr[hlen++] = static_cast<uint8_t>(static_cast<uint64_t>(len) >> shift);
+        }
     } else {
         return false;
     }
@@ -1785,76 +1793,92 @@ bool ws_send_frame(esp_tls_t *tls, uint8_t opcode, const uint8_t *payload, size_
     memcpy(hdr + hlen, mask, 4);
     hlen += 4;
 
-    if (!tls_write_all(tls, hdr, hlen)) return false;
-    if (len == 0) return true;
+    if (len == 0) return tls_write_all(tls, hdr, hlen);
 
-    if (len > s_ws_mask_cap) {
+    const size_t wire_len = hlen + len;
+    if (wire_len > s_ws_mask_cap) {
         uint8_t *nb = static_cast<uint8_t *>(
-            heap_caps_realloc(s_ws_mask_buf, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            heap_caps_realloc(s_ws_mask_buf, wire_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!nb) return false;
         s_ws_mask_buf = nb;
-        s_ws_mask_cap = len;
+        s_ws_mask_cap = wire_len;
     }
+    memcpy(s_ws_mask_buf, hdr, hlen);
     for (size_t i = 0; i < len; ++i) {
-        s_ws_mask_buf[i] = payload[i] ^ mask[i & 3];
+        s_ws_mask_buf[hlen + i] = payload[i] ^ mask[i & 3];
     }
-    return tls_write_all(tls, s_ws_mask_buf, len);
+    return tls_write_all(tls, s_ws_mask_buf, wire_len);
 }
 
 void stop_cloud_cam_stream()
 {
-    s_cam_streaming.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(s_cam_mu);
+    s_cam_streaming.store(false, std::memory_order_release);
     s_cam_pending_jpeg.clear();
 }
 
 void cloud_cam_worker(void *)
 {
-    ESP_LOGI(TAG, "Cloud camera monitor starting (fps=%d q=%d)", s_cam_fps.load(), s_cam_quality.load());
-    if (!camera_capture::acquire(camera_capture::Lease::CloudStream)) {
-        ESP_LOGW(TAG, "Cloud camera acquire failed");
-        s_cam_streaming.store(false, std::memory_order_release);
-        s_cam_task = nullptr;
-        vTaskDelete(nullptr);
-        return;
-    }
-
     std::vector<uint8_t> jpg;
     jpg.reserve(24 * 1024);
-    while (s_cam_streaming.load(std::memory_order_acquire) && s_running.load(std::memory_order_acquire)) {
-        const int64_t now_us = esp_timer_get_time();
-        if (now_us - s_cam_last_ka_us.load(std::memory_order_acquire) > 18000000LL) {
-            ESP_LOGI(TAG, "Cloud camera monitor keepalive timeout, stopping");
+    for (;;) {
+        ESP_LOGI(TAG, "Cloud camera monitor starting (fps=%d q=%d)", s_cam_fps.load(), s_cam_quality.load());
+        if (!camera_capture::acquire(camera_capture::Lease::CloudStream)) {
+            ESP_LOGW(TAG, "Cloud camera acquire failed");
+            std::lock_guard<std::mutex> lock(s_cam_mu);
             s_cam_streaming.store(false, std::memory_order_release);
+            s_cam_task = nullptr;
             break;
         }
-        if (Display::get_instance().is_interaction_busy()) {
-            /* Yield PSRAM/CPU bandwidth during active touch swipe/scroll for glitch-free 60 FPS UI */
-            vTaskDelay(pdMS_TO_TICKS(35));
-            continue;
+        uint32_t last_sequence = 0;
+        while (s_cam_streaming.load(std::memory_order_acquire) && s_running.load(std::memory_order_acquire)) {
+            const int64_t now_us = esp_timer_get_time();
+            if (now_us - s_cam_last_ka_us.load(std::memory_order_acquire) > 18000000LL) {
+                std::lock_guard<std::mutex> lock(s_cam_mu);
+                if (now_us - s_cam_last_ka_us.load(std::memory_order_acquire) > 18000000LL) {
+                    ESP_LOGI(TAG, "Cloud camera monitor keepalive timeout, stopping");
+                    s_cam_streaming.store(false, std::memory_order_release);
+                    break;
+                }
+            }
+            const bool touch_busy = Display::get_instance().is_interaction_busy();
+            const int fps = std::clamp(s_cam_fps.load(std::memory_order_acquire), 1, touch_busy ? 5 : 18);
+            const uint32_t sequence = camera_capture::frame_count();
+            if (sequence == last_sequence) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            const int q = std::clamp(s_cam_quality.load(std::memory_order_acquire), 30, 82);
+            const int64_t t0 = esp_timer_get_time();
+            jpg.clear();
+            size_t frame_bytes = 0;
+            if (camera_capture::capture_jpeg_frame(jpg, q, false) && !jpg.empty() &&
+                jpg.size() <= kCloudCamMaxFrameBytes) {
+                last_sequence = sequence;
+                frame_bytes = jpg.size();
+                std::lock_guard<std::mutex> lock(s_cam_mu);
+                if (s_cam_streaming.load(std::memory_order_acquire)) s_cam_pending_jpeg.swap(jpg);
+            }
+            const int elapsed_ms = static_cast<int>((esp_timer_get_time() - t0) / 1000LL);
+            // Leave nominal capacity on the 5 Mbps relay for TLS overhead and control traffic.
+            const int bandwidth_ms = static_cast<int>((frame_bytes * 8000LL + kCloudCamVideoBitsPerSecond - 1)
+                                                       / kCloudCamVideoBitsPerSecond);
+            const int target_ms = std::max(1000 / fps, bandwidth_ms);
+            const int wait_ms = std::max(4, target_ms - elapsed_ms);
+            vTaskDelay(pdMS_TO_TICKS(wait_ms));
         }
-        const int fps = std::clamp(s_cam_fps.load(std::memory_order_acquire), 1, 18);
-        const int q = std::clamp(s_cam_quality.load(std::memory_order_acquire), 30, 82);
-        const int64_t t0 = esp_timer_get_time();
-        jpg.clear();
-        if (camera_capture::capture_jpeg_frame(jpg, q, false) && !jpg.empty() && jpg.size() <= 90000) {
-            std::lock_guard<std::mutex> lock(s_cam_mu);
-            s_cam_pending_jpeg.swap(jpg);
-        }
-        const int elapsed_ms = static_cast<int>((esp_timer_get_time() - t0) / 1000LL);
-        const int target_ms = 1000 / fps;
-        const int wait_ms = std::max(4, target_ms - elapsed_ms);
-        vTaskDelay(pdMS_TO_TICKS(wait_ms));
-    }
 
-    camera_capture::release(camera_capture::Lease::CloudStream);
-    {
+        camera_capture::release(camera_capture::Lease::CloudStream);
         std::lock_guard<std::mutex> lock(s_cam_mu);
         s_cam_pending_jpeg.clear();
+        if (!s_cam_streaming.load(std::memory_order_acquire) || !s_running.load(std::memory_order_acquire)) {
+            s_cam_task = nullptr;
+            break;
+        }
     }
+    std::vector<uint8_t>().swap(jpg);
     ESP_LOGI(TAG, "Cloud camera monitor stopped");
-    s_cam_task = nullptr;
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 void start_cloud_cam_stream(int fps, int quality)
@@ -1868,18 +1892,15 @@ void start_cloud_cam_stream(int fps, int quality)
         ESP_LOGW(TAG, "Ignoring cloud cam start: device is not bound");
         return;
     }
+    std::lock_guard<std::mutex> lock(s_cam_mu);
     s_cam_fps.store(std::clamp(fps, 1, 18), std::memory_order_release);
     s_cam_quality.store(std::clamp(quality, 30, 82), std::memory_order_release);
     s_cam_last_ka_us.store(esp_timer_get_time(), std::memory_order_release);
-    if (s_cam_streaming.exchange(true, std::memory_order_acq_rel) && s_cam_task != nullptr) {
-        return;
-    }
-    if (s_cam_task == nullptr) {
-        if (xTaskCreatePinnedToCoreWithCaps(
-                cloud_cam_worker, "cloud_cam", 8 * 1024, nullptr, 5, &s_cam_task, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
-            ESP_LOGE(TAG, "Failed to spawn cloud_cam worker");
-            s_cam_streaming.store(false, std::memory_order_release);
-        }
+    s_cam_streaming.store(true, std::memory_order_release);
+    if (s_cam_task == nullptr && xTaskCreatePinnedToCoreWithCaps(
+            cloud_cam_worker, "cloud_cam", 8 * 1024, nullptr, 5, &s_cam_task, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to spawn cloud_cam worker");
+        s_cam_streaming.store(false, std::memory_order_release);
     }
 }
 
@@ -2101,6 +2122,11 @@ void cloud_wss_task(void *)
         esp_tls_t *tls = esp_tls_init();
         bool conn_ok = false;
         if (tls && esp_tls_conn_new_sync(kCloudHost, std::strlen(kCloudHost), kCloudPort, &tls_cfg, tls) == 1) {
+            int fd = -1;
+            if (esp_tls_get_conn_sockfd(tls, &fd) == ESP_OK && fd >= 0) {
+                const int enabled = 1;
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
+            }
             if (ws_handshake(tls)) {
                 conn_ok = true;
             } else {
@@ -2141,6 +2167,7 @@ void cloud_wss_task(void *)
 
         int64_t last_ping_us = esp_timer_get_time();
         int64_t last_tel_us = last_ping_us;
+        std::vector<uint8_t> camera_jpeg;
 
         while (s_running.load() && !s_force_reconnect.load()) {
             /* 1. Flush outgoing messages */
@@ -2159,17 +2186,15 @@ void cloud_wss_task(void *)
 
             /* 1b. Flush latest cloud camera JPEG frame as binary WS frame (opcode 0x02) */
             if (s_cam_streaming.load(std::memory_order_acquire)) {
-                std::vector<uint8_t> jpg;
+                camera_jpeg.clear();
                 {
                     std::lock_guard<std::mutex> lock(s_cam_mu);
                     if (!s_cam_pending_jpeg.empty()) {
-                        jpg.swap(s_cam_pending_jpeg);
+                        camera_jpeg.swap(s_cam_pending_jpeg);
                     }
                 }
-                if (!jpg.empty()) {
-                    if (!ws_send_frame(tls, 0x02, jpg.data(), jpg.size())) {
-                        goto disconnect;
-                    }
+                if (!camera_jpeg.empty() && !ws_send_frame(tls, 0x02, camera_jpeg.data(), camera_jpeg.size())) {
+                    goto disconnect;
                 }
             }
 

@@ -74,7 +74,7 @@ private:
     void render_grid();
     void resume_thumbnail_decoding();
     void decode_thumb_slot(uint32_t req_id, size_t slot_idx);
-    void evict_farthest_thumb_if_needed();
+    std::shared_ptr<uint16_t> evict_farthest_thumb_if_needed();
     void release_thumbnails();
 
     void open_media_index(int filtered_idx);

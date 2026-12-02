@@ -59,7 +59,7 @@ void ScreenNotifications::on_incoming_cloud_alert()
     last_dynamic_hash_ = 0;
     if (is_active_.load(std::memory_order_acquire)) {
         refresh_content();
-        if (list_) {
+        if (list_ && !notice_swiping_ && !notice_dismissing_) {
             lv_obj_scroll_to_y(list_, 0, LV_ANIM_OFF);
         }
     }
@@ -395,20 +395,21 @@ void ScreenNotifications::build_ui()
             if (!self || !btn) return;
             const char *c = static_cast<const char *>(lv_obj_get_user_data(btn));
             if (!c) return;
-            std::string act = c;
-            if (act == "toggle") {
-                const auto snap = media::MusicSession::get_instance().snapshot(false);
-                act = (snap.state == media::PlayStatus::Playing || snap.state == media::PlayStatus::Buffering)
-                          ? "pause" : "resume";
-            }
-            Display::get_instance().post_backend_task([self, act]() {
-                media::MusicSession::get_instance().control(act);
-                Display::get_instance().send_display_task([self]() {
-                    if (self && self->is_active_.load(std::memory_order_acquire)) {
-                        self->refresh_content();
+            if (self->music_command_pending_) return;
+            self->music_command_pending_ = true;
+            ++self->music_status_request_;
+            self->music_status_deadline_us_ = 0;
+            if (!Display::get_instance().post_backend_task([self, act = std::string(c)] {
+                    media::MusicSession::get_instance().control(act);
+                    if (!Display::get_instance().send_display_task([self] {
+                            self->music_command_pending_.store(false);
+                            if (self->is_active_.load(std::memory_order_acquire)) self->refresh_content();
+                        })) {
+                        self->music_command_pending_.store(false);
                     }
-                });
-            });
+                })) {
+                self->music_command_pending_ = false;
+            }
         }, LV_EVENT_SHORT_CLICKED, this);
 
         lv_obj_t *l = lv_label_create(b);
@@ -515,6 +516,83 @@ void ScreenNotifications::update_music_progress_ui(uint32_t elapsed_ms, uint32_t
     }
 }
 
+lv_obj_t *ScreenNotifications::create_swipe_notice(uint32_t id)
+{
+    constexpr int kCardWidth = 224;
+    constexpr int kActionWidth = 64;
+    auto *row = lv_obj_create(dynamic_box_);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, kCardWidth, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_scroll_dir(row, LV_DIR_HOR);
+    lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLL_ELASTIC);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLL_MOMENTUM);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+    lv_obj_add_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(row, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+    lv_obj_set_user_data(row, reinterpret_cast<void *>(static_cast<uintptr_t>(id)));
+    lv_obj_add_event_cb(row, [](lv_event_t *e) {
+        if (lv_event_get_target(e) != lv_event_get_current_target(e)) return;
+        auto *self = static_cast<ScreenNotifications *>(lv_event_get_user_data(e));
+        auto *target = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+        self->notice_swiping_ = target;
+    }, LV_EVENT_SCROLL_BEGIN, this);
+    lv_obj_add_event_cb(row, [](lv_event_t *e) {
+        if (lv_event_get_target(e) != lv_event_get_current_target(e)) return;
+        auto *self = static_cast<ScreenNotifications *>(lv_event_get_user_data(e));
+        auto *target = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+        if (self->notice_swiping_ != target) return;
+        self->notice_swiping_ = nullptr;
+        const auto x = lv_obj_get_scroll_x(target);
+        const int snap = x >= kActionWidth / 2 ? kActionWidth : 0;
+        if (x != snap) lv_obj_scroll_to_x(target, snap, LV_ANIM_ON);
+    }, LV_EVENT_SCROLL_END, this);
+
+    auto *card = lv_obj_create(row);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
+    const auto &t = watch_ui::theme();
+    auto *remove = watch_ui::create_solid_pill(row, "删除", t.danger, 0xFFFFFF, kActionWidth, 42);
+    lv_obj_add_flag(remove, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(remove, LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_add_event_cb(remove, [](lv_event_t *e) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto *self = static_cast<ScreenNotifications *>(lv_event_get_user_data(e));
+        auto *button = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+        self->dismiss_swipe_notice(lv_obj_get_parent(button));
+    }, LV_EVENT_SHORT_CLICKED, this);
+    return card;
+}
+
+void ScreenNotifications::dismiss_swipe_notice(lv_obj_t *row)
+{
+    if (!row || notice_dismissing_) return;
+    const auto id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(row)));
+    watch_alarm::AlarmManager::get_instance().dismiss_notification(id);
+    notice_dismissing_ = row;
+    lv_obj_update_layout(row);
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, row);
+    lv_anim_set_user_data(&anim, this);
+    lv_anim_set_values(&anim, lv_obj_get_height(row), 0);
+    lv_anim_set_duration(&anim, 150);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&anim, [](void *var, int32_t height) {
+        lv_obj_set_height(static_cast<lv_obj_t *>(var), height);
+    });
+    const auto finish = [](lv_anim_t *done) {
+        auto *self = static_cast<ScreenNotifications *>(lv_anim_get_user_data(done));
+        self->notice_dismissing_ = nullptr;
+        self->notice_swiping_ = nullptr;
+        self->last_dynamic_hash_ = 0;
+        self->refresh_content();
+    };
+    lv_anim_set_completed_cb(&anim, finish);
+    if (!lv_anim_start(&anim)) finish(&anim);
+}
+
 void ScreenNotifications::refresh_content()
 {
     if (!panel_) return;
@@ -522,7 +600,8 @@ void ScreenNotifications::refresh_content()
 
     /* 1. Music Live Control Card (persists 10 minutes after pause!) */
     const auto msnap = media::MusicSession::get_instance().snapshot(false);
-    const bool show_music = msnap.visible_in_notifications;
+    const bool show_music = msnap.visible_in_notifications ||
+        (music_command_pending_ && music_card_ && !lv_obj_has_flag(music_card_, LV_OBJ_FLAG_HIDDEN));
     if (music_card_) {
         if (show_music) {
             lv_obj_remove_flag(music_card_, LV_OBJ_FLAG_HIDDEN);
@@ -545,8 +624,9 @@ void ScreenNotifications::refresh_content()
             if (music_sub_ && std::strcmp(lv_label_get_text(music_sub_), sub.c_str()) != 0) {
                 lv_label_set_text(music_sub_, sub.c_str());
             }
-            if (music_play_lbl_) {
-                lv_label_set_text(music_play_lbl_, is_playing ? WI_PAUSE : WI_PLAY);
+            const char *play_icon = is_playing ? WI_PAUSE : WI_PLAY;
+            if (music_play_lbl_ && std::strcmp(lv_label_get_text(music_play_lbl_), play_icon) != 0) {
+                lv_label_set_text(music_play_lbl_, play_icon);
             }
             if (is_active_.load(std::memory_order_acquire)) {
                 music_eq_.set_playing(is_playing);
@@ -572,15 +652,24 @@ void ScreenNotifications::refresh_content()
             }
 
             if (msnap.source != media::MusicSource::Bluetooth) {
-                GeneralServices::get_instance().get_playback_status([this](GeneralServices::PlaybackStatus st) {
-                    if (!is_active_.load(std::memory_order_acquire)) return;
-                    uint32_t est_dur = music_duration_ms_;
-                    if (est_dur == 0 && st.stream_bytes > 0) {
-                        /* Fallback 128 kbps estimate for HTTP streams */
-                        est_dur = static_cast<uint32_t>((st.stream_bytes * 8ULL) / 128ULL);
-                    }
-                    update_music_progress_ui(st.elapsed_ms, est_dur);
-                });
+                const auto now = esp_timer_get_time();
+                if (!music_command_pending_ && now >= music_status_deadline_us_) {
+                    const uint32_t request = ++music_status_request_;
+                    music_status_deadline_us_ = now + 2000000LL;
+                    const bool queued = GeneralServices::get_instance().get_playback_status(
+                        [this, request, active_url](const GeneralServices::PlaybackStatus &st) {
+                        if (request != music_status_request_ || !is_active_.load(std::memory_order_acquire)) return;
+                        music_status_deadline_us_ = 0;
+                        if (duration_url_ != active_url || st.url != active_url) return;
+                        uint32_t est_dur = music_duration_ms_;
+                        if (est_dur == 0 && st.stream_bytes > 0) {
+                            /* Fallback 128 kbps estimate for HTTP streams */
+                            est_dur = static_cast<uint32_t>((st.stream_bytes * 8ULL) / 128ULL);
+                        }
+                        update_music_progress_ui(st.elapsed_ms, est_dur);
+                    });
+                    if (!queued) music_status_deadline_us_ = 0;
+                }
             } else {
                 update_music_progress_ui(msnap.elapsed_ms, msnap.duration_ms);
             }
@@ -611,7 +700,7 @@ void ScreenNotifications::refresh_content()
         h = fnv_mix(h, a.id);
     }
 
-    const bool has_any = show_music || !upcoming.empty() || show_timer || !alerts.empty();
+    const bool has_any = show_music || !upcoming.empty() || show_timer || !alerts.empty() || notice_dismissing_;
     if (top_pill_lbl_) {
         char hbuf[32];
         if (!alerts.empty()) {
@@ -633,7 +722,7 @@ void ScreenNotifications::refresh_content()
         }
     }
 
-    if (dynamic_box_ && h != last_dynamic_hash_) {
+    if (dynamic_box_ && !notice_swiping_ && !notice_dismissing_ && h != last_dynamic_hash_) {
         last_dynamic_hash_ = h;
         lv_obj_clean(dynamic_box_);
 
@@ -648,7 +737,7 @@ void ScreenNotifications::refresh_content()
 
             if (idx == 0) {
                 /* Hero Spotlight Cloud Alert Card (W=224, auto-height, full wrapped copy + action pills) */
-                lv_obj_t *card = lv_obj_create(dynamic_box_);
+                lv_obj_t *card = create_swipe_notice(n.id);
                 lv_obj_remove_style_all(card);
                 watch_ui::apply_theme_card(card, true, 22);
                 lv_obj_set_size(card, 224, LV_SIZE_CONTENT);
@@ -735,7 +824,7 @@ void ScreenNotifications::refresh_content()
                 }, LV_EVENT_CLICKED, nullptr);
             } else {
                 /* Compact Elevated Card for earlier notifications (auto-height, zero truncation) */
-                lv_obj_t *card = lv_obj_create(dynamic_box_);
+                lv_obj_t *card = create_swipe_notice(n.id);
                 lv_obj_remove_style_all(card);
                 watch_ui::apply_theme_card(card, false, 18);
                 lv_obj_set_size(card, 224, LV_SIZE_CONTENT);
@@ -940,6 +1029,11 @@ bool ScreenNotifications::on_exit(const std::string &to_state, const std::string
 {
     is_active_.store(false, std::memory_order_release);
     music_eq_.stop();
+    if (notice_dismissing_) lv_anim_delete(notice_dismissing_, nullptr);
+    notice_dismissing_ = nullptr;
+    notice_swiping_ = nullptr;
+    ++music_status_request_;
+    music_status_deadline_us_ = 0;
     seek_dragging_.store(false, std::memory_order_release);
     if (refresh_timer_) {
         lv_timer_delete(refresh_timer_);

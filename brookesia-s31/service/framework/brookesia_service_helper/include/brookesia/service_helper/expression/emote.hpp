@@ -32,6 +32,7 @@ public:
         System,
         User,
         Battery,
+        Music,
         Max,
     };
 
@@ -369,7 +370,7 @@ public:
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 /////////////////////////// The following are the describe macros //////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-BROOKESIA_DESCRIBE_ENUM(ExpressionEmote::EventMessageType, Idle, Speak, Listen, System, User, Battery, Max);
+BROOKESIA_DESCRIBE_ENUM(ExpressionEmote::EventMessageType, Idle, Speak, Listen, System, User, Battery, Music, Max);
 BROOKESIA_DESCRIBE_ENUM(ExpressionEmote::AssetSourceType, Path, PartitionLabel, Max);
 BROOKESIA_DESCRIBE_STRUCT(ExpressionEmote::AssetSource, (), (source, type, flag_enable_mmap));
 BROOKESIA_DESCRIBE_STRUCT(

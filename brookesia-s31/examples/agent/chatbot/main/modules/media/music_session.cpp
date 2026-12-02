@@ -620,8 +620,8 @@ PlayCommandResult MusicSession::step_local_track(int delta)
 PlayCommandResult MusicSession::control(const std::string &raw_action)
 {
     PlayCommandResult out{};
-    const std::string action = to_lower_ascii(trim_copy(raw_action));
-    if (action != "pause" && action != "resume" && action != "play" &&
+    std::string action = to_lower_ascii(trim_copy(raw_action));
+    if (action != "toggle" && action != "pause" && action != "resume" && action != "play" &&
             action != "stop" && action != "next" && action != "previous" && action != "prev") {
         out.status = "error";
         out.error = "不支持的控制动作，请使用 pause / resume / stop / next / previous";
@@ -631,6 +631,9 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
 
     ai_agents_invalidate_music_resume();
     auto snap = snapshot(true);
+    if (action == "toggle") {
+        action = snap.can_pause ? "pause" : "resume";
+    }
 
     /* Route to Bluetooth speaker when BT is the active audio owner. */
     if (snap.source == MusicSource::Bluetooth && BtSpeakerHelper::is_available()) {
@@ -659,10 +662,7 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
                 out.status = "error";
                 out.error = "暂停失败";
             } else {
-                {
-                    std::lock_guard<std::mutex> lock(s_mu);
-                    s_watch_state = "Paused";
-                }
+                note_watch_playback(snap.play_url, "Paused", snap.elapsed_ms, snap.duration_ms);
                 ai_agents_set_local_music_status(false, true, snap.title, snap.play_url);
                 out.ok = true;
                 out.status = "paused";
@@ -678,10 +678,7 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
                 out.status = "error";
                 out.error = "继续播放失败";
             } else {
-                {
-                    std::lock_guard<std::mutex> lock(s_mu);
-                    s_watch_state = "Playing";
-                }
+                note_watch_playback(snap.play_url, "Playing", snap.elapsed_ms, snap.duration_ms);
                 ai_agents_set_local_music_status(true, false, snap.title, snap.play_url);
                 out.ok = true;
                 out.status = "playing";
@@ -970,6 +967,7 @@ void MusicSession::note_watch_playback(const std::string &url, const std::string
 {
     std::lock_guard<std::mutex> lock(s_mu);
     if (!url.empty()) {
+        if (s_active_play_url != url) s_watch_duration_ms = 0;
         s_active_play_url = url;
         if (s_active_watch_track.url != url && s_active_watch_track.local_url != url) {
             for (const auto &t : s_catalog) {
@@ -997,6 +995,7 @@ void MusicSession::note_watch_playback(const std::string &url, const std::string
 void MusicSession::note_watch_track_selected(const TrackItem &item, const std::string &play_url)
 {
     std::lock_guard<std::mutex> lock(s_mu);
+    if (s_active_play_url != play_url) s_watch_duration_ms = 0;
     s_active_watch_track = item;
     if (item.source == MusicSource::Online) {
         s_last_online_track = item;

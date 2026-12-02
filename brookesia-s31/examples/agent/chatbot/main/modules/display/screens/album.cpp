@@ -785,13 +785,13 @@ void ScreenAlbum::render_grid()
     resume_thumbnail_decoding();
 }
 
-void ScreenAlbum::evict_farthest_thumb_if_needed()
+std::shared_ptr<uint16_t> ScreenAlbum::evict_farthest_thumb_if_needed()
 {
     size_t ready_cnt = 0;
     for (const auto &s : thumb_slots_) {
         if (s.state == ThumbState::Ready) ++ready_cnt;
     }
-    if (ready_cnt < kMaxThumbCache) return;
+    if (ready_cnt < kMaxThumbCache) return {};
 
     const int view_cy = (grid_scroll_ ? static_cast<int>(lv_obj_get_scroll_y(grid_scroll_)) : 0) + 180;
     size_t victim = thumb_slots_.size();
@@ -813,9 +813,10 @@ void ScreenAlbum::evict_farthest_thumb_if_needed()
         }
         if (s.ph) lv_obj_remove_flag(s.ph, LV_OBJ_FLAG_HIDDEN);
         lv_image_cache_drop(&s.dsc);
-        s.pixels.reset();
         s.state = ThumbState::Pending;
+        return std::move(s.pixels);
     }
+    return {};
 }
 
 void ScreenAlbum::resume_thumbnail_decoding()
@@ -825,7 +826,8 @@ void ScreenAlbum::resume_thumbnail_decoding()
     }
     const int view_cy = (grid_scroll_ ? static_cast<int>(lv_obj_get_scroll_y(grid_scroll_)) : 0) + 180;
     size_t best = thumb_slots_.size();
-    int best_dist = 1 << 30;
+    // The viewport and its two neighbors keep the preview ready without cycling distant entries.
+    int best_dist = round_ui::kScreenSize + round_ui::kScreenSize / 2;
     for (size_t i = 0; i < thumb_slots_.size() && i < filtered_indices_.size(); ++i) {
         if (thumb_slots_[i].state != ThumbState::Pending) continue;
         const int tile_cy = 94 + static_cast<int>(i / 2) * 130 + 59;
@@ -845,7 +847,7 @@ void ScreenAlbum::decode_thumb_slot(uint32_t req_id, size_t slot_idx)
     if (slot_idx >= thumb_slots_.size() || slot_idx >= filtered_indices_.size()) return;
     if (thumb_request_->load() != req_id || view_mode_ != ViewMode::Grid) return;
 
-    evict_farthest_thumb_if_needed();
+    auto reusable_pixels = evict_farthest_thumb_if_needed();
     thumb_worker_busy_ = true;
     thumb_slots_[slot_idx].state = ThumbState::Decoding;
 
@@ -855,11 +857,14 @@ void ScreenAlbum::decode_thumb_slot(uint32_t req_id, size_t slot_idx)
     const uint32_t corner_bg = watch_ui::theme().surface;
     auto treq_ptr = thumb_request_;
 
-    if (!Display::get_instance().send_camera_task([this, path, is_vid, corner_bg, treq_ptr, req_id, slot_idx]() {
+    if (!Display::get_instance().send_camera_task([
+            this, path, is_vid, corner_bg, treq_ptr, req_id, slot_idx, pixels = std::move(reusable_pixels)]() mutable {
         if (treq_ptr->load() != req_id) return;
-        auto *buf = static_cast<uint16_t *>(heap_caps_aligned_alloc(
-            16, static_cast<size_t>(kThumbSize) * kThumbSize * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
-        std::shared_ptr<uint16_t> pixels(buf, heap_caps_free);
+        if (!pixels) {
+            auto *buf = static_cast<uint16_t *>(heap_caps_aligned_alloc(
+                16, static_cast<size_t>(kThumbSize) * kThumbSize * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+            pixels.reset(buf, heap_caps_free);
+        }
         int dur_sec = 0;
         const bool ok = pixels && media_decoder::decode_square_thumbnail_rgb565(
             path.c_str(), is_vid, pixels.get(), kThumbSize, &dur_sec, corner_bg);
