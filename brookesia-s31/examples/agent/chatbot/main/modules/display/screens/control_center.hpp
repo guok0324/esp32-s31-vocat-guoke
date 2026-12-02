@@ -69,6 +69,7 @@ private:
     bool wifi_long_pressed_ = false;
 
     lv_obj_t *batt_arc_ = nullptr;
+    lv_obj_t *batt_sub_label_ = nullptr;
     lv_obj_t *batt_pct_label_ = nullptr;
     lv_obj_t *batt_bolt_line_ = nullptr;
 

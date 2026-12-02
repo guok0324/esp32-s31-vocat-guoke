@@ -762,62 +762,153 @@ void ScreenAbout::build_ui()
     lv_obj_set_style_bg_opa(panel_, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-    title_label_ = make_watch_header(panel_, "硬件", &back_btn_);
+    /* Signature v4.0 perimeter orbital ring hugging outer glass bezel */
+    orbital_ring_.attach(panel_, 356, 3);
 
-    /* Dual concentric activity-style rings: Outer = PSRAM, Inner = SRAM (y=68..214) */
-    psram_arc_ = lv_arc_create(panel_);
-    lv_obj_set_size(psram_arc_, 146, 146);
-    lv_obj_set_pos(psram_arc_, (360 - 146) / 2, 68);
+    /* Pinned clean title centered at top (right swipe returns smoothly) */
+    title_label_ = lv_label_create(panel_);
+    lv_obj_set_style_text_font(title_label_, &font_ui_20, 0);
+    lv_label_set_text(title_label_, "关于硬件");
+    lv_obj_align(title_label_, LV_ALIGN_TOP_MID, 0, 16);
+
+    /* Circular-safe vertical scrollable card list (y = 48..320, 244px solid cards, ZERO clipping!) */
+    scroll_ = lv_obj_create(panel_);
+    lv_obj_remove_style_all(scroll_);
+    lv_obj_set_size(scroll_, 360, 272);
+    lv_obj_set_pos(scroll_, 0, 48);
+    lv_obj_add_flag(scroll_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(scroll_, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(scroll_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_flex_flow(scroll_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(scroll_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_top(scroll_, 4, 0);
+    lv_obj_set_style_pad_bottom(scroll_, 46, 0);
+    lv_obj_set_style_pad_row(scroll_, 10, 0);
+    lv_obj_add_event_cb(scroll_, [](lv_event_t *) {
+        Display::get_instance().notify_scroll_activity();
+    }, LV_EVENT_SCROLL, nullptr);
+
+    constexpr int kCardW = 244;
+
+    /* 1. Solid Accent Brand Hero Card */
+    hero_card_ = lv_obj_create(scroll_);
+    lv_obj_remove_style_all(hero_card_);
+    lv_obj_set_size(hero_card_, kCardW, 64);
+    lv_obj_add_flag(hero_card_, LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_remove_flag(hero_card_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(hero_card_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(hero_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(hero_card_, 2, 0);
+
+    hero_title_ = lv_label_create(hero_card_);
+    lv_obj_set_style_text_font(hero_title_, &font_ui_20, 0);
+    lv_label_set_text(hero_title_, "喵伴-S31 · VoCat");
+
+    hero_sub_ = lv_label_create(hero_card_);
+    lv_obj_set_style_text_font(hero_sub_, &font_ui_14, 0);
+    char ver_line[48];
+    snprintf(ver_line, sizeof(ver_line), "Watch OS v%s · by guok0324", watch_config::firmware_version().c_str());
+    lv_label_set_text(hero_sub_, ver_line);
+
+    /* 2. Dual-Ring Memory Telemetry Card */
+    mem_card_ = lv_obj_create(scroll_);
+    lv_obj_remove_style_all(mem_card_);
+    lv_obj_set_size(mem_card_, kCardW, 102);
+    lv_obj_add_flag(mem_card_, LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_remove_flag(mem_card_, LV_OBJ_FLAG_SCROLLABLE);
+
+    psram_arc_ = lv_arc_create(mem_card_);
+    lv_obj_set_size(psram_arc_, 80, 80);
+    lv_obj_set_pos(psram_arc_, 14, 11);
     lv_arc_set_rotation(psram_arc_, 270);
     lv_arc_set_bg_angles(psram_arc_, 0, 360);
     lv_arc_set_range(psram_arc_, 0, 100);
     lv_obj_remove_flag(psram_arc_, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(psram_arc_, 9, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(psram_arc_, 9, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(psram_arc_, 7, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(psram_arc_, 7, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(psram_arc_, true, LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(psram_arc_, LV_OPA_TRANSP, LV_PART_KNOB);
     lv_obj_set_style_pad_all(psram_arc_, 0, LV_PART_KNOB);
 
-    sram_arc_ = lv_arc_create(panel_);
-    lv_obj_set_size(sram_arc_, 118, 118);
-    lv_obj_set_pos(sram_arc_, (360 - 118) / 2, 82);
+    sram_arc_ = lv_arc_create(mem_card_);
+    lv_obj_set_size(sram_arc_, 56, 56);
+    lv_obj_set_pos(sram_arc_, 26, 23);
     lv_arc_set_rotation(sram_arc_, 270);
     lv_arc_set_bg_angles(sram_arc_, 0, 360);
     lv_arc_set_range(sram_arc_, 0, 100);
     lv_obj_remove_flag(sram_arc_, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(sram_arc_, 9, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(sram_arc_, 9, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(sram_arc_, 6, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(sram_arc_, 6, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(sram_arc_, true, LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(sram_arc_, LV_OPA_TRANSP, LV_PART_KNOB);
     lv_obj_set_style_pad_all(sram_arc_, 0, LV_PART_KNOB);
 
-    center_label_ = lv_label_create(panel_);
-    lv_obj_set_style_text_font(center_label_, &font_ui_14, 0);
-    lv_obj_set_width(center_label_, 88);
-    lv_label_set_long_mode(center_label_, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_align(center_label_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(center_label_, "--");
-    lv_obj_align_to(center_label_, sram_arc_, LV_ALIGN_CENTER, 0, 0);
+    psram_lbl_ = lv_label_create(mem_card_);
+    lv_obj_set_style_text_font(psram_lbl_, &font_ui_14, 0);
+    lv_label_set_text(psram_lbl_, "PSRAM --");
+    lv_obj_set_pos(psram_lbl_, 106, 18);
 
-    chip_label_ = lv_label_create(panel_);
-    lv_obj_set_style_text_font(chip_label_, &font_ui_14, 0);
-    lv_obj_set_width(chip_label_, 248);
-    lv_label_set_long_mode(chip_label_, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_align(chip_label_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(chip_label_, "ESP32-S31");
-    lv_obj_align(chip_label_, LV_ALIGN_TOP_MID, 0, 220);
+    sram_lbl_ = lv_label_create(mem_card_);
+    lv_obj_set_style_text_font(sram_lbl_, &font_ui_14, 0);
+    lv_label_set_text(sram_lbl_, "SRAM --");
+    lv_obj_set_pos(sram_lbl_, 106, 44);
 
-    /* Bottom telemetry capsule strictly inside R_safe=172 (y=246..308, W=220 <= W_safe(308)=230) */
-    info_card_ = lv_obj_create(panel_);
-    lv_obj_set_size(info_card_, 220, 62);
-    lv_obj_set_pos(info_card_, (360 - 220) / 2, 246);
-    lv_obj_remove_flag(info_card_, LV_OBJ_FLAG_SCROLLABLE);
+    uptime_lbl_ = lv_label_create(mem_card_);
+    lv_obj_set_style_text_font(uptime_lbl_, &font_ui_14, 0);
+    lv_label_set_text(uptime_lbl_, "运行 00:00:00");
+    lv_obj_set_pos(uptime_lbl_, 106, 70);
 
-    sys_label_ = lv_label_create(info_card_);
-    lv_obj_set_style_text_font(sys_label_, &font_ui_14, 0);
-    lv_obj_set_width(sys_label_, 200);
-    lv_label_set_long_mode(sys_label_, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_align(sys_label_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(sys_label_, "--");
-    lv_obj_center(sys_label_);
+    /* 3. Power & Storage Solid Card */
+    pwr_card_ = lv_obj_create(scroll_);
+    lv_obj_remove_style_all(pwr_card_);
+    lv_obj_set_size(pwr_card_, kCardW, 66);
+    lv_obj_add_flag(pwr_card_, LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_remove_flag(pwr_card_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(pwr_card_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(pwr_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_hor(pwr_card_, 16, 0);
+    lv_obj_set_style_pad_row(pwr_card_, 6, 0);
+
+    batt_lbl_ = lv_label_create(pwr_card_);
+    lv_obj_set_style_text_font(batt_lbl_, &font_ui_14, 0);
+    lv_obj_set_width(batt_lbl_, kCardW - 32);
+    lv_label_set_long_mode(batt_lbl_, LV_LABEL_LONG_DOT);
+    lv_label_set_text(batt_lbl_, "电量 --");
+
+    sd_lbl_ = lv_label_create(pwr_card_);
+    lv_obj_set_style_text_font(sd_lbl_, &font_ui_14, 0);
+    lv_obj_set_width(sd_lbl_, kCardW - 32);
+    lv_label_set_long_mode(sd_lbl_, LV_LABEL_LONG_DOT);
+    lv_label_set_text(sd_lbl_, "存储 --");
+
+    /* 4. Network & Device ID Solid Card */
+    net_card_ = lv_obj_create(scroll_);
+    lv_obj_remove_style_all(net_card_);
+    lv_obj_set_size(net_card_, kCardW, 88);
+    lv_obj_add_flag(net_card_, LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_remove_flag(net_card_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(net_card_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(net_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_hor(net_card_, 16, 0);
+    lv_obj_set_style_pad_row(net_card_, 5, 0);
+
+    dev_id_lbl_ = lv_label_create(net_card_);
+    lv_obj_set_style_text_font(dev_id_lbl_, &font_ui_14, 0);
+    lv_obj_set_width(dev_id_lbl_, kCardW - 32);
+    lv_label_set_long_mode(dev_id_lbl_, LV_LABEL_LONG_DOT);
+    lv_label_set_text(dev_id_lbl_, "设备号 --");
+
+    lan_lbl_ = lv_label_create(net_card_);
+    lv_obj_set_style_text_font(lan_lbl_, &font_ui_14, 0);
+    lv_obj_set_width(lan_lbl_, kCardW - 32);
+    lv_label_set_long_mode(lan_lbl_, LV_LABEL_LONG_DOT);
+    lv_label_set_text(lan_lbl_, "局域网 离线");
+
+    phy_lbl_ = lv_label_create(net_card_);
+    lv_obj_set_style_text_font(phy_lbl_, &font_ui_14, 0);
+    lv_obj_set_width(phy_lbl_, kCardW - 32);
+    lv_label_set_long_mode(phy_lbl_, LV_LABEL_LONG_DOT);
+    lv_label_set_text(phy_lbl_, "无线 ESP32-S31");
 
     apply_theme_styles();
 }
@@ -827,12 +918,17 @@ void ScreenAbout::apply_theme_styles()
     if (!root_) return;
     const auto &t = watch_ui::theme();
     watch_ui::apply_screen_bg(root_);
-    if (back_btn_) {
-        watch_ui::apply_circle_button(back_btn_, t.surface, t.surface_press);
-        lv_obj_t *ic = lv_obj_get_child(back_btn_, 0);
-        if (ic) lv_obj_set_style_text_color(ic, col(t.text), 0);
-    }
+    orbital_ring_.restyle();
     if (title_label_) lv_obj_set_style_text_color(title_label_, col(t.text), 0);
+
+    if (hero_card_) watch_ui::apply_solid_accent_card(hero_card_, false, 20);
+    if (hero_title_) lv_obj_set_style_text_color(hero_title_, col(t.accent_fg), 0);
+    if (hero_sub_) {
+        lv_obj_set_style_text_color(hero_sub_, col(t.accent_fg), 0);
+        lv_obj_set_style_text_opa(hero_sub_, LV_OPA_80, 0);
+    }
+
+    if (mem_card_) watch_ui::apply_theme_card(mem_card_, true, 20);
     if (psram_arc_) {
         lv_obj_set_style_arc_color(psram_arc_, col(t.track), LV_PART_MAIN);
         lv_obj_set_style_arc_color(psram_arc_, col(t.accent), LV_PART_INDICATOR);
@@ -841,20 +937,30 @@ void ScreenAbout::apply_theme_styles()
         lv_obj_set_style_arc_color(sram_arc_, col(t.track), LV_PART_MAIN);
         lv_obj_set_style_arc_color(sram_arc_, col(t.success), LV_PART_INDICATOR);
     }
-    if (center_label_) lv_obj_set_style_text_color(center_label_, col(t.text), 0);
-    if (chip_label_) lv_obj_set_style_text_color(chip_label_, col(t.text), 0);
-    if (info_card_) watch_ui::apply_theme_card(info_card_, false);
-    if (sys_label_) lv_obj_set_style_text_color(sys_label_, col(t.text_sub), 0);
+    if (psram_lbl_) lv_obj_set_style_text_color(psram_lbl_, col(t.accent), 0);
+    if (sram_lbl_) lv_obj_set_style_text_color(sram_lbl_, col(t.success), 0);
+    if (uptime_lbl_) lv_obj_set_style_text_color(uptime_lbl_, col(t.text_sub), 0);
+
+    if (pwr_card_) watch_ui::apply_theme_card(pwr_card_, false, 18);
+    if (batt_lbl_) lv_obj_set_style_text_color(batt_lbl_, col(t.text), 0);
+    if (sd_lbl_) lv_obj_set_style_text_color(sd_lbl_, col(t.text_sub), 0);
+
+    if (net_card_) watch_ui::apply_theme_card(net_card_, false, 18);
+    if (dev_id_lbl_) lv_obj_set_style_text_color(dev_id_lbl_, col(t.accent), 0);
+    if (lan_lbl_) lv_obj_set_style_text_color(lan_lbl_, col(t.text), 0);
+    if (phy_lbl_) lv_obj_set_style_text_color(phy_lbl_, col(t.text_sub), 0);
 }
 
 void ScreenAbout::destroy_ui()
 {
+    orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
     }
-    panel_ = back_btn_ = title_label_ = psram_arc_ = sram_arc_ = nullptr;
-    center_label_ = chip_label_ = info_card_ = sys_label_ = nullptr;
+    panel_ = scroll_ = title_label_ = hero_card_ = hero_title_ = hero_sub_ = nullptr;
+    mem_card_ = psram_arc_ = sram_arc_ = psram_lbl_ = sram_lbl_ = uptime_lbl_ = nullptr;
+    pwr_card_ = batt_lbl_ = sd_lbl_ = net_card_ = dev_id_lbl_ = lan_lbl_ = phy_lbl_ = nullptr;
 }
 
 void ScreenAbout::refresh_telemetry()
@@ -867,72 +973,82 @@ void ScreenAbout::refresh_telemetry()
     const int psram_pct = psram_total > 0 ? static_cast<int>(((psram_total - psram_free) * 100) / psram_total) : 0;
     const int sram_pct = sram_total > 0 ? static_cast<int>(((sram_total - sram_free) * 100) / sram_total) : 0;
 
-    if (psram_arc_) {
-        lv_arc_set_value(psram_arc_, psram_pct);
+    if (psram_arc_) lv_arc_set_value(psram_arc_, psram_pct);
+    if (sram_arc_) lv_arc_set_value(sram_arc_, sram_pct);
+
+    char buf[96];
+    if (psram_lbl_) {
+        snprintf(buf, sizeof(buf), "PSRAM %.1fM", static_cast<double>(psram_free) / 1024.0);
+        lv_label_set_text(psram_lbl_, buf);
     }
-    if (sram_arc_) {
-        lv_arc_set_value(sram_arc_, sram_pct);
-    }
-    if (center_label_) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), "PS %.1fM\nSR %uK",
-                 static_cast<double>(psram_free) / 1024.0, (unsigned)sram_free);
-        lv_label_set_text(center_label_, buf);
+    if (sram_lbl_) {
+        snprintf(buf, sizeof(buf), "SRAM %uK", (unsigned)sram_free);
+        lv_label_set_text(sram_lbl_, buf);
     }
 
     const int64_t up_s = esp_timer_get_time() / 1000000;
-    const int hh = static_cast<int>(up_s / 3600);
-    const int mm = static_cast<int>((up_s % 3600) / 60);
-    const int ss = static_cast<int>(up_s % 60);
-
-    esp_chip_info_t ci{};
-    esp_chip_info(&ci);
-    const auto batt = battery::get();
-    if (chip_label_) {
-        char buf[96];
-        if (batt.valid) {
-            snprintf(buf, sizeof(buf), "ESP32-S31 | 电量 %d%% (%.2fV%s)",
-                     batt.percent, static_cast<double>(batt.voltage_mv) / 1000.0,
-                     batt.charging ? " 充电" : "");
-        } else {
-            snprintf(buf, sizeof(buf), "ESP32-S31 r%d.%d | %02d:%02d:%02d",
-                     ci.revision / 100, ci.revision % 100, hh, mm, ss);
-        }
-        lv_label_set_text(chip_label_, buf);
+    if (uptime_lbl_) {
+        snprintf(buf, sizeof(buf), "运行 %02d:%02d:%02d",
+                 static_cast<int>(up_s / 3600), static_cast<int>((up_s % 3600) / 60), static_cast<int>(up_s % 60));
+        lv_label_set_text(uptime_lbl_, buf);
     }
 
-    if (sys_label_) {
-        std::string net = "离线";
-        wifi_ap_record_t ap{};
-        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-            const std::string ip = web::WebConsole::current_ip();
-            if (!ip.empty()) {
-                char ip_s[64];
-                snprintf(ip_s, sizeof(ip_s), "http://%s (%s)",
-                         ip.c_str(), web::WebConsole::negotiated_phy_mode().c_str());
-                net = ip_s;
-            }
+    const auto batt = battery::get();
+    if (batt_lbl_) {
+        if (batt.valid) {
+            snprintf(buf, sizeof(buf), "电量 %d%% · %.2fV%s",
+                     batt.percent, static_cast<double>(batt.voltage_mv) / 1000.0,
+                     batt.charging ? " 充电中" : "");
+        } else {
+            snprintf(buf, sizeof(buf), "电量 外部供电");
         }
+        lv_label_set_text(batt_lbl_, buf);
+    }
+
+    if (sd_lbl_) {
         const size_t free_k = storage::free_kb();
         const size_t total_k = storage::total_kb();
-        char cap[48];
         if (total_k >= 1024 * 1024) {
-            snprintf(cap, sizeof(cap), "可用 %.1f / %.1f GB",
+            snprintf(buf, sizeof(buf), "%s %.1f / %.1f GB",
+                     storage::sd_ready() ? "MicroSD" : "Flash",
                      static_cast<double>(free_k) / (1024.0 * 1024.0),
                      static_cast<double>(total_k) / (1024.0 * 1024.0));
         } else if (total_k >= 1024) {
-            snprintf(cap, sizeof(cap), "可用 %.1f / %.1f MB",
+            snprintf(buf, sizeof(buf), "%s %.1f / %.1f MB",
+                     storage::sd_ready() ? "MicroSD" : "Flash",
                      static_cast<double>(free_k) / 1024.0,
                      static_cast<double>(total_k) / 1024.0);
         } else {
-            snprintf(cap, sizeof(cap), "可用 %u KB", static_cast<unsigned>(free_k));
+            snprintf(buf, sizeof(buf), "%s %u KB",
+                     storage::sd_ready() ? "MicroSD" : "Flash", static_cast<unsigned>(free_k));
         }
-        char buf[192];
-        snprintf(buf, sizeof(buf), "v%s | %s\n总控: %s | %s: %s",
-                 watch_config::firmware_version().c_str(),
-                 watch_config::permanent_device_id().c_str(),
-                 net.c_str(), storage::sd_ready() ? "SD" : "Flash", cap);
-        lv_label_set_text(sys_label_, buf);
+        lv_label_set_text(sd_lbl_, buf);
+    }
+
+    if (dev_id_lbl_) {
+        snprintf(buf, sizeof(buf), "设备号 %s", watch_config::permanent_device_id().c_str());
+        lv_label_set_text(dev_id_lbl_, buf);
+    }
+
+    wifi_ap_record_t ap{};
+    const bool wifi_up = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+    if (lan_lbl_) {
+        const std::string ip = wifi_up ? web::WebConsole::current_ip() : std::string{};
+        if (!ip.empty()) {
+            snprintf(buf, sizeof(buf), "局域网 http://%s", ip.c_str());
+        } else {
+            snprintf(buf, sizeof(buf), "局域网 未连接");
+        }
+        lv_label_set_text(lan_lbl_, buf);
+    }
+    if (phy_lbl_) {
+        if (wifi_up) {
+            snprintf(buf, sizeof(buf), "无线 %s · %d dBm",
+                     web::WebConsole::negotiated_phy_mode().c_str(), static_cast<int>(ap.rssi));
+        } else {
+            snprintf(buf, sizeof(buf), "芯片 ESP32-S31 RISC-V");
+        }
+        lv_label_set_text(phy_lbl_, buf);
     }
 }
 
@@ -944,8 +1060,9 @@ bool ScreenAbout::on_enter(const std::string &, const std::string &)
         build_ui();
     }
     apply_theme_styles();
+    if (scroll_) lv_obj_scroll_to_y(scroll_, 0, LV_ANIM_OFF);
     lv_screen_load(root_);
-    watch_ui::slide_in_y(panel_, 16, 200);
+    orbital_ring_.start_spin(false);
     refresh_telemetry();
 
     if (timer_ == nullptr) {
@@ -967,6 +1084,7 @@ bool ScreenAbout::on_enter(const std::string &, const std::string &)
 bool ScreenAbout::on_exit(const std::string &, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
+    orbital_ring_.stop_spin();
     if (timer_ != nullptr) {
         lv_timer_delete(timer_);
         timer_ = nullptr;

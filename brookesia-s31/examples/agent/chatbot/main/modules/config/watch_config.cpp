@@ -13,6 +13,7 @@
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
@@ -96,19 +97,25 @@ bool write_to_nvs_on_internal_stack(const Config &snapshot)
         return false;
     }
     bool ok = true;
-    ok &= (nvs_set_str(h, "m_url", snapshot.music_api_url.c_str()) == ESP_OK);
-    ok &= (nvs_set_str(h, "m_key", snapshot.music_api_key.c_str()) == ESP_OK);
-    ok &= (nvs_set_str(h, "m_plat", snapshot.music_platform.c_str()) == ESP_OK);
-    ok &= (nvs_set_str(h, "cy_tok", snapshot.caiyun_api_token.c_str()) == ESP_OK);
-    ok &= (nvs_set_i32(h, "cam_q", snapshot.cam_quality) == ESP_OK);
-    ok &= (nvs_set_i32(h, "cam_fps", snapshot.cam_stream_fps) == ESP_OK);
-    ok &= (nvs_set_i32(h, "cam_ori", snapshot.cam_orientation) == ESP_OK);
-    ok &= (nvs_set_u8(h, "cam_fs", snapshot.cam_fullscreen ? 1 : 0) == ESP_OK);
-    ok &= (nvs_set_u8(h, "web_cam", snapshot.web_stream_enabled ? 1 : 0) == ESP_OK);
-    ok &= (nvs_set_i32(h, "ui_thm", snapshot.ui_theme) == ESP_OK);
-    ok &= (nvs_set_str(h, "cld_sec", snapshot.cloud_secret.c_str()) == ESP_OK);
-    ok &= (nvs_set_str(h, "ota_ch", snapshot.ota_channel.c_str()) == ESP_OK);
-    ok &= (nvs_set_u8(h, "cld_gde", snapshot.cloud_guide_seen ? 1 : 0) == ESP_OK);
+    auto check_set = [&](const char *k, esp_err_t e) {
+        if (e != ESP_OK) {
+            ESP_LOGW(TAG, "nvs_set(%s) failed: %s", k, esp_err_to_name(e));
+            ok = false;
+        }
+    };
+    check_set("m_url", nvs_set_str(h, "m_url", snapshot.music_api_url.c_str()));
+    check_set("m_key", nvs_set_str(h, "m_key", snapshot.music_api_key.c_str()));
+    check_set("m_plat", nvs_set_str(h, "m_plat", snapshot.music_platform.c_str()));
+    check_set("cy_tok", nvs_set_str(h, "cy_tok", snapshot.caiyun_api_token.c_str()));
+    check_set("cam_q", nvs_set_i32(h, "cam_q", snapshot.cam_quality));
+    check_set("cam_fps", nvs_set_i32(h, "cam_fps", snapshot.cam_stream_fps));
+    check_set("cam_ori", nvs_set_i32(h, "cam_ori", snapshot.cam_orientation));
+    check_set("cam_fs", nvs_set_u8(h, "cam_fs", snapshot.cam_fullscreen ? 1 : 0));
+    check_set("web_cam", nvs_set_u8(h, "web_cam", snapshot.web_stream_enabled ? 1 : 0));
+    check_set("ui_thm", nvs_set_i32(h, "ui_thm", snapshot.ui_theme));
+    check_set("cld_sec", nvs_set_str(h, "cld_sec", snapshot.cloud_secret.c_str()));
+    check_set("ota_ch", nvs_set_str(h, "ota_ch", snapshot.ota_channel.c_str()));
+    check_set("cld_gde", nvs_set_u8(h, "cld_gde", snapshot.cloud_guide_seen ? 1 : 0));
     if (ok) {
         err = nvs_commit(h);
         if (err != ESP_OK) {
@@ -126,10 +133,48 @@ void apply_live_settings(const Config &c)
     camera_capture::set_fullscreen_crop(c.cam_fullscreen);
 }
 
-/* ESP32-S31 rule (CONFIG_SPIRAM_XIP_FROM_PSRAM=n): BOTH NVS reads (string/blob flash reads)
- * and NVS writes disable SPI cache and assert esp_task_stack_is_sane_cache_disabled().
- * If the caller already runs on an internal-SRAM stack (0x2fxxxxxx), run inline; otherwise
- * run on a short-lived 3.5 KB internal-SRAM stack task (0 B idle SRAM cost). */
+/* ESP32-S31 rule (CONFIG_SPIRAM_XIP_FROM_PSRAM=n): BOTH NVS reads and writes disable SPI
+ * cache and assert esp_task_stack_is_sane_cache_disabled().
+ * Keep ONE persistent 2.8 KB internal-SRAM worker task created during early boot (when
+ * internal SRAM is plentiful), so later saves from Cloud/Web tasks NEVER fail with OOM
+ * even when runtime internal SRAM is fragmented down to ~10 KB! */
+struct NvsJob {
+    const std::function<bool()> *fn = nullptr;
+    SemaphoreHandle_t done = nullptr;
+    bool ok = false;
+};
+
+QueueHandle_t s_nvs_queue = nullptr;
+TaskHandle_t s_nvs_task = nullptr;
+
+void nvs_worker_loop(void *)
+{
+    NvsJob *job = nullptr;
+    while (true) {
+        if (xQueueReceive(s_nvs_queue, &job, portMAX_DELAY) == pdTRUE && job != nullptr) {
+            job->ok = (job->fn != nullptr) ? (*job->fn)() : false;
+            xSemaphoreGive(job->done);
+        }
+    }
+}
+
+void ensure_nvs_worker()
+{
+    if (s_nvs_queue != nullptr && s_nvs_task != nullptr) return;
+    if (s_nvs_queue == nullptr) {
+        s_nvs_queue = xQueueCreate(4, sizeof(NvsJob *));
+    }
+    if (s_nvs_queue != nullptr && s_nvs_task == nullptr) {
+        if (xTaskCreatePinnedToCoreWithCaps(
+                nvs_worker_loop, "nvs_io", 2816, nullptr, 5, &s_nvs_task, 0,
+                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGW(TAG, "Could not spawn persistent nvs_io worker (free internal=%u)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+            s_nvs_task = nullptr;
+        }
+    }
+}
+
 bool run_on_internal_stack_impl(const std::function<bool()> &fn)
 {
     int stack_probe = 0;
@@ -137,49 +182,52 @@ bool run_on_internal_stack_impl(const std::function<bool()> &fn)
         return fn();
     }
 
-    struct Job {
+    ensure_nvs_worker();
+    if (s_nvs_queue != nullptr && s_nvs_task != nullptr) {
+        StaticSemaphore_t sem_buf{};
+        NvsJob job{};
+        job.fn = &fn;
+        job.done = xSemaphoreCreateBinaryStatic(&sem_buf);
+        NvsJob *ptr = &job;
+        if (xQueueSend(s_nvs_queue, &ptr, pdMS_TO_TICKS(3000)) == pdTRUE) {
+            if (xSemaphoreTake(job.done, pdMS_TO_TICKS(5000)) == pdTRUE) {
+                return job.ok;
+            }
+            ESP_LOGW(TAG, "Timed out waiting for persistent nvs_io worker");
+        }
+        return false;
+    }
+
+    struct HeapJob {
         std::function<bool()> fn;
         SemaphoreHandle_t done = nullptr;
         bool ok = false;
-        ~Job()
+        ~HeapJob()
         {
-            if (done != nullptr) {
-                vSemaphoreDelete(done);
-            }
+            if (done != nullptr) vSemaphoreDelete(done);
         }
     };
-    auto job = std::make_shared<Job>();
+    auto job = std::make_shared<HeapJob>();
     job->fn = fn;
     job->done = xSemaphoreCreateBinary();
-    if (job->done == nullptr) {
-        return false;
-    }
-
-    auto *arg_holder = new (std::nothrow) std::shared_ptr<Job>(job);
-    if (arg_holder == nullptr) {
-        return false;
-    }
+    if (job->done == nullptr) return false;
+    auto *arg_holder = new (std::nothrow) std::shared_ptr<HeapJob>(job);
+    if (arg_holder == nullptr) return false;
 
     auto task_fn = [](void *arg) {
-        auto *holder = static_cast<std::shared_ptr<Job> *>(arg);
+        auto *holder = static_cast<std::shared_ptr<HeapJob> *>(arg);
         auto j = *holder;
         delete holder;
         j->ok = j->fn();
         xSemaphoreGive(j->done);
         vTaskDelete(nullptr);
     };
-
     const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
-        task_fn, "nvs_io", 3584, arg_holder, 5, nullptr, 0,
+        task_fn, "nvs_io_tmp", 2816, arg_holder, 5, nullptr, 0,
         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-
     bool ok = false;
     if (created == pdPASS) {
-        if (xSemaphoreTake(job->done, pdMS_TO_TICKS(4000)) == pdTRUE) {
-            ok = job->ok;
-        } else {
-            ESP_LOGW(TAG, "Timed out waiting for internal-SRAM nvs_io task");
-        }
+        if (xSemaphoreTake(job->done, pdMS_TO_TICKS(4000)) == pdTRUE) ok = job->ok;
     } else {
         delete arg_holder;
         ESP_LOGE(TAG, "Failed to allocate internal-SRAM stack for nvs_io");
@@ -196,6 +244,8 @@ bool run_on_internal_stack(const std::function<bool()> &fn)
 
 void init()
 {
+    /* Pre-spawn the persistent internal-SRAM NVS worker during early boot while SRAM is plentiful! */
+    ensure_nvs_worker();
     Config loaded;
     run_on_internal_stack([&loaded]() -> bool {
         esp_err_t err = nvs_flash_init();

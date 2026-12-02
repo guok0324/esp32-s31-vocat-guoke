@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <dirent.h>
 #include <mutex>
 #include <string>
+#include <strings.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -40,6 +42,7 @@
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
 #include "modules/general_services.hpp"
+#include "modules/hw_jpeg.hpp"
 #include "modules/media/music_session.hpp"
 #include "modules/power/battery.hpp"
 #include "modules/storage/storage_manager.hpp"
@@ -74,8 +77,140 @@ TaskHandle_t s_wss_task = nullptr;
 
 /* Cloud live camera streaming (owner-only remote monitor) */
 std::atomic<bool> s_cam_streaming{false};
-std::atomic<int> s_cam_fps{5};
-std::atomic<int> s_cam_quality{62};
+std::atomic<int> s_cam_fps{10};
+std::atomic<int> s_cam_quality{60};
+
+/* Chunked cloud SD file upload state (active only during an upload, cleaned up on end/disconnect) */
+struct CloudUploadSession {
+    FILE *fp = nullptr;
+    std::string dir;
+    std::string name;
+    std::string target;
+    std::string part;
+    size_t written = 0;
+    size_t expected = 0;
+};
+CloudUploadSession s_upload;
+
+void abort_cloud_upload()
+{
+    if (s_upload.fp) {
+        fclose(s_upload.fp);
+        s_upload.fp = nullptr;
+    }
+    if (!s_upload.part.empty()) {
+        unlink(s_upload.part.c_str());
+    }
+    s_upload = {};
+}
+
+bool normalize_sd_path(const std::string &raw, std::string &out)
+{
+    std::string p = raw.empty() ? "/sdcard" : raw;
+    if (p.find("..") != std::string::npos) return false;
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    if (p != "/sdcard" && p.rfind("/sdcard/", 0) != 0) return false;
+    out = p;
+    return true;
+}
+
+bool is_safe_filename(const std::string &name)
+{
+    if (name.empty() || name.size() > 120 || name == "." || name == "..") return false;
+    for (unsigned char c : name) {
+        if (c == '/' || c == '\\' || c < 0x20 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool has_ext_ci(const std::string &name, const char *ext)
+{
+    const size_t el = std::strlen(ext);
+    return name.size() > el && strcasecmp(name.c_str() + name.size() - el, ext) == 0;
+}
+
+std::string b64_encode_bytes(const uint8_t *data, size_t len)
+{
+    if (!data || len == 0) return {};
+    const size_t cap = ((len + 2) / 3) * 4 + 4;
+    std::string out(cap, '\0');
+    size_t olen = 0;
+    if (mbedtls_base64_encode(reinterpret_cast<unsigned char *>(out.data()), cap, &olen, data, len) != 0) {
+        return {};
+    }
+    out.resize(olen);
+    return out;
+}
+
+bool b64_decode_bytes(const std::string &b64, std::vector<uint8_t> &out)
+{
+    if (b64.empty()) {
+        out.clear();
+        return true;
+    }
+    size_t olen = 0;
+    out.resize((b64.size() * 3) / 4 + 4);
+    if (mbedtls_base64_decode(out.data(), out.size(), &olen,
+                              reinterpret_cast<const unsigned char *>(b64.data()), b64.size()) != 0) {
+        out.clear();
+        return false;
+    }
+    out.resize(olen);
+    return true;
+}
+
+bool make_album_thumb_jpeg(const std::string &path, std::vector<uint8_t> &out_jpg)
+{
+    out_jpg.clear();
+    constexpr int kTW = 120;
+    constexpr int kTH = 120;
+    uint16_t *rgb = static_cast<uint16_t *>(heap_caps_malloc(kTW * kTH * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!rgb) return false;
+
+    int ow = 0, oh = 0;
+    bool decoded = false;
+    if (has_ext_ci(path, ".mjpg") || has_ext_ci(path, ".mjpeg")) {
+        FILE *f = fopen(path.c_str(), "rb");
+        if (f) {
+            constexpr size_t kMaxScan = 128 * 1024;
+            uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(kMaxScan, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (buf) {
+                const size_t rd = fread(buf, 1, kMaxScan, f);
+                size_t soi = std::string::npos, eoi = std::string::npos;
+                for (size_t i = 0; i + 1 < rd; ++i) {
+                    if (soi == std::string::npos && buf[i] == 0xFF && buf[i + 1] == 0xD8) {
+                        soi = i;
+                    } else if (soi != std::string::npos && buf[i] == 0xFF && buf[i + 1] == 0xD9) {
+                        eoi = i + 2;
+                        break;
+                    }
+                }
+                if (soi != std::string::npos && eoi != std::string::npos && eoi > soi + 32) {
+                    decoded = hw_jpeg::decode_to_rgb565(buf + soi, eoi - soi, rgb, kTW, kTH, &ow, &oh);
+                }
+                heap_caps_free(buf);
+            }
+            fclose(f);
+        }
+    } else {
+        decoded = hw_jpeg::decode_file_to_rgb565(path.c_str(), 1024 * 1024, rgb, kTW, kTH, &ow, &oh);
+    }
+
+    bool ok = false;
+    if (decoded && ow > 0 && oh > 0) {
+        uint8_t *enc = nullptr;
+        size_t enc_sz = 0;
+        if (hw_jpeg::encode_rgb565(rgb, ow, oh, 48, &enc, &enc_sz) && enc && enc_sz > 0) {
+            out_jpg.assign(enc, enc + enc_sz);
+            heap_caps_free(enc);
+            ok = true;
+        }
+    }
+    heap_caps_free(rgb);
+    return ok;
+}
 std::atomic<int64_t> s_cam_last_ka_us{0};
 std::mutex s_cam_mu;
 std::vector<uint8_t> s_cam_pending_jpeg;
@@ -780,6 +915,418 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         return;
     }
 
+    /* ================= Remote Alarm Management (LAN Parity) ================= */
+    if (cmd == "alarm_list") {
+        cJSON *d = cJSON_CreateObject();
+        cJSON *arr = cJSON_AddArrayToObject(d, "alarms");
+        for (const auto &a : watch_alarm::AlarmManager::get_instance().list_alarms()) {
+            cJSON *it = cJSON_CreateObject();
+            cJSON_AddNumberToObject(it, "id", a.id);
+            cJSON_AddNumberToObject(it, "hour", a.hour);
+            cJSON_AddNumberToObject(it, "minute", a.minute);
+            cJSON_AddNumberToObject(it, "repeat_mask", a.repeat_mask);
+            cJSON_AddStringToObject(it, "repeat_text", watch_alarm::format_repeat_mask(a.repeat_mask).c_str());
+            cJSON_AddBoolToObject(it, "enabled", a.enabled);
+            cJSON_AddStringToObject(it, "label", a.label.c_str());
+            cJSON_AddItemToArray(arr, it);
+        }
+        send_rpc_reply(req_id, true, d);
+        return;
+    }
+    if (cmd == "alarm_upsert") {
+        watch_alarm::AlarmItem item{};
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "id"); cJSON_IsNumber(j)) item.id = static_cast<uint8_t>(j->valueint);
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "hour"); cJSON_IsNumber(j)) item.hour = static_cast<uint8_t>(std::clamp(j->valueint, 0, 23));
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "minute"); cJSON_IsNumber(j)) item.minute = static_cast<uint8_t>(std::clamp(j->valueint, 0, 59));
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "repeat_mask"); cJSON_IsNumber(j)) item.repeat_mask = static_cast<uint8_t>(j->valueint & 0x7F);
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "enabled"); cJSON_IsBool(j)) item.enabled = cJSON_IsTrue(j);
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "label"); cJSON_IsString(j) && j->valuestring && j->valuestring[0]) item.label = j->valuestring;
+        const uint8_t id = watch_alarm::AlarmManager::get_instance().upsert_alarm(std::move(item));
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddNumberToObject(d, "id", id);
+        send_rpc_reply(req_id, id > 0, d, id > 0 ? "" : "闹钟数量已达上限 (最多 6 个)");
+        return;
+    }
+    if (cmd == "alarm_toggle") {
+        int id = 0;
+        bool en = true;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "id"); cJSON_IsNumber(j)) id = j->valueint;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "enabled"); cJSON_IsBool(j)) en = cJSON_IsTrue(j);
+        const bool ok = watch_alarm::AlarmManager::get_instance().set_enabled(static_cast<uint8_t>(id), en);
+        send_rpc_reply(req_id, ok, nullptr, ok ? "" : "闹钟不存在");
+        return;
+    }
+    if (cmd == "alarm_delete") {
+        int id = 0;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "id"); cJSON_IsNumber(j)) id = j->valueint;
+        const bool ok = watch_alarm::AlarmManager::get_instance().remove_alarm(static_cast<uint8_t>(id));
+        send_rpc_reply(req_id, ok, nullptr, ok ? "" : "删除闹钟失败");
+        return;
+    }
+
+    /* ================= Remote Music Search / Library (LAN Parity) ================= */
+    if (cmd == "music_tracks") {
+        const auto tracks = media::MusicSession::get_instance().scan_local_tracks(48);
+        cJSON *d = cJSON_CreateObject();
+        cJSON *arr = cJSON_AddArrayToObject(d, "tracks");
+        for (const auto &tr : tracks) {
+            cJSON *it = cJSON_CreateObject();
+            cJSON_AddStringToObject(it, "track_id", tr.track_id.c_str());
+            cJSON_AddStringToObject(it, "title", tr.title.c_str());
+            cJSON_AddStringToObject(it, "artist", tr.artist.c_str());
+            cJSON_AddStringToObject(it, "source", tr.source_label.c_str());
+            cJSON_AddItemToArray(arr, it);
+        }
+        send_rpc_reply(req_id, true, d);
+        return;
+    }
+    if (cmd == "music_search") {
+        std::string q, src = "auto";
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "query"); cJSON_IsString(j) && j->valuestring) q = j->valuestring;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "source"); cJSON_IsString(j) && j->valuestring) src = j->valuestring;
+        if (q.empty()) {
+            send_rpc_reply(req_id, false, nullptr, "请输入搜索关键词");
+            return;
+        }
+        const auto sr = media::MusicSession::get_instance().search_sync(q, src);
+        cJSON *d = cJSON_CreateObject();
+        cJSON *arr = cJSON_AddArrayToObject(d, "candidates");
+        for (const auto &tr : sr.candidates) {
+            cJSON *it = cJSON_CreateObject();
+            cJSON_AddStringToObject(it, "track_id", tr.track_id.c_str());
+            cJSON_AddStringToObject(it, "title", tr.title.c_str());
+            cJSON_AddStringToObject(it, "artist", tr.artist.c_str());
+            cJSON_AddStringToObject(it, "source", tr.source_label.c_str());
+            cJSON_AddBoolToObject(it, "downloaded", tr.downloaded);
+            cJSON_AddItemToArray(arr, it);
+        }
+        send_rpc_reply(req_id, sr.ok, d, sr.error);
+        return;
+    }
+    if (cmd == "music_play") {
+        std::string tid, q;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "track_id"); cJSON_IsString(j) && j->valuestring) tid = j->valuestring;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "query"); cJSON_IsString(j) && j->valuestring) q = j->valuestring;
+        const auto res = !tid.empty()
+            ? media::MusicSession::get_instance().play_track_id(tid, false)
+            : media::MusicSession::get_instance().play_query(q, "auto", false);
+        send_rpc_reply(req_id, res.ok, build_telemetry_json(false), res.error);
+        return;
+    }
+    if (cmd == "music_download") {
+        std::string tid;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "track_id"); cJSON_IsString(j) && j->valuestring) tid = j->valuestring;
+        const auto res = media::MusicSession::get_instance().download_track(tid);
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddStringToObject(d, "status", res.status.c_str());
+        cJSON_AddStringToObject(d, "message", res.message.c_str());
+        send_rpc_reply(req_id, res.ok, d, res.ok ? "" : (res.message.empty() ? "下载失败" : res.message));
+        return;
+    }
+
+    /* ================= Low-Bandwidth Cloud Album (Photos & Videos) ================= */
+    if (cmd == "album_list") {
+        if (!storage::mount()) {
+            send_rpc_reply(req_id, false, nullptr, "手表未检测到 MicroSD 卡");
+            return;
+        }
+        struct Item { std::string name, path, kind; size_t size; time_t mtime; };
+        std::vector<Item> items;
+        auto scan_dir = [&](const std::string &dpath) {
+            DIR *dir = opendir(dpath.c_str());
+            if (!dir) return;
+            while (const auto *ent = readdir(dir)) {
+                if (ent->d_name[0] == '.') continue;
+                std::string n = ent->d_name;
+                const bool is_photo = has_ext_ci(n, ".jpg") || has_ext_ci(n, ".jpeg");
+                const bool is_vid = has_ext_ci(n, ".mjpg") || has_ext_ci(n, ".mjpeg");
+                if (!is_photo && !is_vid) continue;
+                std::string full = dpath + "/" + n;
+                struct stat st{};
+                if (stat(full.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
+                    items.push_back({n, full, is_vid ? "video" : "photo", static_cast<size_t>(st.st_size), st.st_mtime});
+                }
+                if (items.size() >= 120) break;
+            }
+            closedir(dir);
+        };
+        const std::string pdir = storage::photo_dir();
+        const std::string rdir = storage::record_dir();
+        scan_dir(pdir);
+        if (rdir != pdir) scan_dir(rdir);
+        std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) {
+            if (a.mtime != b.mtime) return a.mtime > b.mtime;
+            return a.name > b.name;
+        });
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddNumberToObject(d, "free_kb", static_cast<double>(storage::free_kb()));
+        cJSON_AddNumberToObject(d, "total_kb", static_cast<double>(storage::total_kb()));
+        cJSON *arr = cJSON_AddArrayToObject(d, "items");
+        for (const auto &it : items) {
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddStringToObject(o, "name", it.name.c_str());
+            cJSON_AddStringToObject(o, "path", it.path.c_str());
+            cJSON_AddStringToObject(o, "kind", it.kind.c_str());
+            cJSON_AddNumberToObject(o, "size", static_cast<double>(it.size));
+            cJSON_AddNumberToObject(o, "mtime", static_cast<double>(it.mtime));
+            cJSON_AddItemToArray(arr, o);
+        }
+        send_rpc_reply(req_id, true, d);
+        return;
+    }
+
+    if (cmd == "album_thumb") {
+        if (!storage::mount()) {
+            send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
+            return;
+        }
+        std::string raw_p, path;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "path"); cJSON_IsString(j) && j->valuestring) raw_p = j->valuestring;
+        if (!normalize_sd_path(raw_p, path)) {
+            send_rpc_reply(req_id, false, nullptr, "非法路径");
+            return;
+        }
+        std::vector<uint8_t> jpg;
+        if (!make_album_thumb_jpeg(path, jpg) || jpg.empty()) {
+            send_rpc_reply(req_id, false, nullptr, "缩略图生成失败");
+            return;
+        }
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddStringToObject(d, "mime", "image/jpeg");
+        cJSON_AddNumberToObject(d, "size", static_cast<double>(jpg.size()));
+        const std::string b64 = b64_encode_bytes(jpg.data(), jpg.size());
+        cJSON_AddStringToObject(d, "b64", b64.c_str());
+        send_rpc_reply(req_id, true, d);
+        return;
+    }
+
+    /* ================= Cloud MicroSD File Manager (Chunked Low-RAM Transfer) ================= */
+    if (cmd == "fs_list") {
+        if (!storage::mount()) {
+            send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
+            return;
+        }
+        std::string raw_dir = "/sdcard", dir_path;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "dir"); cJSON_IsString(j) && j->valuestring) raw_dir = j->valuestring;
+        if (!normalize_sd_path(raw_dir, dir_path)) {
+            send_rpc_reply(req_id, false, nullptr, "非法目录路径");
+            return;
+        }
+        DIR *dir = opendir(dir_path.c_str());
+        if (!dir) {
+            send_rpc_reply(req_id, false, nullptr, "目录不存在");
+            return;
+        }
+        struct Entry { std::string name; bool is_dir; size_t size; time_t mtime; };
+        std::vector<Entry> entries;
+        while (const auto *ent = readdir(dir)) {
+            if (ent->d_name[0] == '.') continue;
+            Entry e{ent->d_name, false, 0, 0};
+            std::string full = dir_path + "/" + e.name;
+            struct stat st{};
+            if (stat(full.c_str(), &st) == 0) {
+                e.is_dir = S_ISDIR(st.st_mode);
+                e.size = e.is_dir ? 0 : static_cast<size_t>(st.st_size);
+                e.mtime = st.st_mtime;
+            }
+            entries.push_back(std::move(e));
+            if (entries.size() >= 150) break;
+        }
+        closedir(dir);
+        std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+            if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
+            return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
+        });
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddStringToObject(d, "dir", dir_path.c_str());
+        cJSON_AddNumberToObject(d, "free_kb", static_cast<double>(storage::free_kb()));
+        cJSON_AddNumberToObject(d, "total_kb", static_cast<double>(storage::total_kb()));
+        cJSON *arr = cJSON_AddArrayToObject(d, "entries");
+        for (const auto &e : entries) {
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddStringToObject(o, "name", e.name.c_str());
+            cJSON_AddBoolToObject(o, "is_dir", e.is_dir);
+            cJSON_AddNumberToObject(o, "size", static_cast<double>(e.size));
+            cJSON_AddNumberToObject(o, "mtime", static_cast<double>(e.mtime));
+            cJSON_AddItemToArray(arr, o);
+        }
+        send_rpc_reply(req_id, true, d);
+        return;
+    }
+
+    if (cmd == "fs_read_chunk") {
+        if (!storage::mount()) {
+            send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
+            return;
+        }
+        std::string raw_p, path;
+        size_t offset = 0, req_len = 24576;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "path"); cJSON_IsString(j) && j->valuestring) raw_p = j->valuestring;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "offset"); cJSON_IsNumber(j) && j->valuedouble > 0) offset = static_cast<size_t>(j->valuedouble);
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "length"); cJSON_IsNumber(j) && j->valuedouble > 0) req_len = std::clamp<size_t>(static_cast<size_t>(j->valuedouble), 1024, 24576);
+        if (!normalize_sd_path(raw_p, path)) {
+            send_rpc_reply(req_id, false, nullptr, "非法文件路径");
+            return;
+        }
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) {
+            send_rpc_reply(req_id, false, nullptr, "文件不存在");
+            return;
+        }
+        const size_t total = static_cast<size_t>(st.st_size);
+        FILE *f = fopen(path.c_str(), "rb");
+        if (!f) {
+            send_rpc_reply(req_id, false, nullptr, "无法读取文件");
+            return;
+        }
+        if (offset > 0) fseek(f, static_cast<long>(offset), SEEK_SET);
+        std::vector<uint8_t> buf(req_len);
+        const size_t rd = (offset < total) ? fread(buf.data(), 1, req_len, f) : 0;
+        fclose(f);
+        const std::string b64 = b64_encode_bytes(buf.data(), rd);
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddNumberToObject(d, "offset", static_cast<double>(offset));
+        cJSON_AddNumberToObject(d, "read", static_cast<double>(rd));
+        cJSON_AddNumberToObject(d, "total_size", static_cast<double>(total));
+        cJSON_AddBoolToObject(d, "eof", (offset + rd) >= total);
+        cJSON_AddStringToObject(d, "b64", b64.c_str());
+        send_rpc_reply(req_id, true, d);
+        return;
+    }
+
+    if (cmd == "fs_upload_begin") {
+        abort_cloud_upload();
+        if (!storage::mount()) {
+            send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
+            return;
+        }
+        std::string raw_dir = "/sdcard", dir_path, name;
+        size_t total = 0;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "dir"); cJSON_IsString(j) && j->valuestring) raw_dir = j->valuestring;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "name"); cJSON_IsString(j) && j->valuestring) name = j->valuestring;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "size"); cJSON_IsNumber(j) && j->valuedouble > 0) total = static_cast<size_t>(j->valuedouble);
+        if (!normalize_sd_path(raw_dir, dir_path) || !is_safe_filename(name)) {
+            send_rpc_reply(req_id, false, nullptr, "非法目录或文件名");
+            return;
+        }
+        const uint64_t free_b = static_cast<uint64_t>(storage::free_kb()) * 1024ULL;
+        if (free_b < static_cast<uint64_t>(total) + 4ULL * 1024ULL * 1024ULL) {
+            send_rpc_reply(req_id, false, nullptr, "SD卡空间不足（需保留至少4MB余量）");
+            return;
+        }
+        mkdir(dir_path.c_str(), 0777);
+        s_upload.dir = dir_path;
+        s_upload.name = name;
+        s_upload.target = dir_path + "/" + name;
+        s_upload.part = s_upload.target + ".cld.part";
+        s_upload.written = 0;
+        s_upload.expected = total;
+        s_upload.fp = fopen(s_upload.part.c_str(), "wb");
+        if (!s_upload.fp) {
+            abort_cloud_upload();
+            send_rpc_reply(req_id, false, nullptr, "无法创建写入文件");
+            return;
+        }
+        send_rpc_reply(req_id, true, nullptr);
+        return;
+    }
+
+    if (cmd == "fs_upload_chunk") {
+        if (!s_upload.fp) {
+            send_rpc_reply(req_id, false, nullptr, "没有正在进行的上传任务");
+            return;
+        }
+        std::string b64;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "b64"); cJSON_IsString(j) && j->valuestring) b64 = j->valuestring;
+        std::vector<uint8_t> chunk;
+        if (!b64_decode_bytes(b64, chunk)) {
+            abort_cloud_upload();
+            send_rpc_reply(req_id, false, nullptr, "数据解码失败");
+            return;
+        }
+        if (!chunk.empty() && fwrite(chunk.data(), 1, chunk.size(), s_upload.fp) != chunk.size()) {
+            abort_cloud_upload();
+            send_rpc_reply(req_id, false, nullptr, "写入 SD 卡失败");
+            return;
+        }
+        s_upload.written += chunk.size();
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddNumberToObject(d, "written", static_cast<double>(s_upload.written));
+        send_rpc_reply(req_id, true, d);
+        return;
+    }
+
+    if (cmd == "fs_upload_end") {
+        if (!s_upload.fp) {
+            send_rpc_reply(req_id, false, nullptr, "上传会话已失效");
+            return;
+        }
+        const int rc = fclose(s_upload.fp);
+        s_upload.fp = nullptr;
+        if (rc != 0) {
+            abort_cloud_upload();
+            send_rpc_reply(req_id, false, nullptr, "文件刷盘失败");
+            return;
+        }
+        unlink(s_upload.target.c_str());
+        if (rename(s_upload.part.c_str(), s_upload.target.c_str()) != 0) {
+            abort_cloud_upload();
+            send_rpc_reply(req_id, false, nullptr, "文件保存重命名失败");
+            return;
+        }
+        const bool is_audio = has_ext_ci(s_upload.name, ".mp3") || has_ext_ci(s_upload.name, ".wav") ||
+                              has_ext_ci(s_upload.name, ".flac") || has_ext_ci(s_upload.name, ".aac") ||
+                              has_ext_ci(s_upload.name, ".m4a") || has_ext_ci(s_upload.name, ".ogg");
+        if ((s_upload.dir == "/sdcard/music" || s_upload.dir == "/sdcard") && is_audio) {
+            media::MusicSession::get_instance().scan_local_tracks();
+        }
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddStringToObject(d, "path", s_upload.target.c_str());
+        cJSON_AddNumberToObject(d, "size", static_cast<double>(s_upload.written));
+        s_upload = {};
+        send_rpc_reply(req_id, true, d);
+        return;
+    }
+
+    if (cmd == "fs_mkdir") {
+        if (!storage::mount()) {
+            send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
+            return;
+        }
+        std::string raw_dir = "/sdcard", dir_path, name;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "dir"); cJSON_IsString(j) && j->valuestring) raw_dir = j->valuestring;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "name"); cJSON_IsString(j) && j->valuestring) name = j->valuestring;
+        if (!normalize_sd_path(raw_dir, dir_path) || !is_safe_filename(name)) {
+            send_rpc_reply(req_id, false, nullptr, "非法目录名");
+            return;
+        }
+        const std::string full = dir_path + "/" + name;
+        const bool ok = (mkdir(full.c_str(), 0777) == 0);
+        send_rpc_reply(req_id, ok, nullptr, ok ? "" : "创建目录失败（可能已存在）");
+        return;
+    }
+
+    if (cmd == "fs_delete") {
+        if (!storage::mount()) {
+            send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
+            return;
+        }
+        std::string raw_p, path;
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "path"); cJSON_IsString(j) && j->valuestring) raw_p = j->valuestring;
+        if (!normalize_sd_path(raw_p, path) || path == "/sdcard") {
+            send_rpc_reply(req_id, false, nullptr, "不允许删除根目录或非法路径");
+            return;
+        }
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0) {
+            send_rpc_reply(req_id, false, nullptr, "目标不存在");
+            return;
+        }
+        const bool ok = S_ISDIR(st.st_mode) ? (rmdir(path.c_str()) == 0) : (unlink(path.c_str()) == 0);
+        send_rpc_reply(req_id, ok, nullptr, ok ? "" : "删除失败（目录需为空）");
+        return;
+    }
+
     send_rpc_reply(req_id, false, nullptr, "未知指令: " + cmd);
 }
 
@@ -1189,17 +1736,17 @@ void cloud_cam_worker(void *)
             s_cam_streaming.store(false, std::memory_order_release);
             break;
         }
-        const int fps = std::clamp(s_cam_fps.load(std::memory_order_acquire), 1, 8);
-        const int q = std::clamp(s_cam_quality.load(std::memory_order_acquire), 35, 78);
+        const int fps = std::clamp(s_cam_fps.load(std::memory_order_acquire), 1, 18);
+        const int q = std::clamp(s_cam_quality.load(std::memory_order_acquire), 30, 82);
         const int64_t t0 = esp_timer_get_time();
         jpg.clear();
-        if (camera_capture::capture_jpeg_frame(jpg, q, false) && !jpg.empty() && jpg.size() <= 65000) {
+        if (camera_capture::capture_jpeg_frame(jpg, q, false) && !jpg.empty() && jpg.size() <= 90000) {
             std::lock_guard<std::mutex> lock(s_cam_mu);
             s_cam_pending_jpeg.swap(jpg);
         }
         const int elapsed_ms = static_cast<int>((esp_timer_get_time() - t0) / 1000LL);
         const int target_ms = 1000 / fps;
-        const int wait_ms = std::max(25, target_ms - elapsed_ms);
+        const int wait_ms = std::max(4, target_ms - elapsed_ms);
         vTaskDelay(pdMS_TO_TICKS(wait_ms));
     }
 
@@ -1224,8 +1771,8 @@ void start_cloud_cam_stream(int fps, int quality)
         ESP_LOGW(TAG, "Ignoring cloud cam start: device is not bound");
         return;
     }
-    s_cam_fps.store(std::clamp(fps, 1, 8), std::memory_order_release);
-    s_cam_quality.store(std::clamp(quality, 35, 78), std::memory_order_release);
+    s_cam_fps.store(std::clamp(fps, 1, 18), std::memory_order_release);
+    s_cam_quality.store(std::clamp(quality, 30, 82), std::memory_order_release);
     s_cam_last_ka_us.store(esp_timer_get_time(), std::memory_order_release);
     if (s_cam_streaming.exchange(true, std::memory_order_acq_rel) && s_cam_task != nullptr) {
         return;
@@ -1314,7 +1861,7 @@ int ws_poll_frame(esp_tls_t *tls, uint8_t &opcode, std::string &payload, int tim
     }
     uint8_t mask[4] = {};
     if (masked && !tls_read_exact(tls, mask, 4, 3000)) return -1;
-    if (plen > 12288) return -1;
+    if (plen > 65536) return -1;
 
     payload.resize(static_cast<size_t>(plen));
     if (plen > 0) {
@@ -1537,7 +2084,7 @@ void cloud_wss_task(void *)
             /* 3. Poll incoming frame (shorter slice during live camera stream for low latency) */
             uint8_t op = 0;
             std::string payload;
-            const int poll_ms = s_cam_streaming.load(std::memory_order_acquire) ? 35 : 200;
+            const int poll_ms = s_cam_streaming.load(std::memory_order_acquire) ? 10 : 200;
             int pr = ws_poll_frame(tls, op, payload, poll_ms);
             if (pr < 0) goto disconnect;
             if (pr == 0) continue;
@@ -1552,6 +2099,7 @@ void cloud_wss_task(void *)
         }
 
 disconnect:
+        abort_cloud_upload();
         stop_cloud_cam_stream();
         esp_tls_conn_destroy(tls);
         {
