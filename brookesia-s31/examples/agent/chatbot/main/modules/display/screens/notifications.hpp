@@ -80,6 +80,7 @@ private:
 
     /* Dynamic notification/alarm/timer cards container */
     lv_obj_t *dynamic_box_ = nullptr;
+    lv_obj_t *countdown_label_ = nullptr;
     lv_obj_t *notice_swiping_ = nullptr;
     lv_obj_t *notice_dismissing_ = nullptr;
     uint32_t last_dynamic_hash_ = 0;

@@ -480,7 +480,7 @@ void ScreenNotifications::destroy_ui()
     empty_wrap_ = empty_box_ = empty_dot_ = empty_txt_ = list_ = nullptr;
     music_card_ = music_disc_ = music_disc_ico_ = music_title_ = music_sub_ = nullptr;
     music_seek_ = music_cur_lbl_ = music_dur_lbl_ = nullptr;
-    music_prev_btn_ = music_play_btn_ = music_next_btn_ = music_play_lbl_ = dynamic_box_ = nullptr;
+    music_prev_btn_ = music_play_btn_ = music_next_btn_ = music_play_lbl_ = dynamic_box_ = countdown_label_ = nullptr;
 }
 
 void ScreenNotifications::update_music_progress_ui(uint32_t elapsed_ms, uint32_t duration_ms)
@@ -694,7 +694,7 @@ void ScreenNotifications::refresh_content()
         h = fnv_mix(h, static_cast<uint32_t>(u.minutes_until));
         h = fnv_mix(h, u.is_snooze ? 1u : 0u);
     }
-    h = fnv_mix(h, show_timer ? static_cast<uint32_t>(timer_st.remaining_ms / 1000ULL + 1ULL) : 0u);
+    h = fnv_mix(h, show_timer ? 1u : 0u);
     h = fnv_mix(h, static_cast<uint32_t>(alerts.size()));
     for (const auto &a : alerts) {
         h = fnv_mix(h, a.id);
@@ -724,6 +724,7 @@ void ScreenNotifications::refresh_content()
 
     if (dynamic_box_ && !notice_swiping_ && !notice_dismissing_ && h != last_dynamic_hash_) {
         last_dynamic_hash_ = h;
+        countdown_label_ = nullptr;
         lv_obj_clean(dynamic_box_);
 
         /* 1. Pushed Cloud Alerts FIRST — newest alert renders as a flagship spotlight card! */
@@ -949,16 +950,10 @@ void ScreenNotifications::refresh_content()
 
             watch_ui::create_accent_stripe(card, 32, t.success, 10);
 
-            const uint64_t secs = (timer_st.remaining_ms + 999ULL) / 1000ULL;
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "倒计时 %02llu:%02llu",
-                          static_cast<unsigned long long>(secs / 60ULL),
-                          static_cast<unsigned long long>(secs % 60ULL));
-            lv_obj_t *tl = lv_label_create(card);
-            lv_obj_set_style_text_font(tl, &font_ui_20, 0);
-            lv_obj_set_style_text_color(tl, watch_ui::lv_col(t.text), 0);
-            lv_label_set_text(tl, buf);
-            lv_obj_align(tl, LV_ALIGN_LEFT_MID, 24, 0);
+            countdown_label_ = lv_label_create(card);
+            lv_obj_set_style_text_font(countdown_label_, &font_ui_20, 0);
+            lv_obj_set_style_text_color(countdown_label_, watch_ui::lv_col(t.text), 0);
+            lv_obj_align(countdown_label_, LV_ALIGN_LEFT_MID, 24, 0);
         }
 
         if (alerts.size() >= 2) {
@@ -973,6 +968,17 @@ void ScreenNotifications::refresh_content()
                     self->refresh_content();
                 }
             }, LV_EVENT_CLICKED, this);
+        }
+    }
+
+    if (countdown_label_) {
+        const uint64_t secs = (timer_st.remaining_ms + 999ULL) / 1000ULL;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "倒计时 %02llu:%02llu",
+                      static_cast<unsigned long long>(secs / 60ULL),
+                      static_cast<unsigned long long>(secs % 60ULL));
+        if (std::strcmp(lv_label_get_text(countdown_label_), buf) != 0) {
+            lv_label_set_text(countdown_label_, buf);
         }
     }
 }
