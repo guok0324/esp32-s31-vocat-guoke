@@ -133,7 +133,7 @@ static periph_spi_config_t esp_bmgr_spi_display_cfg = {
         .flags = 0,
         .isr_cpu_id = ESP_INTR_CPU_AFFINITY_AUTO,
         .intr_flags = 0,
-        .dma_burst_size = 0,
+        .dma_burst_size = 64,
     },
 };
 

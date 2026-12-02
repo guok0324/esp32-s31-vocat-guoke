@@ -27,6 +27,7 @@ public:
     void settle_drag(bool commit, bool dismissing = false);
     bool is_at_bottom() const;
     bool owns_slider(int x, int y) const;
+    void on_incoming_cloud_alert();
 
 private:
     void build_ui();

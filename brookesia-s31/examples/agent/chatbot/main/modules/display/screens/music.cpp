@@ -473,21 +473,28 @@ void ScreenMusic::build_player_view()
     lv_label_set_text(duration_label_, "--:--");
     lv_obj_align(duration_label_, LV_ALIGN_TOP_RIGHT, -72, 198);
 
-    /* Clean Bottom Transport Row: Prev | Solid Accent Play/Pause | Next */
-    prev_btn_ = make_btn(player_view_, 78, 240, 48, 48, WI_PREV, t.surface, t.text, &font_icons, [](lv_event_t *e) {
+    /* Clean Bottom Transport Row: Prev | Solid Accent Play/Pause | Next
+     * Use LV_EVENT_CLICKED + 10px ext_click_area for crisp thumb response on 1.85" glass. */
+    prev_btn_ = make_btn(player_view_, 78, 240, 48, 48, WI_PREV, t.surface, t.text, &font_icons, nullptr, this);
+    lv_obj_set_ext_click_area(prev_btn_, 10);
+    lv_obj_add_event_cb(prev_btn_, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->step_track(-1);
-    }, this);
+    }, LV_EVENT_CLICKED, this);
 
-    play_btn_ = make_btn(player_view_, 150, 234, 60, 60, WI_PLAY, t.accent, t.accent_fg, &font_icons_28, [](lv_event_t *e) {
+    play_btn_ = make_btn(player_view_, 150, 234, 60, 60, WI_PLAY, t.accent, t.accent_fg, &font_icons_28, nullptr, this, &play_btn_label_);
+    lv_obj_set_ext_click_area(play_btn_, 12);
+    lv_obj_add_event_cb(play_btn_, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->toggle_play_pause();
-    }, this, &play_btn_label_);
+    }, LV_EVENT_CLICKED, this);
 
-    next_btn_ = make_btn(player_view_, 234, 240, 48, 48, WI_NEXT, t.surface, t.text, &font_icons, [](lv_event_t *e) {
+    next_btn_ = make_btn(player_view_, 234, 240, 48, 48, WI_NEXT, t.surface, t.text, &font_icons, nullptr, this);
+    lv_obj_set_ext_click_area(next_btn_, 10);
+    lv_obj_add_event_cb(next_btn_, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenMusic *>(lv_event_get_user_data(e))) self->step_track(1);
-    }, this);
+    }, LV_EVENT_CLICKED, this);
 
     /* Subtle right-edge solid swipe cue (tap or swipe left -> Volume / Search / Playlist) */
     swipe_cue_ = make_btn(player_view_, 316, 156, 20, 48, WI_CHEV_R, t.surface, t.text_sub, &font_icons, [](lv_event_t *e) {
@@ -1831,7 +1838,13 @@ void ScreenMusic::toggle_online_download()
 
 void ScreenMusic::toggle_play_pause()
 {
+    const int64_t now_us = esp_timer_get_time();
+    if (toggle_in_flight_ || now_us < toggle_guard_until_us_) {
+        return;
+    }
+    toggle_guard_until_us_ = now_us + 320000LL;
     media::MusicSession::get_instance().note_user_action();
+
     if (mode_ == Mode::Bluetooth) {
         if (!bt_connected_ || !BtSpeakerHelper::is_available()) return;
         if (bt_playing_) {
@@ -1846,23 +1859,50 @@ void ScreenMusic::toggle_play_pause()
         return;
     }
 
-    GeneralServices::get_playback_status([this](const GeneralServices::PlaybackStatus &status) {
-        if (!is_active_.load(std::memory_order_acquire) || mode_ != Mode::Watch) return;
-        if (status.state == "Playing") {
-            AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Pause);
-        } else if (status.state == "Paused") {
-            AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Resume);
-        } else if (status.state == "Idle") {
-            if (playing_is_online_ && online_playing_.valid) {
-                search_result_ = online_playing_;
-                play_online_result();
-            } else if (!tracks_.empty()) {
-                play_current_local();
-            } else {
-                set_view(View::HandwritingSearch);
-            }
-        }
-    });
+    if (play_state_ == 1) {
+        /* Immediate optimistic UI feedback + single guarded Pause to avoid GMF double-pause deadlock */
+        toggle_in_flight_ = true;
+        play_state_ = 2;
+        sync_emote_music_banner();
+        update_ui();
+        const bool ok = AudioPlaybackHelper::call_function_async(
+            AudioPlaybackHelper::FunctionId::Pause,
+            [this](service::FunctionResult &&) {
+                Display::get_instance().send_display_task([this]() {
+                    toggle_in_flight_ = false;
+                    refresh_playback_status(true);
+                });
+            });
+        if (!ok) toggle_in_flight_ = false;
+        return;
+    }
+
+    if (play_state_ == 2) {
+        toggle_in_flight_ = true;
+        play_state_ = 1;
+        sync_emote_music_banner();
+        update_ui();
+        const bool ok = AudioPlaybackHelper::call_function_async(
+            AudioPlaybackHelper::FunctionId::Resume,
+            [this](service::FunctionResult &&) {
+                Display::get_instance().send_display_task([this]() {
+                    toggle_in_flight_ = false;
+                    refresh_playback_status(true);
+                });
+            });
+        if (!ok) toggle_in_flight_ = false;
+        return;
+    }
+
+    /* Idle: start current track immediately without double-hop status query */
+    if (playing_is_online_ && online_playing_.valid) {
+        search_result_ = online_playing_;
+        play_online_result();
+    } else if (!tracks_.empty()) {
+        play_current_local();
+    } else {
+        set_view(View::HandwritingSearch);
+    }
 }
 
 void ScreenMusic::stop_playback()
@@ -2001,9 +2041,13 @@ void ScreenMusic::sync_emote_music_banner()
 {
     std::string title;
     const bool playing = play_state_ == 1;
-    if (playing) {
-        if (playing_is_online_ && online_playing_.valid) {
+    if (playing || play_state_ == 2) {
+        if (playing_is_online_ && online_playing_.valid && !online_playing_.name.empty()) {
             title = online_playing_.name;
+        } else if (const auto snap = media::MusicSession::get_instance().snapshot(false); !snap.title.empty()) {
+            title = snap.title;
+        } else if (!playback_url_.empty() && playback_url_.starts_with("file://")) {
+            title = strip_audio_ext(playback_url_.substr(playback_url_.find_last_of('/') + 1));
         } else if (!tracks_.empty() && current_idx_ < static_cast<int>(tracks_.size())) {
             title = tracks_[current_idx_].title;
         }
@@ -2284,6 +2328,8 @@ bool ScreenMusic::owns_drag_at(const lv_point_t &point) const
 bool ScreenMusic::on_enter(const std::string &from_state, const std::string &)
 {
     is_active_.store(true, std::memory_order_release);
+    toggle_in_flight_ = false;
+    toggle_guard_until_us_ = 0;
     if (root_ == nullptr) {
         init_screen_ = lv_screen_active();
         build_ui();

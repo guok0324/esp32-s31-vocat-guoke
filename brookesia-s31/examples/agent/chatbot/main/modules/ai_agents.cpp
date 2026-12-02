@@ -708,11 +708,19 @@ void ai_agents_refresh_bt_emote_banner()
     {
         std::lock_guard<std::mutex> lock(s_bt_music_mu);
         if (bt_on) {
-            msg = !s_bt_music_title.empty() ? ("蓝牙音乐: " + s_bt_music_title)
-                                            : "蓝牙音乐播放中 · 点此进入";
+            std::string bt_t = s_bt_music_title;
+            if (bt_t.empty()) {
+                const auto snap = media::MusicSession::get_instance().snapshot(false);
+                if (snap.source == media::MusicSource::Bluetooth && !snap.title.empty()) bt_t = snap.title;
+            }
+            msg = !bt_t.empty() ? ("蓝牙音乐: " + bt_t) : "蓝牙音乐播放中 · 点此进入";
         } else {
-            msg = !s_local_music_title.empty() ? ("正在播放: " + s_local_music_title)
-                                               : "音乐播放中 · 点此进入";
+            std::string loc_t = s_local_music_title;
+            if (loc_t.empty()) {
+                const auto snap = media::MusicSession::get_instance().snapshot(false);
+                if (!snap.title.empty()) loc_t = snap.title;
+            }
+            msg = !loc_t.empty() ? ("正在播放: " + loc_t) : "音乐播放中 · 点此进入";
         }
     }
     s_emote_music_banner_shown.store(true, std::memory_order_release);

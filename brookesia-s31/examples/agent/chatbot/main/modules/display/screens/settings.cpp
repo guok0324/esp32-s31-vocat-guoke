@@ -900,7 +900,7 @@ void ScreenSettings::build_ui()
     lv_obj_set_style_text_font(label_cloud_cid_cap_, &font_ui_14, 0);
     lv_obj_set_style_text_color(label_cloud_cid_cap_, col(watch_ui::theme().accent_fg), 0);
     lv_obj_set_style_text_opa(label_cloud_cid_cap_, LV_OPA_80, 0);
-    lv_label_set_text(label_cloud_cid_cap_, "设备号 · xiaozhi.yqreal.top");
+    lv_label_set_text(label_cloud_cid_cap_, "设备号 · vocat.yqreal.top");
 
     label_cloud_cid_val_ = lv_label_create(cloud_id_card_);
     lv_obj_set_style_text_font(label_cloud_cid_val_, &font_ui_20, 0);
@@ -1403,7 +1403,7 @@ void ScreenSettings::refresh_cloud_and_about()
         if (!sd_ok && !is_downloading && !is_ready) {
             lv_obj_set_style_text_color(label_about_ota_, col(t.warn), 0);
             lv_label_set_text(label_about_ota_,
-                              "未检测到 SD 卡 · 无法无线 OTA\n请前往 xiaozhi.yqreal.top 网页烧录");
+                              "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录");
             lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
             lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
             lv_label_set_text(label_about_ota_btn_, "无卡 · 网页刷机");

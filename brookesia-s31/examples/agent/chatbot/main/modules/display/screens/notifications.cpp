@@ -39,7 +39,32 @@ void fmt_mmss(char *out, size_t n, uint32_t ms)
                   static_cast<unsigned long>(s % 60U));
 }
 
+void fmt_rel_age(char *out, size_t n, int64_t created_us)
+{
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t diff_s = (created_us > 0 && now_us > created_us) ? ((now_us - created_us) / 1000000LL) : 0LL;
+    if (diff_s < 45) {
+        std::snprintf(out, n, "刚刚");
+    } else if (diff_s < 3600) {
+        std::snprintf(out, n, "%lld分钟前", static_cast<long long>(diff_s / 60));
+    } else {
+        std::snprintf(out, n, "%lld小时前", static_cast<long long>(diff_s / 3600));
+    }
+}
+
 } // namespace
+
+void ScreenNotifications::on_incoming_cloud_alert()
+{
+    last_dynamic_hash_ = 0;
+    if (is_active_.load(std::memory_order_acquire)) {
+        refresh_content();
+        if (list_) {
+            lv_obj_scroll_to_y(list_, 0, LV_ANIM_OFF);
+        }
+        orbital_ring_.start_spin(true);
+    }
+}
 
 ScreenNotifications::ScreenNotifications()
     : StateBase(BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Notifications))
@@ -195,10 +220,13 @@ void ScreenNotifications::build_ui()
     lv_obj_set_size(panel_, 360, 360);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Signature Watch OS v4.0 rotating perimeter orbital ring */
-    orbital_ring_.attach(panel_, 344, 3);
+    /* Signature Watch OS v4.0 rotating perimeter orbital ring (350px hugging circular bezel) */
+    orbital_ring_.attach(panel_, 350, 3);
 
-    top_pill_ = watch_ui::create_top_pill(panel_, "通知中心", 26, 134, &top_pill_lbl_, false);
+    top_pill_ = watch_ui::create_top_pill(panel_, "通知中心", 28, 146, &top_pill_lbl_, false);
+    if (top_pill_) {
+        lv_obj_set_height(top_pill_, 26);
+    }
 
     /* ---------------- Empty State (Clean Solid Circular Disc, ZERO hollow outline!) ---------------- */
     empty_wrap_ = lv_obj_create(panel_);
@@ -231,16 +259,16 @@ void ScreenNotifications::build_ui()
     lv_label_set_text(empty_sub, "提醒与媒体播控显示在此");
     lv_obj_align(empty_sub, LV_ALIGN_TOP_MID, 0, 102);
 
-    /* ---------------- Scrollable Feed (W=242 strictly inside orbital inner chord!) ---------------- */
+    /* ---------------- Scrollable Feed (W=228 strictly inside circular orbital inner chord!) ---------------- */
     list_ = lv_obj_create(panel_);
     lv_obj_remove_style_all(list_);
-    lv_obj_set_size(list_, 246, 250);
+    lv_obj_set_size(list_, 228, 242);
     lv_obj_align(list_, LV_ALIGN_TOP_MID, 0, 62);
     lv_obj_set_flex_flow(list_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(list_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(list_, 10, 0);
     lv_obj_set_style_pad_top(list_, 4, 0);
-    lv_obj_set_style_pad_bottom(list_, 28, 0);
+    lv_obj_set_style_pad_bottom(list_, 34, 0);
     lv_obj_add_flag(list_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(list_, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list_, LV_SCROLLBAR_MODE_OFF);
@@ -248,17 +276,26 @@ void ScreenNotifications::build_ui()
         Display::get_instance().notify_scroll_activity();
     }, LV_EVENT_SCROLL, nullptr);
 
-    /* ================= Solid Elevated Now-Playing Media Card (W=240, H=152) ================= */
+    /* Dynamic container FIRST so pushed cloud alerts appear immediately front-and-center on auto-popup */
+    dynamic_box_ = lv_obj_create(list_);
+    lv_obj_remove_style_all(dynamic_box_);
+    lv_obj_set_size(dynamic_box_, 224, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(dynamic_box_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(dynamic_box_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(dynamic_box_, 10, 0);
+    lv_obj_remove_flag(dynamic_box_, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* ================= Solid Elevated Now-Playing Media Card (W=224, H=152) ================= */
     music_card_ = lv_obj_create(list_);
     lv_obj_remove_style_all(music_card_);
-    lv_obj_set_size(music_card_, 240, 152);
+    lv_obj_set_size(music_card_, 224, 152);
     lv_obj_remove_flag(music_card_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(music_card_, LV_OBJ_FLAG_SCROLL_CHAIN);
 
     /* Top clickable header opens full Music app */
     lv_obj_t *m_hdr = lv_obj_create(music_card_);
     lv_obj_remove_style_all(m_hdr);
-    lv_obj_set_size(m_hdr, 240, 56);
+    lv_obj_set_size(m_hdr, 224, 56);
     lv_obj_set_pos(m_hdr, 0, 0);
     lv_obj_add_flag(m_hdr, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(m_hdr, LV_OBJ_FLAG_SCROLL_CHAIN);
@@ -282,21 +319,21 @@ void ScreenNotifications::build_ui()
 
     music_title_ = lv_label_create(m_hdr);
     lv_obj_set_style_text_font(music_title_, &font_ui_14, 0);
-    lv_obj_set_width(music_title_, 170);
+    lv_obj_set_width(music_title_, 154);
     lv_label_set_long_mode(music_title_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_label_set_text(music_title_, "音乐");
     lv_obj_set_pos(music_title_, 58, 11);
 
     music_sub_ = lv_label_create(m_hdr);
     lv_obj_set_style_text_font(music_sub_, &font_ui_14, 0);
-    lv_obj_set_width(music_sub_, 170);
+    lv_obj_set_width(music_sub_, 154);
     lv_label_set_long_mode(music_sub_, LV_LABEL_LONG_DOT);
     lv_label_set_text(music_sub_, "");
     lv_obj_set_pos(music_sub_, 58, 31);
 
     /* Interactive Seekable Progress Bar */
     music_seek_ = lv_slider_create(music_card_);
-    lv_obj_set_size(music_seek_, 212, 7);
+    lv_obj_set_size(music_seek_, 196, 7);
     lv_obj_set_pos(music_seek_, 14, 64);
     lv_slider_set_range(music_seek_, 0, 1000);
     lv_slider_set_value(music_seek_, 0, LV_ANIM_OFF);
@@ -385,21 +422,12 @@ void ScreenNotifications::build_ui()
         return b;
     };
 
-    music_prev_btn_ = make_media_btn(34, 42, WI_PREV, "previous");
-    music_play_btn_ = make_media_btn(96, 48, WI_PAUSE, "toggle", &music_play_lbl_);
-    music_next_btn_ = make_media_btn(164, 42, WI_NEXT, "next");
+    music_prev_btn_ = make_media_btn(26, 42, WI_PREV, "previous");
+    music_play_btn_ = make_media_btn(88, 48, WI_PAUSE, "toggle", &music_play_lbl_);
+    music_next_btn_ = make_media_btn(156, 42, WI_NEXT, "next");
     lv_obj_add_flag(music_card_, LV_OBJ_FLAG_HIDDEN);
 
-    /* Dynamic container for upcoming alarms, countdown timer, and pushed alerts */
-    dynamic_box_ = lv_obj_create(list_);
-    lv_obj_remove_style_all(dynamic_box_);
-    lv_obj_set_size(dynamic_box_, 240, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(dynamic_box_, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(dynamic_box_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_row(dynamic_box_, 9, 0);
-    lv_obj_remove_flag(dynamic_box_, LV_OBJ_FLAG_SCROLLABLE);
-
-    bottom_grab_ = watch_ui::create_grab_bar(panel_, 332);
+    bottom_grab_ = watch_ui::create_grab_bar(panel_, 330);
     apply_theme_styles();
 }
 
@@ -589,6 +617,17 @@ void ScreenNotifications::refresh_content()
     }
 
     const bool has_any = show_music || !upcoming.empty() || show_timer || !alerts.empty();
+    if (top_pill_lbl_) {
+        char hbuf[32];
+        if (!alerts.empty()) {
+            std::snprintf(hbuf, sizeof(hbuf), "云端提醒 · %u", static_cast<unsigned>(alerts.size()));
+        } else {
+            std::snprintf(hbuf, sizeof(hbuf), "通知中心");
+        }
+        if (std::strcmp(lv_label_get_text(top_pill_lbl_), hbuf) != 0) {
+            lv_label_set_text(top_pill_lbl_, hbuf);
+        }
+    }
     if (empty_wrap_ && list_) {
         if (has_any) {
             lv_obj_add_flag(empty_wrap_, LV_OBJ_FLAG_HIDDEN);
@@ -603,12 +642,182 @@ void ScreenNotifications::refresh_content()
         last_dynamic_hash_ = h;
         lv_obj_clean(dynamic_box_);
 
+        /* 1. Pushed Cloud Alerts FIRST — newest alert renders as a flagship spotlight card! */
+        for (size_t idx = 0; idx < alerts.size(); ++idx) {
+            const auto &n = alerts[idx];
+            char age_buf[24];
+            fmt_rel_age(age_buf, sizeof(age_buf), n.created_us);
+            std::string src_txt = watch_ui::sanitize_text(n.source.empty() ? "云端提醒" : n.source, &font_ui_14);
+            std::string title_txt = watch_ui::sanitize_text(n.title.empty() ? "新通知" : n.title, &font_ui_20);
+            std::string body_txt = watch_ui::sanitize_text(n.body, &font_ui_14);
+
+            if (idx == 0) {
+                /* Hero Spotlight Cloud Alert Card (W=224, auto-height, full wrapped copy + action pills) */
+                lv_obj_t *card = lv_obj_create(dynamic_box_);
+                lv_obj_remove_style_all(card);
+                watch_ui::apply_theme_card(card, true, 22);
+                lv_obj_set_size(card, 224, LV_SIZE_CONTENT);
+                lv_obj_set_style_pad_hor(card, 14, 0);
+                lv_obj_set_style_pad_ver(card, 12, 0);
+                lv_obj_set_style_pad_row(card, 8, 0);
+                lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+                lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+                lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
+                lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+                lv_obj_t *hdr = lv_obj_create(card);
+                lv_obj_remove_style_all(hdr);
+                lv_obj_set_size(hdr, 196, 24);
+                lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+                lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+
+                lv_obj_t *badge = lv_obj_create(hdr);
+                lv_obj_remove_style_all(badge);
+                lv_obj_set_size(badge, LV_SIZE_CONTENT, 22);
+                lv_obj_set_style_radius(badge, 11, 0);
+                lv_obj_set_style_bg_color(badge, watch_ui::lv_col(t.accent), 0);
+                lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+                lv_obj_set_style_pad_hor(badge, 9, 0);
+                lv_obj_remove_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_t *blbl = lv_label_create(badge);
+                lv_obj_set_style_text_font(blbl, &font_ui_14, 0);
+                lv_obj_set_style_text_color(blbl, watch_ui::lv_col(t.accent_fg), 0);
+                lv_label_set_text(blbl, src_txt.empty() ? "云端提醒" : src_txt.c_str());
+                lv_obj_center(blbl);
+
+                lv_obj_t *age_lbl = lv_label_create(hdr);
+                lv_obj_set_style_text_font(age_lbl, &font_ui_14, 0);
+                lv_obj_set_style_text_color(age_lbl, watch_ui::lv_col(t.text_sub), 0);
+                lv_label_set_text(age_lbl, age_buf);
+
+                lv_obj_t *tl = lv_label_create(card);
+                lv_obj_set_style_text_font(tl, &font_ui_20, 0);
+                lv_obj_set_style_text_color(tl, watch_ui::lv_col(t.text), 0);
+                lv_obj_set_width(tl, 196);
+                lv_label_set_long_mode(tl, LV_LABEL_LONG_WRAP);
+                lv_label_set_text(tl, title_txt.empty() ? "新通知" : title_txt.c_str());
+
+                if (!body_txt.empty()) {
+                    lv_obj_t *bl = lv_label_create(card);
+                    lv_obj_set_style_text_font(bl, &font_ui_14, 0);
+                    lv_obj_set_style_text_color(bl, watch_ui::lv_col(t.text), 0);
+                    lv_obj_set_style_text_opa(bl, LV_OPA_80, 0);
+                    lv_obj_set_width(bl, 196);
+                    lv_label_set_long_mode(bl, LV_LABEL_LONG_WRAP);
+                    lv_label_set_text(bl, body_txt.c_str());
+                }
+
+                lv_obj_t *act = lv_obj_create(card);
+                lv_obj_remove_style_all(act);
+                lv_obj_set_size(act, 196, 36);
+                lv_obj_set_style_pad_top(act, 2, 0);
+                lv_obj_set_flex_flow(act, LV_FLEX_FLOW_ROW);
+                lv_obj_set_flex_align(act, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                lv_obj_remove_flag(act, LV_OBJ_FLAG_SCROLLABLE);
+
+                lv_obj_t *ok_btn = watch_ui::create_solid_pill(act, "知道了", t.accent, t.accent_fg, 108, 34);
+                lv_obj_add_flag(ok_btn, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_set_ext_click_area(ok_btn, 6);
+                lv_obj_set_user_data(ok_btn, reinterpret_cast<void *>(static_cast<uintptr_t>(n.id)));
+                lv_obj_add_event_cb(ok_btn, [](lv_event_t *e) {
+                    if (!Display::get_instance().is_click_allowed()) return;
+                    auto *self = static_cast<ScreenNotifications *>(lv_event_get_user_data(e));
+                    auto *b = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+                    if (!self || !b) return;
+                    const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(b)));
+                    watch_alarm::AlarmManager::get_instance().dismiss_notification(id);
+                    self->last_dynamic_hash_ = 0;
+                    self->refresh_content();
+                }, LV_EVENT_CLICKED, this);
+
+                lv_obj_t *home_btn = watch_ui::create_solid_pill(act, "返回", t.surface, t.text, 80, 34);
+                lv_obj_add_flag(home_btn, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_set_ext_click_area(home_btn, 6);
+                lv_obj_add_event_cb(home_btn, [](lv_event_t *) {
+                    if (!Display::get_instance().is_click_allowed()) return;
+                    Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote));
+                }, LV_EVENT_CLICKED, nullptr);
+            } else {
+                /* Compact Elevated Card for earlier notifications (auto-height, zero truncation) */
+                lv_obj_t *card = lv_obj_create(dynamic_box_);
+                lv_obj_remove_style_all(card);
+                watch_ui::apply_theme_card(card, false, 18);
+                lv_obj_set_size(card, 224, LV_SIZE_CONTENT);
+                lv_obj_set_style_pad_left(card, 18, 0);
+                lv_obj_set_style_pad_right(card, 10, 0);
+                lv_obj_set_style_pad_ver(card, 10, 0);
+                lv_obj_set_style_pad_row(card, 4, 0);
+                lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+                lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+                lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
+                lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+                lv_obj_t *bar = watch_ui::create_accent_stripe(card, 38, t.accent, 8);
+                lv_obj_add_flag(bar, LV_OBJ_FLAG_IGNORE_LAYOUT);
+
+                lv_obj_t *hdr = lv_obj_create(card);
+                lv_obj_remove_style_all(hdr);
+                lv_obj_set_size(hdr, 194, 24);
+                lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+                lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+
+                char meta_buf[48];
+                std::snprintf(meta_buf, sizeof(meta_buf), "%s · %s",
+                              src_txt.empty() ? "通知" : src_txt.c_str(), age_buf);
+                lv_obj_t *src_lbl = lv_label_create(hdr);
+                lv_obj_set_style_text_font(src_lbl, &font_ui_14, 0);
+                lv_obj_set_style_text_color(src_lbl, watch_ui::lv_col(t.accent), 0);
+                lv_label_set_text(src_lbl, meta_buf);
+
+                lv_obj_t *xbtn = lv_obj_create(hdr);
+                lv_obj_remove_style_all(xbtn);
+                watch_ui::apply_circle_button(xbtn, t.surface_hi, t.surface_press);
+                lv_obj_set_size(xbtn, 24, 24);
+                lv_obj_set_ext_click_area(xbtn, 8);
+                lv_obj_add_flag(xbtn, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_set_user_data(xbtn, reinterpret_cast<void *>(static_cast<uintptr_t>(n.id)));
+                lv_obj_add_event_cb(xbtn, [](lv_event_t *e) {
+                    if (!Display::get_instance().is_click_allowed()) return;
+                    auto *self = static_cast<ScreenNotifications *>(lv_event_get_user_data(e));
+                    auto *b = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+                    if (!self || !b) return;
+                    const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(b)));
+                    watch_alarm::AlarmManager::get_instance().dismiss_notification(id);
+                    self->last_dynamic_hash_ = 0;
+                    self->refresh_content();
+                }, LV_EVENT_CLICKED, this);
+                lv_obj_t *xl = lv_label_create(xbtn);
+                lv_obj_set_style_text_font(xl, &font_icons, 0);
+                lv_obj_set_style_text_color(xl, watch_ui::lv_col(t.text_sub), 0);
+                lv_label_set_text(xl, WI_CLOSE);
+                lv_obj_center(xl);
+
+                lv_obj_t *tl = lv_label_create(card);
+                lv_obj_set_style_text_font(tl, &font_ui_14, 0);
+                lv_obj_set_style_text_color(tl, watch_ui::lv_col(t.text), 0);
+                lv_obj_set_width(tl, 192);
+                lv_label_set_long_mode(tl, LV_LABEL_LONG_WRAP);
+                lv_label_set_text(tl, title_txt.c_str());
+
+                if (!body_txt.empty()) {
+                    lv_obj_t *bl = lv_label_create(card);
+                    lv_obj_set_style_text_font(bl, &font_ui_14, 0);
+                    lv_obj_set_style_text_color(bl, watch_ui::lv_col(t.text_sub), 0);
+                    lv_obj_set_width(bl, 192);
+                    lv_label_set_long_mode(bl, LV_LABEL_LONG_WRAP);
+                    lv_label_set_text(bl, body_txt.c_str());
+                }
+            }
+        }
+
         for (const auto &u : upcoming) {
             lv_obj_t *card = lv_obj_create(dynamic_box_);
             lv_obj_remove_style_all(card);
             watch_ui::apply_theme_card(card, false, 18);
             watch_ui::apply_theme_press(card);
-            lv_obj_set_size(card, 240, 66);
+            lv_obj_set_size(card, 224, 66);
             lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
             lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
@@ -616,7 +825,7 @@ void ScreenNotifications::refresh_content()
                 if (Display::get_instance().is_click_allowed()) {
                     Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenAlarm));
                 }
-            }, LV_EVENT_SHORT_CLICKED, nullptr);
+            }, LV_EVENT_CLICKED, nullptr);
 
             watch_ui::create_accent_stripe(card, 38, t.warn, 10);
 
@@ -644,7 +853,7 @@ void ScreenNotifications::refresh_content()
             lv_obj_remove_style_all(card);
             watch_ui::apply_theme_card(card, false, 18);
             watch_ui::apply_theme_press(card);
-            lv_obj_set_size(card, 240, 58);
+            lv_obj_set_size(card, 224, 58);
             lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
             lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
@@ -652,7 +861,7 @@ void ScreenNotifications::refresh_content()
                 if (Display::get_instance().is_click_allowed()) {
                     Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenTimer));
                 }
-            }, LV_EVENT_SHORT_CLICKED, nullptr);
+            }, LV_EVENT_CLICKED, nullptr);
 
             watch_ui::create_accent_stripe(card, 32, t.success, 10);
 
@@ -668,68 +877,8 @@ void ScreenNotifications::refresh_content()
             lv_obj_align(tl, LV_ALIGN_LEFT_MID, 24, 0);
         }
 
-        for (const auto &n : alerts) {
-            lv_obj_t *card = lv_obj_create(dynamic_box_);
-            lv_obj_remove_style_all(card);
-            /* Sleek borderless solid card with left solid vertical accent stripe */
-            watch_ui::apply_theme_card(card, false, 18);
-            lv_obj_set_size(card, 240, 74);
-            lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
-            lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-
-            watch_ui::create_accent_stripe(card, 44, t.accent, 10);
-
-            lv_obj_t *src_lbl = lv_label_create(card);
-            lv_obj_set_style_text_font(src_lbl, &font_ui_14, 0);
-            lv_obj_set_style_text_color(src_lbl, watch_ui::lv_col(t.accent), 0);
-            lv_label_set_text(src_lbl, n.source.empty() ? "通知" : n.source.c_str());
-            lv_obj_set_pos(src_lbl, 22, 8);
-
-            std::string title_txt = watch_ui::sanitize_text(n.title, &font_ui_14);
-            lv_obj_t *tl = lv_label_create(card);
-            lv_obj_set_style_text_font(tl, &font_ui_14, 0);
-            lv_obj_set_style_text_color(tl, watch_ui::lv_col(t.text), 0);
-            lv_obj_set_width(tl, 174);
-            lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
-            lv_label_set_text(tl, title_txt.c_str());
-            lv_obj_set_pos(tl, 22, 27);
-
-            std::string body = watch_ui::sanitize_text(n.body, &font_ui_14);
-            lv_obj_t *bl = lv_label_create(card);
-            lv_obj_set_style_text_font(bl, &font_ui_14, 0);
-            lv_obj_set_style_text_color(bl, watch_ui::lv_col(t.text_sub), 0);
-            lv_obj_set_width(bl, 198);
-            lv_label_set_long_mode(bl, LV_LABEL_LONG_DOT);
-            lv_label_set_text(bl, body.c_str());
-            lv_obj_set_pos(bl, 22, 47);
-
-            lv_obj_t *xbtn = lv_obj_create(card);
-            lv_obj_remove_style_all(xbtn);
-            watch_ui::apply_circle_button(xbtn, t.surface_hi, t.surface_press);
-            lv_obj_set_size(xbtn, 28, 28);
-            lv_obj_set_ext_click_area(xbtn, 8);
-            lv_obj_align(xbtn, LV_ALIGN_TOP_RIGHT, -8, 8);
-            lv_obj_add_flag(xbtn, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_set_user_data(xbtn, reinterpret_cast<void *>(static_cast<uintptr_t>(n.id)));
-            lv_obj_add_event_cb(xbtn, [](lv_event_t *e) {
-                if (!Display::get_instance().is_click_allowed()) return;
-                auto *self = static_cast<ScreenNotifications *>(lv_event_get_user_data(e));
-                auto *b = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
-                if (!self || !b) return;
-                const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(b)));
-                watch_alarm::AlarmManager::get_instance().dismiss_notification(id);
-                self->last_dynamic_hash_ = 0;
-                self->refresh_content();
-            }, LV_EVENT_SHORT_CLICKED, this);
-            lv_obj_t *xl = lv_label_create(xbtn);
-            lv_obj_set_style_text_font(xl, &font_icons, 0);
-            lv_obj_set_style_text_color(xl, watch_ui::lv_col(t.text_sub), 0);
-            lv_label_set_text(xl, WI_CLOSE);
-            lv_obj_center(xl);
-        }
-
-        if (!alerts.empty()) {
-            lv_obj_t *clr = watch_ui::create_solid_pill(dynamic_box_, "全部清空", t.surface_hi, t.text, 132, 38);
+        if (alerts.size() >= 2) {
+            lv_obj_t *clr = watch_ui::create_solid_pill(dynamic_box_, "全部已读清空", t.surface_hi, t.text, 140, 36);
             lv_obj_add_flag(clr, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_event_cb(clr, [](lv_event_t *e) {
                 if (!Display::get_instance().is_click_allowed()) return;
@@ -739,7 +888,7 @@ void ScreenNotifications::refresh_content()
                     self->last_dynamic_hash_ = 0;
                     self->refresh_content();
                 }
-            }, LV_EVENT_SHORT_CLICKED, this);
+            }, LV_EVENT_CLICKED, this);
         }
     }
 }

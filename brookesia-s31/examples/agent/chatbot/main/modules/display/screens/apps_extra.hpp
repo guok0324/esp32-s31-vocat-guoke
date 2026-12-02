@@ -237,6 +237,8 @@ private:
     uint32_t local_duration_ms_ = 0;
     bool progress_dragging_ = false;
     int64_t seek_guard_until_us_ = 0;
+    int64_t toggle_guard_until_us_ = 0;
+    bool toggle_in_flight_ = false;
     std::string playback_url_;
     std::string requested_online_url_;
     uint32_t bt_duration_ms_ = 0;

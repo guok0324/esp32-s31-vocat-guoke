@@ -16,7 +16,7 @@ struct Config {
     bool cam_fullscreen = false;
     bool web_stream_enabled = true; // Controls LAN Port 81 /stream availability
     int ui_theme = 0;               // 0=Obsidian, 1=Nocturne, 2=Swiss
-    std::string cloud_secret;       // 32-hex NVS auth secret for xiaozhi.yqreal.top
+    std::string cloud_secret;       // 32-hex NVS auth secret for vocat.yqreal.top
     std::string ota_channel = "stable"; // "stable" or "beta"
     bool cloud_guide_seen = false;  // First-boot optional cloud bind wizard dismissed/done
 };

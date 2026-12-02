@@ -364,11 +364,11 @@ void Display::start_boot_splash()
         lv_anim_start(&a_blink);
     }
 
-    /* 4. Product brand title: ESP32-S31 VoCat + accent divider + by guok0324 + version */
+    /* 4. Product brand title: ESP32-S31 喵伴 + accent divider + by guok0324 + version */
     lv_obj_t *title = lv_label_create(boot_stage_);
     lv_obj_set_style_text_font(title, &font_ui_28, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(0xF5F8FA), 0);
-    lv_label_set_text(title, "ESP32-S31 VoCat");
+    lv_label_set_text(title, "ESP32-S31 喵伴");
     lv_obj_align(title, LV_ALIGN_CENTER, 0, 26);
     lv_obj_set_style_opa(title, LV_OPA_TRANSP, 0);
 
@@ -550,7 +550,7 @@ bool Display::start_lvgl_display_source()
     config.tick_period_ms = 1;
     config.task_min_delay_ms = 1;
     config.task_max_delay_ms = 5;
-    config.task_stack_size = 7680;
+    config.task_stack_size = 9216;
     config.stack_in_psram = false;
     /* Double-buffered 180-line PSRAM EDMA strips (2 * 360 * 180 * 2 = 259.2 KB PSRAM, 64B aligned):
        paired with spi_display.max_transfer_sz=129600 so a full 360x360 refresh takes exactly
@@ -2626,4 +2626,15 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
     }
     active_app = canonical;
     return true;
+}
+
+void Display::open_notifications_for_alert()
+{
+    std::string active, err;
+    (void)open_app("notifications", active, err, false);
+    if (auto notif = screen_notifications_) {
+        send_display_task([notif]() {
+            notif->on_incoming_cloud_alert();
+        });
+    }
 }

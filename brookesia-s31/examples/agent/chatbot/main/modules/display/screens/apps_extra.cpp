@@ -802,12 +802,12 @@ void ScreenAbout::build_ui()
 
     hero_title_ = lv_label_create(hero_card_);
     lv_obj_set_style_text_font(hero_title_, &font_ui_20, 0);
-    lv_label_set_text(hero_title_, "喵伴-S31 · VoCat");
+    lv_label_set_text(hero_title_, "ESP32-S31 喵伴");
 
     hero_sub_ = lv_label_create(hero_card_);
     lv_obj_set_style_text_font(hero_sub_, &font_ui_14, 0);
-    char ver_line[48];
-    snprintf(ver_line, sizeof(ver_line), "Watch OS v%s · by guok0324", watch_config::firmware_version().c_str());
+    char ver_line[64];
+    snprintf(ver_line, sizeof(ver_line), "AI 桌面萌宠伙伴 · v%s", watch_config::firmware_version().c_str());
     lv_label_set_text(hero_sub_, ver_line);
 
     /* 2. Dual-Ring Memory Telemetry Card */

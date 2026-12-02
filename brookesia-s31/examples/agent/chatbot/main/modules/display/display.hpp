@@ -112,6 +112,7 @@ public:
     bool post_backend_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
     bool trigger_ui_action(const std::string &action);
     bool open_app(const std::string &app_id, std::string &active_app, std::string &error, bool keep_agent_awake = false);
+    void open_notifications_for_alert();
     void show_camera_status(const std::string &text, uint32_t auto_hide_ms = 0);
     /* True while user is touching, dragging, settling, or recently scrolled (decor anims yield). */
     bool is_interaction_busy() const;

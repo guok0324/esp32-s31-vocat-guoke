@@ -4,7 +4,7 @@
 
 namespace watch_cloud {
 
-constexpr const char *kCloudHost = "xiaozhi.yqreal.top";
+constexpr const char *kCloudHost = "vocat.yqreal.top";
 constexpr int kCloudPort = 443;
 constexpr const char *kAuthorName = "guok0324";
 constexpr const char *kGithubShort = "github.com/guok0324/esp32-s31-vocat-guoke";
@@ -42,7 +42,7 @@ class CloudClient {
 public:
     static CloudClient &get_instance();
 
-    /** Start PSRAM-stack WSS client to wss://xiaozhi.yqreal.top/ws/device. Safe to call repeatedly. */
+    /** Start PSRAM-stack WSS client to wss://vocat.yqreal.top/ws/device. Safe to call repeatedly. */
     void start();
 
     /** Gracefully stop the cloud client (e.g., on Wi-Fi disconnect). */
@@ -57,7 +57,7 @@ public:
     /** Trigger physical-watch local unbind (sends local_unbind to cloud & clears bound state). */
     void request_local_unbind();
 
-    /** Check latest firmware on https://xiaozhi.yqreal.top/api/ota/latest asynchronously. */
+    /** Check latest firmware on https://vocat.yqreal.top/api/ota/latest asynchronously. */
     void check_ota_async();
 
     /** Download & stage latest (or specified) OTA firmware to /sdcard/.ota/update.bin (continues in background). */

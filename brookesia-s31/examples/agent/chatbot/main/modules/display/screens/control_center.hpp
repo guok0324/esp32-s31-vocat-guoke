@@ -49,6 +49,7 @@ private:
     void update_weather_tile();
     void update_brightness_ui();
     void update_volume_ui();
+    void update_cloud_reminder_card();
     void show_frozen_emote(bool show);
 
     lv_obj_t *init_screen_ = nullptr;
@@ -92,6 +93,14 @@ private:
     lv_obj_t *vol_slider_ = nullptr;
     lv_obj_t *vol_icon_label_ = nullptr;
     lv_obj_t *vol_val_label_ = nullptr;
+
+    /* Scrollable Cloud Reminder Card (below Volume slider) */
+    lv_obj_t *notif_card_ = nullptr;
+    lv_obj_t *notif_stripe_ = nullptr;
+    lv_obj_t *notif_badge_ = nullptr;
+    lv_obj_t *notif_badge_lbl_ = nullptr;
+    lv_obj_t *notif_title_lbl_ = nullptr;
+    lv_obj_t *notif_body_lbl_ = nullptr;
 
     lv_timer_t *refresh_timer_ = nullptr;
     uint32_t theme_listener_ = 0;

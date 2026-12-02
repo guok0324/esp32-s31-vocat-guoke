@@ -687,7 +687,7 @@ void maybe_show_first_boot_guide()
         lv_obj_set_style_text_align(sub, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(sub, &font_ui_14, 0);
         lv_obj_set_style_text_color(sub, lv_color_hex(t.text_sub), 0);
-        lv_label_set_text(sub, "访问 xiaozhi.yqreal.top\n输入下方设备号即可远程管理");
+        lv_label_set_text(sub, "访问 vocat.yqreal.top\n输入下方设备号即可远程管理");
         lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 70);
 
         /* SOLID Accent Hero Device-ID Card (ZERO wireframe green border!) */
@@ -881,18 +881,21 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     if (cmd == "notify_push") {
         std::string title = "云端提醒";
         std::string body;
+        std::string source = "云端提醒";
         if (cJSON *jt = cJSON_GetObjectItemCaseSensitive(params, "title"); cJSON_IsString(jt) && jt->valuestring) title = jt->valuestring;
         if (cJSON *jb = cJSON_GetObjectItemCaseSensitive(params, "body"); cJSON_IsString(jb) && jb->valuestring) body = jb->valuestring;
-        watch_alarm::AlarmManager::get_instance().push_notification(title, body, "云端总控");
+        if (cJSON *js = cJSON_GetObjectItemCaseSensitive(params, "source"); cJSON_IsString(js) && js->valuestring && js->valuestring[0]) source = js->valuestring;
+        watch_alarm::AlarmManager::get_instance().push_notification(title, body, source);
+        Display::get_instance().open_notifications_for_alert();
         send_rpc_reply(req_id, true, nullptr);
         return;
     }
 
     if (cmd == "ota_start") {
         if (!ensure_sd_ready_for_ota()) {
-            report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 xiaozhi.yqreal.top 网页烧录", OtaStage::Error);
+            report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录", OtaStage::Error);
             send_rpc_reply(req_id, false, nullptr,
-                           "手表未插入 MicroSD 卡，无法进行无线 OTA，请前往 xiaozhi.yqreal.top/flash 网页自行烧录");
+                           "手表未插入 MicroSD 卡，无法进行无线 OTA，请前往 vocat.yqreal.top/console 网页自行烧录");
             return;
         }
         std::string ver, url, sha;
@@ -1008,8 +1011,8 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "track_id"); cJSON_IsString(j) && j->valuestring) tid = j->valuestring;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "query"); cJSON_IsString(j) && j->valuestring) q = j->valuestring;
         const auto res = !tid.empty()
-            ? media::MusicSession::get_instance().play_track_id(tid, false)
-            : media::MusicSession::get_instance().play_query(q, "auto", false);
+            ? media::MusicSession::get_instance().play_track_id(tid, true)
+            : media::MusicSession::get_instance().play_query(q, "auto", true);
         send_rpc_reply(req_id, res.ok, build_telemetry_json(false), res.error);
         return;
     }
@@ -1456,7 +1459,7 @@ void ota_download_worker(void *arg)
     delete job;
 
     if (!ensure_sd_ready_for_ota()) {
-        report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 xiaozhi.yqreal.top 网页烧录", OtaStage::Error);
+        report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录", OtaStage::Error);
         s_ota_busy.store(false);
         vTaskDelete(nullptr);
         return;
@@ -1736,6 +1739,11 @@ void cloud_cam_worker(void *)
             s_cam_streaming.store(false, std::memory_order_release);
             break;
         }
+        if (Display::get_instance().is_interaction_busy()) {
+            /* Yield PSRAM/CPU bandwidth during active touch swipe/scroll for glitch-free 60 FPS UI */
+            vTaskDelay(pdMS_TO_TICKS(35));
+            continue;
+        }
         const int fps = std::clamp(s_cam_fps.load(std::memory_order_acquire), 1, 18);
         const int q = std::clamp(s_cam_quality.load(std::memory_order_acquire), 30, 82);
         const int64_t t0 = esp_timer_get_time();
@@ -1955,7 +1963,8 @@ void handle_server_json(const std::string &raw)
         const char *title = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "title"));
         const char *body = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "body"));
         watch_alarm::AlarmManager::get_instance().push_notification(
-            title ? title : "云端公告", body ? body : "", "云端");
+            title ? title : "云端公告", body ? body : "", "云端公告");
+        Display::get_instance().open_notifications_for_alert();
     } else if (mtype == "rpc") {
         const char *rid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "req_id"));
         const char *cmd = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "cmd"));
@@ -2198,7 +2207,7 @@ void CloudClient::start_ota_async(const std::string &version, const std::string 
                                   bool auto_reboot)
 {
     if (!ensure_sd_ready_for_ota()) {
-        report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 xiaozhi.yqreal.top 网页烧录", OtaStage::Error);
+        report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录", OtaStage::Error);
         return;
     }
     if (s_ota_busy.exchange(true)) return;

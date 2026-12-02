@@ -180,6 +180,7 @@ private:
     );
     DisplaySourceConfig config_{};
     std::atomic<bool> sync_first_spi_flush_{false};
+    std::atomic<uint32_t> lvgl_async_inflight_{0};
     service::ServiceBinding display_service_binding_;
     esp_brookesia::lib_utils::connection source_state_connection_;
     hal::InterfaceHandle<hal::display::PanelIface> panel_iface_;
@@ -688,8 +689,15 @@ bool DisplaySourceImpl::panel_event_callback(uint8_t event, bool in_isr, void *u
 
     auto event_type = static_cast<hal::display::PanelIface::EventType>(event);
     switch (event_type) {
-    case hal::display::PanelIface::EventType::ColorTransDone:
-        return esp_lv_adapter_display_notify_color_trans_done_from_isr(self->display_);
+    case hal::display::PanelIface::EventType::ColorTransDone: {
+        uint32_t cur = self->lvgl_async_inflight_.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (self->lvgl_async_inflight_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+                return esp_lv_adapter_display_notify_color_trans_done_from_isr(self->display_);
+            }
+        }
+        return false;
+    }
     case hal::display::PanelIface::EventType::FrameDone: {
         // The HAL owns the ESP-IDF panel callback slot (adapter self-registration was disabled via
         // esp_lv_adapter_set_default_display_idf_callback_registration_enabled(false)), so the adapter
@@ -721,12 +729,24 @@ esp_err_t DisplaySourceImpl::draw_bitmap_callback(
     BROOKESIA_CHECK_NULL_RETURN(self, ESP_ERR_INVALID_ARG, "LVGL Display source callback context is null");
 
     // An old source's SPI completion can arrive while LVGL is entering its
-    // first flush. Wait for our own transfer before that buffer can be reused.
+    // first flush. Wait for our own transfer before that buffer can be reused,
+    // and gate ColorTransDone ISR notifications strictly to LVGL async flushes.
     constexpr uint32_t kFirstSpiFlushTimeoutMs = 100;
     const bool sync = self->sync_first_spi_flush_.exchange(false, std::memory_order_acq_rel);
+    if (!sync) {
+        self->lvgl_async_inflight_.fetch_add(1, std::memory_order_acq_rel);
+    }
     auto ret = self->submit_frame(x_start, y_start, x_end, y_end, color_map, sync ? kFirstSpiFlushTimeoutMs : 0);
-    if (sync && ret != ESP_OK) {
-        self->sync_first_spi_flush_.store(true, std::memory_order_release);
+    if (sync) {
+        if (ret != ESP_OK) {
+            self->sync_first_spi_flush_.store(true, std::memory_order_release);
+        } else {
+            lv_display_flush_ready(disp);
+        }
+    } else if (ret != ESP_OK) {
+        uint32_t cur = self->lvgl_async_inflight_.load(std::memory_order_acquire);
+        while (cur > 0 && !self->lvgl_async_inflight_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+        }
     }
     if (ret == ESP_OK && self->config_.on_spi_flush) {
         self->config_.on_spi_flush(sync);
