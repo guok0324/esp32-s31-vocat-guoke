@@ -634,24 +634,14 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
 
     /* Route to Bluetooth speaker when BT is the active audio owner. */
     if (snap.source == MusicSource::Bluetooth && BtSpeakerHelper::is_available()) {
-        if (action == "pause" || action == "stop") {
-            (void)BtSpeakerHelper::call_function_async(BtSpeakerHelper::FunctionId::Pause);
-            out.ok = true;
-            out.status = "paused";
-        } else if (action == "resume" || action == "play") {
-            (void)BtSpeakerHelper::call_function_async(BtSpeakerHelper::FunctionId::Resume);
-            out.ok = true;
-            out.status = "playing";
-        } else if (action == "next") {
-            (void)BtSpeakerHelper::call_function_async(BtSpeakerHelper::FunctionId::Next);
-            out.ok = true;
-            out.status = "playing";
-        } else {
-            (void)BtSpeakerHelper::call_function_async(BtSpeakerHelper::FunctionId::Previous);
-            out.ok = true;
-            out.status = "playing";
-        }
+        auto command = BtSpeakerHelper::FunctionId::Pause;
+        if (action == "resume" || action == "play") command = BtSpeakerHelper::FunctionId::Resume;
+        if (action == "next") command = BtSpeakerHelper::FunctionId::Next;
+        if (action == "prev" || action == "previous") command = BtSpeakerHelper::FunctionId::Previous;
+        out.ok = BtSpeakerHelper::call_function_async(command);
         out.snapshot = snapshot(false);
+        out.status = out.ok ? play_status_name(out.snapshot.state) : "error";
+        if (!out.ok) out.error = "蓝牙播放命令提交失败";
         return out;
     }
 

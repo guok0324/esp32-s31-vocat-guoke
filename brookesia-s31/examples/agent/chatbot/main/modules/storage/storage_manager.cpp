@@ -5,7 +5,11 @@
  */
 #include "storage_manager.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
 #include <mutex>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -29,6 +33,7 @@ constexpr gpio_num_t kPinD0 = GPIO_NUM_20;
 constexpr const char *kMountPoint = "/sdcard";
 
 std::mutex s_mount_mutex;
+std::mutex s_publish_mutex;
 std::atomic<bool> s_sd_ready{false};
 int64_t s_last_mount_us = -1;
 const std::string kFlashRoot = "/littlefs";
@@ -49,6 +54,39 @@ void ensure_dir(const std::string &path)
 }
 
 } // namespace
+
+bool normalize_user_sd_path(const std::string &raw, std::string &out)
+{
+    if (raw.size() > 220 || !raw.starts_with('/')) return false;
+    std::string clean;
+    for (size_t start = 1; start < raw.size();) {
+        size_t end = raw.find('/', start);
+        if (end == std::string::npos) end = raw.size();
+        const std::string part = raw.substr(start, end - start);
+        start = end + 1;
+        if (part.empty()) continue;
+        if (part[0] == '.' || part.back() == '.' || part.back() == ' ' ||
+            std::any_of(part.begin(), part.end(), [](unsigned char c) {
+                return c < 32 || c == 127 || c == '\\' || c == ':';
+            })) return false;
+        std::string lower = part;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+        if (lower.ends_with(".cld.part") || lower.ends_with(".upload.part")) return false;
+        clean += "/" + part;
+    }
+    if (clean != "/sdcard" && !clean.starts_with("/sdcard/")) return false;
+    out = std::move(clean);
+    return true;
+}
+
+PublishResult publish_new_file(const std::string &temporary, const std::string &target)
+{
+    std::lock_guard<std::mutex> lock(s_publish_mutex);
+    struct stat existing{};
+    if (stat(target.c_str(), &existing) == 0) return PublishResult::Exists;
+    if (errno != ENOENT || rename(temporary.c_str(), target.c_str()) != 0) return PublishResult::Failed;
+    return PublishResult::Saved;
+}
 
 bool mount()
 {

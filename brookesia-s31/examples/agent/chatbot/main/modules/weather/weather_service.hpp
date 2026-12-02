@@ -112,7 +112,7 @@ public:
 private:
     WeatherService() = default;
     void load_nvs();
-    void save_nvs();
+    bool save_nvs_locked();
     bool do_fetch_city(int city_idx);
 
     bool initialized_ = false;

@@ -173,19 +173,19 @@ void set_theme_on_lvgl(ThemeId id)
 void set_theme(int index, bool persist)
 {
     const int clamped = std::clamp(index, 0, 2);
-    const ThemeId tid = static_cast<ThemeId>(clamped);
-    s_active_id.store(static_cast<uint8_t>(clamped), std::memory_order_release);
-
     if (persist) {
         Display::get_instance().post_backend_task([clamped]() {
-            watch_config::update_and_save([clamped](watch_config::Config &cfg) {
+            if (watch_config::update_and_save([clamped](watch_config::Config &cfg) {
                 cfg.ui_theme = clamped;
-            });
+            })) {
+                set_theme(clamped, false);
+            }
         });
+        return;
     }
 
-    Display::get_instance().send_display_task([tid]() {
-        set_theme_on_lvgl(tid);
+    Display::get_instance().send_display_task([]() {
+        set_theme_on_lvgl(static_cast<ThemeId>(watch_config::get().ui_theme));
     });
 }
 

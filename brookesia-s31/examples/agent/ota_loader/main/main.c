@@ -41,6 +41,7 @@ static const char *TAG = "OtaLoader";
 
 #define OTA_BIN_PATH  "/sdcard/.ota/update.bin"
 #define OTA_FLAG_PATH "/sdcard/.ota/pending.flag"
+#define OTA_APPLIED_PATH "/sdcard/.ota/applied.flag"
 #define CHUNK_SIZE    16384
 
 static void set_backlight(int level)
@@ -164,12 +165,10 @@ static bool mount_sd(sdmmc_card_t **out_card)
 
 static void boot_main_app(const esp_partition_t *ota0)
 {
-    if (ota0) {
-        const esp_partition_t *cur_boot = esp_ota_get_boot_partition();
-        if (!cur_boot || cur_boot->address != ota0->address) {
-            ESP_LOGI(TAG, "Switching boot partition back to ota_0 @ 0x%lx", (unsigned long)ota0->address);
-            esp_ota_set_boot_partition(ota0);
-        }
+    const esp_err_t err = esp_ota_set_boot_partition(ota0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Recovery waiting: cannot select ota_0: %s", esp_err_to_name(err));
+        return;
     }
     vTaskDelay(pdMS_TO_TICKS(300));
     esp_restart();
@@ -340,6 +339,7 @@ void app_main(void)
         }
     }
 
+    if (ferror(f) || written != bin_size) write_ok = false;
     fclose(f);
     free(buf);
     ESP_LOGI(TAG, "Write loop finished (%u B in %u s)", (unsigned)written,
@@ -348,12 +348,20 @@ void app_main(void)
     if (write_ok) {
         err = esp_ota_end(ota_handle);
         if (err == ESP_OK) {
-            ESP_LOGI(TAG, "OTA flash & image validation PASSED! Cleaning staged files...");
-            remove(OTA_FLAG_PATH);
-            remove(OTA_BIN_PATH);
-            rmdir("/sdcard/.ota");
+            err = esp_ota_set_boot_partition(ota0);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Recovery waiting: cannot select the updated app: %s", esp_err_to_name(err));
+                esp_vfs_fat_sdcard_unmount("/sdcard", card);
+                return;
+            }
+            // The updated application removes its package after it starts.
+            FILE *applied = fopen(OTA_APPLIED_PATH, "wb");
+            if (applied) {
+                fputs(expected_sha, applied);
+                fclose(applied);
+            }
             esp_vfs_fat_sdcard_unmount("/sdcard", card);
-            boot_main_app(ota0);
+            esp_restart();
             return;
         }
         ESP_LOGE(TAG, "esp_ota_end validation failed: %s", esp_err_to_name(err));
@@ -361,9 +369,7 @@ void app_main(void)
         esp_ota_abort(ota_handle);
     }
 
-    /* Leave pending.flag on transient write failure so power-cycle retries automatically */
+    /* Keep the staged package for a manual retry after resolving the SD/flash error. */
     esp_vfs_fat_sdcard_unmount("/sdcard", card);
-    ESP_LOGW(TAG, "Rebooting in 3s to retry Recovery OTA...");
-    vTaskDelay(pdMS_TO_TICKS(3000));
-    esp_restart();
+    ESP_LOGE(TAG, "Recovery waiting: restart after resolving the SD or flash error");
 }

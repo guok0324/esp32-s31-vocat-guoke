@@ -20,6 +20,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -61,6 +62,55 @@ std::atomic<bool> s_stream_active{false};
 std::atomic<bool> s_stream_abort{false};
 std::atomic<int> s_stream_fps_x10{0};
 std::atomic<int> s_cached_brightness{80};
+
+constexpr int kSessionSeconds = 15 * 60;
+std::mutex s_lan_mu;
+std::string s_pair_code;
+std::string s_session_token;
+int64_t s_pair_expires_us = 0;
+int64_t s_session_expires_us = 0;
+unsigned s_pair_attempts = 0;
+
+std::string header(httpd_req_t *req, const char *name, size_t maximum)
+{
+    const size_t len = httpd_req_get_hdr_value_len(req, name);
+    if (!len || len > maximum) return {};
+    std::string value(len + 1, '\0');
+    if (httpd_req_get_hdr_value_str(req, name, value.data(), value.size()) != ESP_OK) return {};
+    value.resize(len);
+    return value;
+}
+
+bool valid_host(httpd_req_t *req, bool stream = false)
+{
+    const auto ip = WebConsole::current_ip();
+    const auto host = header(req, "Host", 32);
+    if (ip.empty()) return false;
+    if (stream) return host == ip + ":81";
+    return host == ip || host == ip + ":80";
+}
+
+bool same_origin(httpd_req_t *req)
+{
+    return httpd_req_get_hdr_value_len(req, "Origin") == 0 ||
+           header(req, "Origin", 72) == "http://" + header(req, "Host", 32);
+}
+
+bool session_matches(const std::string &cookies)
+{
+    std::lock_guard<std::mutex> lock(s_lan_mu);
+    if (s_session_token.empty() || esp_timer_get_time() >= s_session_expires_us) return false;
+    const std::string expected = "vocat_lan=" + s_session_token;
+    size_t start = 0;
+    while (start < cookies.size()) {
+        while (start < cookies.size() && cookies[start] == ' ') ++start;
+        const size_t end = cookies.find(';', start);
+        if (cookies.substr(start, end == std::string::npos ? end : end - start) == expected) return true;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return false;
+}
 
 int hex_val(char c)
 {
@@ -123,11 +173,8 @@ bool read_json_body(httpd_req_t *req, cJSON **out_root, std::string &err)
     size_t received = 0;
     while (received < static_cast<size_t>(req->content_len)) {
         const int r = httpd_req_recv(req, body.data() + received, req->content_len - received);
-        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
-        }
         if (r <= 0) {
-            err = "Failed to receive body";
+            err = r == HTTPD_SOCK_ERR_TIMEOUT ? "Request body timed out" : "Failed to receive body";
             return false;
         }
         received += static_cast<size_t>(r);
@@ -166,61 +213,15 @@ esp_err_t send_error_json(httpd_req_t *req, const char *status, const std::strin
     return send_json(req, root, status);
 }
 
-/* Strict /sdcard path jail: forbids "..", backslashes, control chars, or anything outside /sdcard. */
-bool normalize_sd_path(const std::string &raw, std::string &out)
-{
-    out.clear();
-    if (raw.empty() || raw.size() > 220) {
-        return false;
-    }
-    for (unsigned char c : raw) {
-        if (c < 0x20 || c == '\\' || c == 0x7F) {
-            return false;
-        }
-    }
-    std::string p = raw;
-    // Collapse duplicate slashes
-    std::string clean;
-    clean.reserve(p.size());
-    bool prev_slash = false;
-    for (char c : p) {
-        if (c == '/') {
-            if (!prev_slash) clean.push_back(c);
-            prev_slash = true;
-        } else {
-            clean.push_back(c);
-            prev_slash = false;
-        }
-    }
-    while (clean.size() > 1 && clean.back() == '/') {
-        clean.pop_back();
-    }
-    if (clean != "/sdcard" && !clean.starts_with("/sdcard/")) {
-        return false;
-    }
-    // Reject any "." or ".." path segment
-    size_t pos = 0;
-    while (pos < clean.size()) {
-        size_t next = clean.find('/', pos);
-        if (next == std::string::npos) next = clean.size();
-        const std::string seg = clean.substr(pos, next - pos);
-        if (seg == "." || seg == "..") {
-            return false;
-        }
-        pos = next + 1;
-    }
-    out = std::move(clean);
-    return true;
-}
+using storage::normalize_user_sd_path;
 
 bool is_valid_filename(const std::string &name)
 {
     if (name.empty() || name.size() > 96 || name[0] == '.') {
         return false;
     }
-    if (name == "." || name == "..") {
-        return false;
-    }
+    std::string path;
+    if (!normalize_user_sd_path("/sdcard/" + name, path)) return false;
     for (unsigned char c : name) {
         if (c < 0x20 || c == '/' || c == '\\' || c == ':' || c == '*' ||
             c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c == 0x7F) {
@@ -291,9 +292,75 @@ int next_photo_index_in(const std::string &dir_path)
 
 esp_err_t handle_index(httpd_req_t *req)
 {
+    if (!valid_host(req)) return send_error_json(req, "403 Forbidden", "Use the watch IP address");
+    static constexpr const char *pair_page = R"html(<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>喵伴局域网管理</title>
+<style>body{font:16px system-ui;background:#14151a;color:#eee;margin:10vh auto;padding:24px;max-width:380px}
+input,button{font:inherit;padding:.6em;margin:.3em .3em .3em 0;border-radius:8px;border:1px solid #777}
+input{width:7em}button{background:#92e7cb;color:#14231d}</style>
+<h1>局域网管理</h1><p>打开手表的「设置 → LAN」，输入手表显示的六位配对码。</p>
+<form><input name="code" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code" required aria-label="配对码">
+<button>连接</button><p role="status"></p></form>
+<script>const f=document.querySelector('form'),st=f.querySelector('[role=status]');
+f.onsubmit=async e=>{e.preventDefault();try{const r=await fetch('/api/local/session',{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify({code:f.elements.code.value})});
+if(r.ok){location.reload();return}st.textContent='配对失败，请在手表重新获取配对码。'}
+catch{st.textContent='连接中断，请重试。'}};</script></html>)html";
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, kWebConsoleHtml, HTTPD_RESP_USE_STRLEN);
+    const bool authorized = session_matches(header(req, "Cookie", 512));
+    return httpd_resp_send(req, authorized ? kWebConsoleHtml : pair_page, HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t handle_pair(httpd_req_t *req)
+{
+    if (!valid_host(req) || !same_origin(req)) {
+        return send_error_json(req, "403 Forbidden", "Invalid origin");
+    }
+    cJSON *body = nullptr;
+    std::string error;
+    if (!read_json_body(req, &body, error)) return send_error_json(req, "400 Bad Request", error);
+    const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "code"));
+    const std::string code = value ? value : "";
+    cJSON_Delete(body);
+
+    std::string cookie;
+    {
+        std::unique_lock<std::mutex> lock(s_lan_mu);
+        const int64_t now = esp_timer_get_time();
+        if (s_pair_code.empty() || now >= s_pair_expires_us || s_pair_attempts >= 5 || code != s_pair_code) {
+            if (++s_pair_attempts >= 5) s_pair_code.clear();
+            lock.unlock();
+            return send_error_json(req, "401 Unauthorized", "Pairing code expired or invalid");
+        }
+        s_pair_code.clear();
+        uint8_t nonce[16]{};
+        esp_fill_random(nonce, sizeof(nonce));
+        char token[33]{};
+        for (size_t i = 0; i < sizeof(nonce); ++i) {
+            snprintf(token + i * 2, 3, "%02x", static_cast<unsigned>(nonce[i]));
+        }
+        s_session_token = token;
+        s_session_expires_us = now + static_cast<int64_t>(kSessionSeconds) * 1000000;
+        cookie = "vocat_lan=" + s_session_token + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" +
+                 std::to_string(kSessionSeconds);
+    }
+    httpd_resp_set_hdr(req, "Set-Cookie", cookie.c_str());
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    return send_json(req, result);
+}
+
+esp_err_t require_session(httpd_req_t *req)
+{
+    if (!valid_host(req) || (req->method == HTTP_POST && !same_origin(req))) {
+        return send_error_json(req, "403 Forbidden", "Invalid origin");
+    }
+    if (!session_matches(header(req, "Cookie", 512))) {
+        return send_error_json(req, "401 Unauthorized", "Pairing required");
+    }
+    const auto *route = static_cast<const httpd_uri_t *>(req->user_ctx);
+    return route->handler(req);
 }
 
 esp_err_t handle_status(httpd_req_t *req)
@@ -446,13 +513,13 @@ esp_err_t handle_post_config(httpd_req_t *req)
     });
     cJSON_Delete(body);
 
-    if (abort_stream) {
+    if (saved && abort_stream) {
         s_stream_abort.store(true, std::memory_order_release);
     }
-    if (theme_changed) {
+    if (saved && theme_changed) {
         watch_ui::set_theme(new_theme, false);
     }
-    if (caiyun_updated) {
+    if (saved && caiyun_updated) {
         watch_weather::WeatherService::get_instance().request_refresh(true);
     }
 
@@ -1085,7 +1152,7 @@ esp_err_t handle_files_list(httpd_req_t *req)
     if (raw_dir.empty()) raw_dir = "/sdcard";
 
     std::string dir_path;
-    if (!normalize_sd_path(raw_dir, dir_path)) {
+    if (!normalize_user_sd_path(raw_dir, dir_path)) {
         return send_error_json(req, "400 Bad Request", "非法路径，仅允许访问 /sdcard");
     }
 
@@ -1144,7 +1211,7 @@ esp_err_t handle_files_raw(httpd_req_t *req)
         return send_error_json(req, "400 Bad Request", "Missing path");
     }
     std::string path;
-    if (!normalize_sd_path(raw_path, path)) {
+    if (!normalize_user_sd_path(raw_path, path)) {
         return send_error_json(req, "400 Bad Request", "非法路径");
     }
 
@@ -1217,7 +1284,7 @@ esp_err_t handle_files_raw(httpd_req_t *req)
         remaining -= rd;
     }
     if (ret == ESP_OK) {
-        ret = httpd_resp_send_chunk(req, nullptr, 0);
+        ret = remaining == 0 && !ferror(f) ? httpd_resp_send_chunk(req, nullptr, 0) : ESP_FAIL;
     }
 
     heap_caps_free(buf);
@@ -1235,7 +1302,7 @@ esp_err_t handle_files_upload(httpd_req_t *req)
         return send_error_json(req, "400 Bad Request", "Missing dir or name");
     }
     std::string dir_path;
-    if (!normalize_sd_path(raw_dir, dir_path) || !is_valid_filename(name)) {
+    if (!normalize_user_sd_path(raw_dir, dir_path) || !is_valid_filename(name)) {
         return send_error_json(req, "400 Bad Request", "非法目录或文件名");
     }
     if (req->content_len <= 0) {
@@ -1249,7 +1316,11 @@ esp_err_t handle_files_upload(httpd_req_t *req)
 
     mkdir(dir_path.c_str(), 0777);
     const std::string target = dir_path + "/" + name;
-    const std::string part = target + ".upload.part";
+    struct stat existing{};
+    if (stat(target.c_str(), &existing) == 0) {
+        return send_error_json(req, "409 Conflict", "目标文件已存在");
+    }
+    const std::string part = dir_path + "/." + name + ".upload.part";
 
     FILE *f = fopen(part.c_str(), "wb");
     if (!f) {
@@ -1268,12 +1339,9 @@ esp_err_t handle_files_upload(httpd_req_t *req)
     while (remaining > 0) {
         const size_t want = std::min(remaining, kChunkBytes);
         const int r = httpd_req_recv(req, reinterpret_cast<char *>(buf), want);
-        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
-        }
         if (r <= 0) {
             ok = false;
-            err = "客户端连接中断";
+            err = r == HTTPD_SOCK_ERR_TIMEOUT ? "上传接收超时" : "客户端连接中断";
             break;
         }
         if (fwrite(buf, 1, static_cast<size_t>(r), f) != static_cast<size_t>(r)) {
@@ -1291,10 +1359,13 @@ esp_err_t handle_files_upload(httpd_req_t *req)
         return send_error_json(req, "500 Internal Server Error", err.empty() ? "文件关闭刷盘失败" : err);
     }
 
-    unlink(target.c_str());
-    if (rename(part.c_str(), target.c_str()) != 0) {
+    const auto commit = storage::publish_new_file(part, target);
+    if (commit != storage::PublishResult::Saved) {
         unlink(part.c_str());
-        return send_error_json(req, "500 Internal Server Error", "原子重命名失败");
+        if (commit == storage::PublishResult::Exists) {
+            return send_error_json(req, "409 Conflict", "目标文件已存在");
+        }
+        return send_error_json(req, "500 Internal Server Error", "文件保存失败");
     }
 
     // Auto-refresh watch MusicSession library if an audio file was uploaded
@@ -1327,7 +1398,7 @@ esp_err_t handle_files_mkdir(httpd_req_t *req)
     cJSON_Delete(body);
 
     std::string dir_path;
-    if (!normalize_sd_path(raw_dir, dir_path) || !is_valid_filename(name)) {
+    if (!normalize_user_sd_path(raw_dir, dir_path) || !is_valid_filename(name)) {
         return send_error_json(req, "400 Bad Request", "非法目录名");
     }
     const std::string full = dir_path + "/" + name;
@@ -1355,7 +1426,7 @@ esp_err_t handle_files_delete(httpd_req_t *req)
     cJSON_Delete(body);
 
     std::string path;
-    if (!normalize_sd_path(raw_path, path)) {
+    if (!normalize_user_sd_path(raw_path, path)) {
         return send_error_json(req, "400 Bad Request", "非法路径");
     }
     if (is_protected_sd_dir(path)) {
@@ -1395,6 +1466,10 @@ esp_err_t handle_files_delete(httpd_req_t *req)
 
 esp_err_t handle_mjpeg_stream(httpd_req_t *req)
 {
+    const auto cookie = header(req, "Cookie", 512);
+    if (!valid_host(req, true) || !session_matches(cookie)) {
+        return send_error_json(req, "401 Unauthorized", "Pairing required");
+    }
     if (!watch_config::get().web_stream_enabled) {
         httpd_resp_set_status(req, "403 Forbidden");
         httpd_resp_sendstr(req, "Camera LAN sharing disabled");
@@ -1436,7 +1511,6 @@ esp_err_t handle_mjpeg_stream(httpd_req_t *req)
     static constexpr const char kStreamRespHdr[] =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: multipart/x-mixed-replace;boundary=frame\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n\r\n";
 
@@ -1464,7 +1538,7 @@ esp_err_t handle_mjpeg_stream(httpd_req_t *req)
     int64_t fps_win_us = esp_timer_get_time();
     int fps_frames = 0;
 
-    while (!s_stream_abort.load(std::memory_order_acquire)) {
+    while (!s_stream_abort.load(std::memory_order_acquire) && session_matches(cookie)) {
         const auto cfg = watch_config::get();
         if (!cfg.web_stream_enabled) {
             break;
@@ -1582,7 +1656,8 @@ bool WebConsole::start()
             return false;
         }
 
-        const httpd_uri_t uris[] = {
+        static const httpd_uri_t uris[] = {
+            {"/api/local/session",   HTTP_POST, handle_pair,            nullptr},
             {"/",                    HTTP_GET,  handle_index,           nullptr},
             {"/api/status",          HTTP_GET,  handle_status,          nullptr},
             {"/api/config",          HTTP_GET,  handle_get_config,      nullptr},
@@ -1609,7 +1684,17 @@ bool WebConsole::start()
             {"/api/diag/bmi270",     HTTP_GET,  handle_diag_bmi270,     nullptr},
         };
         for (const auto &u : uris) {
-            httpd_register_uri_handler(s_ctrl_srv, &u);
+            httpd_uri_t route = u;
+            if (u.handler != handle_index && u.handler != handle_pair) {
+                route.handler = require_session;
+                route.user_ctx = const_cast<httpd_uri_t *>(&u);
+            }
+            if (httpd_register_uri_handler(s_ctrl_srv, &route) != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to register %s", u.uri);
+                httpd_stop(s_ctrl_srv);
+                s_ctrl_srv = nullptr;
+                return false;
+            }
         }
     }
 
@@ -1644,8 +1729,24 @@ bool WebConsole::start()
     return true;
 }
 
+std::string WebConsole::begin_pairing()
+{
+    std::lock_guard<std::mutex> lock(s_lan_mu);
+    char code[7]{};
+    snprintf(code, sizeof(code), "%06u", static_cast<unsigned>(esp_random() % 1000000));
+    s_pair_code = code;
+    s_pair_attempts = 0;
+    s_pair_expires_us = esp_timer_get_time() + 120000000;
+    return s_pair_code;
+}
+
 void WebConsole::stop()
 {
+    {
+        std::lock_guard<std::mutex> lock(s_lan_mu);
+        s_pair_code.clear();
+        s_session_token.clear();
+    }
     s_stream_abort.store(true, std::memory_order_release);
     for (int i = 0; i < 20 && s_stream_active.load(std::memory_order_acquire); ++i) {
         vTaskDelay(pdMS_TO_TICKS(25));
@@ -1675,12 +1776,13 @@ bool WebConsole::is_stream_active() const
 
 bool WebConsole::set_stream_enabled(bool enabled)
 {
-    if (!enabled) {
-        s_stream_abort.store(true, std::memory_order_release);
-    }
-    return watch_config::update_and_save([enabled](watch_config::Config &c) {
+    const bool saved = watch_config::update_and_save([enabled](watch_config::Config &c) {
         c.web_stream_enabled = enabled;
     });
+    if (saved && !enabled) {
+        s_stream_abort.store(true, std::memory_order_release);
+    }
+    return saved;
 }
 
 bool WebConsole::is_stream_enabled() const

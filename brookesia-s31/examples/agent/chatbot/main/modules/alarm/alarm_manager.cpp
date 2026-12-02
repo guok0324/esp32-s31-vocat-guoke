@@ -192,7 +192,7 @@ void AlarmManager::load_from_nvs()
     }
 }
 
-void AlarmManager::save_to_nvs_locked()
+bool AlarmManager::save_to_nvs_locked()
 {
     PackedBlob blob{};
     blob.magic = kBlobMagic;
@@ -208,8 +208,7 @@ void AlarmManager::save_to_nvs_locked()
         std::snprintf(p.label, sizeof(p.label), "%s", a.label.c_str());
     }
 
-    /* Persist asynchronously on backend worker or synchronously on internal stack. */
-    watch_config::run_on_internal_stack([blob]() -> bool {
+    return watch_config::run_on_internal_stack([blob]() -> bool {
         nvs_handle_t h = 0;
         if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) {
             return false;
@@ -242,8 +241,12 @@ uint8_t AlarmManager::upsert_alarm(AlarmItem item)
     if (item.id != 0) {
         for (auto &existing : s_alarms) {
             if (existing.id == item.id) {
+                const auto previous = existing;
                 existing = item;
-                save_to_nvs_locked();
+                if (!save_to_nvs_locked()) {
+                    existing = previous;
+                    return 0;
+                }
                 return existing.id;
             }
         }
@@ -264,11 +267,15 @@ uint8_t AlarmManager::upsert_alarm(AlarmItem item)
         ++next_id;
     }
     item.id = next_id;
+    const auto previous = s_alarms;
     s_alarms.push_back(item);
     std::sort(s_alarms.begin(), s_alarms.end(), [](const AlarmItem &x, const AlarmItem &y) {
         return (x.hour * 60 + x.minute) < (y.hour * 60 + y.minute);
     });
-    save_to_nvs_locked();
+    if (!save_to_nvs_locked()) {
+        s_alarms = previous;
+        return 0;
+    }
     return item.id;
 }
 
@@ -278,8 +285,12 @@ bool AlarmManager::set_enabled(uint8_t id, bool enabled)
     for (auto &a : s_alarms) {
         if (a.id == id) {
             if (a.enabled != enabled) {
+                const bool previous = a.enabled;
                 a.enabled = enabled;
-                save_to_nvs_locked();
+                if (!save_to_nvs_locked()) {
+                    a.enabled = previous;
+                    return false;
+                }
             }
             return true;
         }
@@ -290,6 +301,7 @@ bool AlarmManager::set_enabled(uint8_t id, bool enabled)
 bool AlarmManager::remove_alarm(uint8_t id)
 {
     std::lock_guard<std::mutex> lock(s_mu);
+    const auto previous = s_alarms;
     const auto it = std::remove_if(s_alarms.begin(), s_alarms.end(), [id](const AlarmItem &a) {
         return a.id == id;
     });
@@ -297,7 +309,10 @@ bool AlarmManager::remove_alarm(uint8_t id)
         return false;
     }
     s_alarms.erase(it, s_alarms.end());
-    save_to_nvs_locked();
+    if (!save_to_nvs_locked()) {
+        s_alarms = previous;
+        return false;
+    }
     return true;
 }
 

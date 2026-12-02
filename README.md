@@ -5,7 +5,7 @@
 **基于 ESP32-S31 的 1.85 寸 360×360 圆屏 AI 桌面萌宠伙伴开源固件与云端协同平台**
 
 [![Chip](https://img.shields.io/badge/Chip-ESP32--S31-E7352C?style=flat-square&logo=espressif&logoColor=white)](https://www.espressif.com/)
-[![Version](https://img.shields.io/badge/Watch%20OS-v4.0.3-0071E3?style=flat-square)](https://vocat.yqreal.top)
+[![Version](https://img.shields.io/badge/Watch%20OS-v4.0.4-0071E3?style=flat-square)](https://vocat.yqreal.top)
 [![Display](https://img.shields.io/badge/Display-360%C3%97360%20Round%20Touch-21C65A?style=flat-square)](#-硬件规格与分区布局)
 [![Cloud](https://img.shields.io/badge/Cloud%20Console-vocat.yqreal.top-0D9488?style=flat-square)](https://vocat.yqreal.top)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-FF5500?style=flat-square)](LICENSE)
@@ -32,7 +32,7 @@
 
 ---
 
-## 🚀 核心功能亮点（v4.0.3 · Orbital Kinetic）
+## 🚀 核心功能亮点（v4.0.4 · Orbital Kinetic）
 
 - **全局星环光轨与圆屏安全无穿模美学**：全面去除空心描边方框，全套界面采用严格契合 360×360 圆屏安全弦宽的高对比无边框实心卡片、对称直立 Wi-Fi 图标、可滚动控制中心（等宽亮度/音量双滑条 + 云端提醒卡片）与旋转外圈星环光轨。
 - **零花屏定制开机动画**：上电先向屏幕刷入纯黑画面再开启背光（Recovery OTA 升级器同样全程熄屏静默刷新），彻底告别启动花屏，随后流畅呈现双轨旋转光环、实心猫耳徽章与 **`ESP32-S31 喵伴 / by guok0324`** 品牌动画。
@@ -105,8 +105,10 @@
 
 | 使用场景 | 推荐入口 | 主要能力 |
 | :--- | :--- | :--- |
-| **跨网远程管理** | **[https://vocat.yqreal.top/console](https://vocat.yqreal.top/console)** | 实时状态查看、主题热切换、离线暂存天气/音乐 Key、增删城市、音乐/闹钟控制、**云端通知自动弹窗与历史记录**、**18 FPS 缩放远程视频监控**、低带宽云端相册与 SD 文件管理、无线 OTA 与 Chrome USB 一键刷机 |
+| **跨网远程管理** | **[远程控制台](https://vocat.yqreal.top/console)** | 实时状态查看、主题切换、天气与音乐配置、城市和闹钟管理、云端通知、远程视频、相册、文件管理和无线 OTA |
 | **局域网高速管理** | `http://<手表局域网IP>` | 高帧率局域网相机预览、照片与录像相册原图下载、MicroSD 卡文件上传/整理 |
+
+v4.0.4 固件的局域网控制台使用手表配对。进入手表「设置 → LAN」，在同一局域网的浏览器打开屏幕显示的地址，并输入六位一次性配对码。局域网入口使用 HTTP，请在可信网络内使用。上传遇到同名文件时，请先为新文件改名。
 
 ### 📹 云端远程实时视频监控（仅设备主人可用）
 - 在云端控制台选中你已绑定的手表，切换到「**实时监控**」标签页，选择流畅度（省流 5 FPS / 均衡 10 FPS / 流畅 15 FPS / 极速 18 FPS），支持 **`1× / 1.5× / 2×`** 画面缩放、全屏放大看护与一键抓拍保存。
@@ -139,7 +141,7 @@
 2. **无线 OTA 必须插入 MicroSD 卡**：
    - 因为 16 MB Flash 采用 `ota_0 (11 MB) + factory Recovery (1.25 MB)` 架构以最大化主程序空间，OTA 下载包暂存于 MicroSD 卡 `/sdcard/.ota/update.bin`。未插卡时手表与云端都会拦截提示，请插卡重试或登录控制台通过 USB 刷写 `app.bin`。
 3. **升级期间请保持供电**：
-   - Recovery 刷写阶段（约 15–25 秒）屏幕保持熄灭以防花屏，此时请勿拔电；即使意外断电，下一次上电 `OtaLoader` 仍会自动从 SD 卡恢复刷写，不会变砖。
+   - Recovery 刷写期间屏幕保持熄灭。若意外断电，保持 SD 卡插入并重新上电，Recovery 会重新校验暂存包。如果 SD 卡或 Flash 持续报错，排除故障后再重启。
 4. **天气显示“未配置 Key”或无法在线搜歌**：
    - 请确认已在控制台正确填入并保存了**彩云天气 API Token**（`platform.caiyunapp.com`）或**在线音乐 API Key**（`https://jkapi.com`），并确保手表已连上可访问外网的 Wi-Fi。
 5. **忘记设备号或想换绑其他账号**：
@@ -205,28 +207,35 @@ esp32-s31-vocat-guoke/
 > **关于动态表情资产与第三方组件**：底层 `esp_emote_expression` 表情动画引擎、`360_360` 表情资产包、`lvgl 9.5`、`esp-sr`（WakeNet9）等托管组件均会在 `idf.py build` 时由 ESP-IDF Component Manager 自动拉取并打包生成 `anim_icon.bin`。
 
 ### 编译命令
+
+使用支持 `esp32s31` 的 ESP-IDF 6.1 预览版。已验证的 SDK 基线为 `fff9895c82d7`，并应用了 [S31 SDK 补丁](patches/esp-idf-s31.patch)。在 SDK 目录中用 `git apply --check` 核对补丁后应用，再激活开发环境。工程已包含 VoCat 的目标配置。
+
 ```bash
-# 1. 克隆仓库（需 ESP-IDF v6.x 且支持 esp32s31）
 git clone https://github.com/guok0324/esp32-s31-vocat-guoke.git
 cd esp32-s31-vocat-guoke
 
-# 2. 首次拉取组件并按需应用 patches/ 目录下对应补丁
-cd brookesia-s31/examples/agent/chatbot
-idf.py set-target esp32s31
-idf.py reconfigure
+# 解析依赖后按顺序应用补丁，音频跳转补丁是主固件构建所需的。
+(
+    set -e
+    project=brookesia-s31/examples/agent/chatbot
+    (cd "$project" && idf.py --preview reconfigure)
+    for patch in managed-s31 esp-codec-audio-fixes esp8389-vocat-clock http-prebuffer \
+        av-processor-feeder-48k av-processor-seek asp-file-prefetch; do
+        file="patches/$patch.patch"
+        if git apply --reverse --check --ignore-space-change --directory="$project" "$file" 2>/dev/null; then
+            continue
+        fi
+        git apply --ignore-space-change --directory="$project" "$file"
+    done
+    (cd "$project" && idf.py --preview build)
+    (cd brookesia-s31/examples/agent/ota_loader && idf.py --preview build)
+    python tools/build_release_bins.py 4.0.4
+)
 
-# 3. 编译主程序与 Recovery OTA 升级器
-idf.py build
-cd ../ota_loader && idf.py build
-
-# 4. 打包 app.bin 与完整出厂合并包 full.bin
-cd ../../../..
-python tools/build_release_bins.py 4.0.0
-
-# 5. 使用 esptool 烧录完整出厂包（全新主板）或仅更新主程序（保留 NVS 配置）
-esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash --compress 0x0 release/vocat-s31-v4.0.0-full.bin
+# 首次刷机使用全量包，换成实际的串口号。
+esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash --compress 0x0 release/vocat-s31-v4.0.4-full.bin
 # 仅更新主程序：
-# esptool --chip esp32s31 -p COM20 -b 460800 write-flash 0x70000 release/vocat-s31-v4.0.0-app.bin
+# esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash 0x70000 release/vocat-s31-v4.0.4-app.bin
 ```
 
 ---

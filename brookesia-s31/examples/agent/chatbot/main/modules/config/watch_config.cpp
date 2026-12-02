@@ -28,6 +28,7 @@ constexpr const char *kNvsNamespace = "watch_cfg";
 
 std::mutex s_mu;
 Config s_cfg;
+std::mutex s_write_mu;
 bool s_loaded = false;
 
 std::string trim_copy(const std::string &in)
@@ -116,6 +117,7 @@ bool write_to_nvs_on_internal_stack(const Config &snapshot)
     check_set("cld_sec", nvs_set_str(h, "cld_sec", snapshot.cloud_secret.c_str()));
     check_set("ota_ch", nvs_set_str(h, "ota_ch", snapshot.ota_channel.c_str()));
     check_set("cld_gde", nvs_set_u8(h, "cld_gde", snapshot.cloud_guide_seen ? 1 : 0));
+    check_set("cfg_rev", nvs_set_u32(h, "cfg_rev", snapshot.revision));
     if (ok) {
         err = nvs_commit(h);
         if (err != ESP_OK) {
@@ -146,6 +148,7 @@ struct NvsJob {
 
 QueueHandle_t s_nvs_queue = nullptr;
 TaskHandle_t s_nvs_task = nullptr;
+std::mutex s_nvs_worker_mu;
 
 void nvs_worker_loop(void *)
 {
@@ -158,9 +161,10 @@ void nvs_worker_loop(void *)
     }
 }
 
-void ensure_nvs_worker()
+bool ensure_nvs_worker()
 {
-    if (s_nvs_queue != nullptr && s_nvs_task != nullptr) return;
+    std::lock_guard<std::mutex> lock(s_nvs_worker_mu);
+    if (s_nvs_task != nullptr) return true;
     if (s_nvs_queue == nullptr) {
         s_nvs_queue = xQueueCreate(4, sizeof(NvsJob *));
     }
@@ -173,6 +177,7 @@ void ensure_nvs_worker()
             s_nvs_task = nullptr;
         }
     }
+    return s_nvs_task != nullptr;
 }
 
 bool run_on_internal_stack_impl(const std::function<bool()> &fn)
@@ -182,18 +187,16 @@ bool run_on_internal_stack_impl(const std::function<bool()> &fn)
         return fn();
     }
 
-    ensure_nvs_worker();
-    if (s_nvs_queue != nullptr && s_nvs_task != nullptr) {
+    if (ensure_nvs_worker()) {
         StaticSemaphore_t sem_buf{};
         NvsJob job{};
         job.fn = &fn;
         job.done = xSemaphoreCreateBinaryStatic(&sem_buf);
         NvsJob *ptr = &job;
         if (xQueueSend(s_nvs_queue, &ptr, pdMS_TO_TICKS(3000)) == pdTRUE) {
-            if (xSemaphoreTake(job.done, pdMS_TO_TICKS(5000)) == pdTRUE) {
-                return job.ok;
-            }
-            ESP_LOGW(TAG, "Timed out waiting for persistent nvs_io worker");
+            // The worker borrows this job and the caller's captures until it signals completion.
+            xSemaphoreTake(job.done, portMAX_DELAY);
+            return job.ok;
         }
         return false;
     }
@@ -227,7 +230,8 @@ bool run_on_internal_stack_impl(const std::function<bool()> &fn)
         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     bool ok = false;
     if (created == pdPASS) {
-        if (xSemaphoreTake(job->done, pdMS_TO_TICKS(4000)) == pdTRUE) ok = job->ok;
+        xSemaphoreTake(job->done, portMAX_DELAY);
+        ok = job->ok;
     } else {
         delete arg_holder;
         ESP_LOGE(TAG, "Failed to allocate internal-SRAM stack for nvs_io");
@@ -270,6 +274,7 @@ void init()
             if (nvs_get_u8(h, "cam_fs", &uv) == ESP_OK) loaded.cam_fullscreen = (uv != 0);
             if (nvs_get_u8(h, "web_cam", &uv) == ESP_OK) loaded.web_stream_enabled = (uv != 0);
             if (nvs_get_u8(h, "cld_gde", &uv) == ESP_OK) loaded.cloud_guide_seen = (uv != 0);
+            nvs_get_u32(h, "cfg_rev", &loaded.revision);
             nvs_close(h);
         }
         return true;
@@ -365,19 +370,29 @@ bool has_custom_caiyun_token()
 
 bool update_and_save(const std::function<void(Config &)> &mutator)
 {
-    Config snapshot;
+    return update_and_save_at_revision(mutator, std::nullopt) == SaveResult::Saved;
+}
+
+SaveResult update_and_save_at_revision(const std::function<void(Config &)> &mutator,
+                                       std::optional<uint32_t> expected_revision)
+{
+    std::lock_guard<std::mutex> write_lock(s_write_mu);
+    Config candidate = get();
+    if (expected_revision && *expected_revision != candidate.revision) {
+        return SaveResult::Conflict;
+    }
+    if (mutator) mutator(candidate);
+    sanitize(candidate);
+    ++candidate.revision;
+    if (!run_on_internal_stack([&candidate]() { return write_to_nvs_on_internal_stack(candidate); })) {
+        return SaveResult::Failed;
+    }
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        if (mutator) {
-            mutator(s_cfg);
-        }
-        sanitize(s_cfg);
-        snapshot = s_cfg;
+        s_cfg = candidate;
     }
-    apply_live_settings(snapshot);
-    return run_on_internal_stack([&snapshot]() -> bool {
-        return write_to_nvs_on_internal_stack(snapshot);
-    });
+    apply_live_settings(candidate);
+    return SaveResult::Saved;
 }
 
 } // namespace watch_config

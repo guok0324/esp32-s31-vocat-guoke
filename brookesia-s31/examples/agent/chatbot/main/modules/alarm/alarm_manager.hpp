@@ -75,7 +75,7 @@ public:
 private:
     AlarmManager() = default;
     void load_from_nvs();
-    void save_to_nvs_locked();
+    bool save_to_nvs_locked();
     void check_tick();
     void trigger_alarm_ring(const AlarmItem &item);
     void show_ring_overlay(const AlarmItem &item);

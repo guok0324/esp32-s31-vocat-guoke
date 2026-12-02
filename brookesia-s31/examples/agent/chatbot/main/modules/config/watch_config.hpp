@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace watch_config {
@@ -19,6 +21,7 @@ struct Config {
     std::string cloud_secret;       // 32-hex NVS auth secret for vocat.yqreal.top
     std::string ota_channel = "stable"; // "stable" or "beta"
     bool cloud_guide_seen = false;  // First-boot optional cloud bind wizard dismissed/done
+    uint32_t revision = 0;
 };
 
 /** Hardware Device ID burned in ESP32-S31 eFuse MAC (e.g. "VC-XXXX-XXXX-XXXX"). */
@@ -53,6 +56,9 @@ bool has_custom_caiyun_token();
  *        (safe to invoke from PSRAM-stack HTTP tasks!).
  */
 bool update_and_save(const std::function<void(Config &)> &mutator);
+enum class SaveResult { Saved, Conflict, Failed };
+SaveResult update_and_save_at_revision(const std::function<void(Config &)> &mutator,
+                                       std::optional<uint32_t> expected_revision);
 
 /** Run a flash/NVS closure on an internal-SRAM stack (safe to call from PSRAM-stack tasks). */
 bool run_on_internal_stack(const std::function<bool()> &fn);

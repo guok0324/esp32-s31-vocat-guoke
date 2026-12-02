@@ -588,6 +588,7 @@ function toast(msg){
 }
 async function api(url,opt){
   const r=await fetch(url,opt);
+  if(r.status===401){location.reload();throw new Error('局域网会话已过期');}
   const txt=await r.text();
   let j=null; try{j=JSON.parse(txt);}catch{}
   if(!r.ok) throw new Error((j&&j.error)||txt||('HTTP '+r.status));

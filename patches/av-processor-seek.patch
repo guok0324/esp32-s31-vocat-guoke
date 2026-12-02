@@ -21,21 +21,7 @@ diff --git a/managed_components/jason-mao__av_processor/include/audio_processor.
 diff --git a/managed_components/jason-mao__av_processor/src/audio_processor.c b/managed_components/jason-mao__av_processor/src/audio_processor.c
 --- a/managed_components/jason-mao__av_processor/src/audio_processor.c
 +++ b/managed_components/jason-mao__av_processor/src/audio_processor.c
-@@ -171,6 +171,13 @@
- 
- static audio_manager_t  audio_manager;
- 
-+typedef struct {
-+    esp_gmf_pool_handle_t      pool;
-+    esp_gmf_pipeline_handle_t  pipe;
-+    esp_asp_state_t            state;
-+    void                      *work_task;
-+} audio_simple_player_introspect_t;
-+
- static const av_processor_audio_info_t *audio_get_rec_io_info(void)
- {
-     return &audio_manager.config.rec_io.audio_info;
-@@ -2082,6 +2089,65 @@
+@@ -2082,6 +2082,65 @@
      return ESP_OK;
  }
  

@@ -38,6 +38,8 @@ struct CloudSnapshot {
     bool ota_ready_to_install = false;
 };
 
+enum class OtaStartResult { Accepted, Busy, Failed };
+
 class CloudClient {
 public:
     static CloudClient &get_instance();
@@ -61,7 +63,7 @@ public:
     void check_ota_async();
 
     /** Download & stage latest (or specified) OTA firmware to /sdcard/.ota/update.bin (continues in background). */
-    void start_ota_async(const std::string &version = "", const std::string &url = "",
+    OtaStartResult start_ota_async(const std::string &version = "", const std::string &url = "",
                          const std::string &sha256 = "", size_t expected_size = 0,
                          bool auto_reboot = false);
 

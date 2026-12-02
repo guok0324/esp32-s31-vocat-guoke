@@ -60,6 +60,7 @@ constexpr const char *TAG = "WatchCloud";
 constexpr const char *kOtaDir = "/sdcard/.ota";
 constexpr const char *kOtaBinPath = "/sdcard/.ota/update.bin";
 constexpr const char *kOtaFlagPath = "/sdcard/.ota/pending.flag";
+constexpr const char *kOtaAppliedPath = "/sdcard/.ota/applied.flag";
 
 std::mutex s_mu;
 CloudSnapshot s_snap;
@@ -87,6 +88,7 @@ struct CloudUploadSession {
     std::string name;
     std::string target;
     std::string part;
+    std::string id;
     size_t written = 0;
     size_t expected = 0;
 };
@@ -106,17 +108,14 @@ void abort_cloud_upload()
 
 bool normalize_sd_path(const std::string &raw, std::string &out)
 {
-    std::string p = raw.empty() ? "/sdcard" : raw;
-    if (p.find("..") != std::string::npos) return false;
-    while (p.size() > 1 && p.back() == '/') p.pop_back();
-    if (p != "/sdcard" && p.rfind("/sdcard/", 0) != 0) return false;
-    out = p;
-    return true;
+    return storage::normalize_user_sd_path(raw.empty() ? "/sdcard" : raw, out);
 }
 
 bool is_safe_filename(const std::string &name)
 {
-    if (name.empty() || name.size() > 120 || name == "." || name == "..") return false;
+    if (name.empty() || name.size() > 120) return false;
+    std::string path;
+    if (!storage::normalize_user_sd_path("/sdcard/" + name, path)) return false;
     for (unsigned char c : name) {
         if (c == '/' || c == '\\' || c < 0x20 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
             return false;
@@ -256,7 +255,26 @@ std::string sanitize_watch_text(std::string s)
 
 void cleanup_stale_ota_files()
 {
-    if (!storage::sd_ready()) return;
+    if (s_ota_busy.load() || !storage::sd_ready()) return;
+    FILE *applied = fopen(kOtaAppliedPath, "rb");
+    if (applied) {
+        char digest[65]{};
+        const size_t read = fread(digest, 1, sizeof(digest) - 1, applied);
+        fclose(applied);
+        FILE *flag = fopen(kOtaFlagPath, "rb");
+        if (flag) {
+            char line[96]{};
+            const bool correct_version = fgets(line, sizeof(line), flag) &&
+                                         std::string(line) == "version=" + watch_config::firmware_version() + "\n";
+            const bool matching_digest = read == 64 && fgets(line, sizeof(line), flag) &&
+                                         std::string(line) == "sha256=" + std::string(digest) + "\n";
+            fclose(flag);
+            if (correct_version && matching_digest) {
+                remove(kOtaFlagPath);
+                remove(kOtaAppliedPath);
+            }
+        }
+    }
     struct stat st{};
     /* Only remove leftover update.bin when no valid pending.flag exists */
     if (stat(kOtaFlagPath, &st) != 0) {
@@ -264,6 +282,7 @@ void cleanup_stale_ota_files()
             ESP_LOGI(TAG, "Removing stale OTA package %s", kOtaBinPath);
             remove(kOtaBinPath);
         }
+        remove(kOtaAppliedPath);
         rmdir(kOtaDir);
     }
 }
@@ -297,6 +316,7 @@ cJSON *build_telemetry_json(bool include_details)
     cJSON_AddStringToObject(t, "device_id", dev_id.c_str());
     cJSON_AddStringToObject(t, "fw_version", fw_ver.c_str());
     cJSON_AddNumberToObject(t, "ui_theme", cfg.ui_theme);
+    cJSON_AddNumberToObject(t, "config_revision", cfg.revision);
     cJSON_AddStringToObject(t, "ota_channel", cfg.ota_channel.c_str());
     cJSON_AddNumberToObject(t, "battery_pct", batt.valid ? batt.percent : -1);
     cJSON_AddBoolToObject(t, "charging", batt.valid && batt.charging);
@@ -755,7 +775,8 @@ bool ensure_sd_ready_for_ota()
 
 void report_ota_progress(const char *stage, int pct, const std::string &msg, OtaStage st_enum);
 
-void send_rpc_reply(const std::string &req_id, bool ok, cJSON *data, const std::string &err = "")
+void send_rpc_reply(const std::string &req_id, bool ok, cJSON *data, const std::string &err = "",
+                    const char *code = nullptr)
 {
     cJSON *rep = cJSON_CreateObject();
     cJSON_AddStringToObject(rep, "type", "rpc_reply");
@@ -767,6 +788,7 @@ void send_rpc_reply(const std::string &req_id, bool ok, cJSON *data, const std::
     if (!err.empty()) {
         cJSON_AddStringToObject(rep, "error", err.c_str());
     }
+    if (code) cJSON_AddStringToObject(rep, "code", code);
     enqueue_tx(json_to_string_free(rep));
 }
 
@@ -782,7 +804,16 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     if (cmd == "config_set") {
         int new_theme = -1;
         bool cy_changed = false;
-        const bool saved = watch_config::update_and_save([&](watch_config::Config &c) {
+        std::optional<uint32_t> base_revision;
+        if (const auto *rev = cJSON_GetObjectItemCaseSensitive(params, "base_revision"); cJSON_IsNumber(rev)) {
+            if (rev->valuedouble < 0 || rev->valuedouble > UINT32_MAX ||
+                rev->valuedouble != static_cast<uint32_t>(rev->valuedouble)) {
+                send_rpc_reply(req_id, false, nullptr, "Invalid config revision", "invalid_config");
+                return;
+            }
+            base_revision = static_cast<uint32_t>(rev->valuedouble);
+        }
+        const auto result = watch_config::update_and_save_at_revision([&](watch_config::Config &c) {
             if (!params) return;
             if (cJSON *jt = cJSON_GetObjectItemCaseSensitive(params, "ui_theme"); cJSON_IsNumber(jt)) {
                 c.ui_theme = std::clamp(jt->valueint, 0, 2);
@@ -804,16 +835,22 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             if (cJSON *jo = cJSON_GetObjectItemCaseSensitive(params, "ota_channel"); cJSON_IsString(jo) && jo->valuestring) {
                 c.ota_channel = jo->valuestring;
             }
-        });
-        if (new_theme >= 0) {
-            Display::get_instance().send_display_task([new_theme]() {
-                watch_ui::set_theme_on_lvgl(static_cast<watch_ui::ThemeId>(new_theme));
+        }, base_revision);
+        if (result == watch_config::SaveResult::Conflict) {
+            send_rpc_reply(req_id, false, build_telemetry_json(false), "Config changed on the watch", "config_conflict");
+            return;
+        }
+        const bool saved = result == watch_config::SaveResult::Saved;
+        if (saved && new_theme >= 0) {
+            Display::get_instance().send_display_task([]() {
+                watch_ui::set_theme_on_lvgl(static_cast<watch_ui::ThemeId>(watch_config::get().ui_theme));
             });
         }
-        if (cy_changed) {
+        if (saved && cy_changed) {
             watch_weather::WeatherService::get_instance().request_refresh(true);
         }
-        send_rpc_reply(req_id, saved, build_telemetry_json(false), saved ? "" : "NVS 保存失败");
+        send_rpc_reply(req_id, saved, build_telemetry_json(false), saved ? "" : "NVS 保存失败",
+                       saved ? nullptr : "persist_failed");
         return;
     }
 
@@ -906,8 +943,16 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "sha256"); cJSON_IsString(j) && j->valuestring) sha = j->valuestring;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "size"); cJSON_IsNumber(j) && j->valuedouble > 0) sz = static_cast<size_t>(j->valuedouble);
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "auto_reboot"); cJSON_IsBool(j)) auto_reboot = cJSON_IsTrue(j);
-        CloudClient::get_instance().start_ota_async(ver, url, sha, sz, auto_reboot);
-        send_rpc_reply(req_id, true, nullptr);
+        const auto result = CloudClient::get_instance().start_ota_async(ver, url, sha, sz, auto_reboot);
+        if (result != OtaStartResult::Accepted) {
+            const bool busy = result == OtaStartResult::Busy;
+            send_rpc_reply(req_id, false, nullptr, busy ? "OTA task already active" : "OTA download could not start",
+                           busy ? "ota_busy" : "ota_failed");
+            return;
+        }
+        cJSON *ack = cJSON_CreateObject();
+        cJSON_AddStringToObject(ack, "state", "accepted");
+        send_rpc_reply(req_id, true, ack);
         return;
     }
 
@@ -1182,10 +1227,19 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             send_rpc_reply(req_id, false, nullptr, "无法读取文件");
             return;
         }
-        if (offset > 0) fseek(f, static_cast<long>(offset), SEEK_SET);
+        if (offset > total || (offset && fseek(f, static_cast<long>(offset), SEEK_SET) != 0)) {
+            fclose(f);
+            send_rpc_reply(req_id, false, nullptr, "Invalid file offset");
+            return;
+        }
         std::vector<uint8_t> buf(req_len);
-        const size_t rd = (offset < total) ? fread(buf.data(), 1, req_len, f) : 0;
+        const size_t rd = fread(buf.data(), 1, std::min(req_len, total - offset), f);
+        const bool read_ok = !ferror(f) && (rd > 0 || offset == total);
         fclose(f);
+        if (!read_ok) {
+            send_rpc_reply(req_id, false, nullptr, "SD file read interrupted");
+            return;
+        }
         const std::string b64 = b64_encode_bytes(buf.data(), rd);
         cJSON *d = cJSON_CreateObject();
         cJSON_AddNumberToObject(d, "offset", static_cast<double>(offset));
@@ -1198,7 +1252,10 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     }
 
     if (cmd == "fs_upload_begin") {
-        abort_cloud_upload();
+        if (s_upload.fp) {
+            send_rpc_reply(req_id, false, nullptr, "Upload already active", "upload_busy");
+            return;
+        }
         if (!storage::mount()) {
             send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
             return;
@@ -1208,7 +1265,9 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "dir"); cJSON_IsString(j) && j->valuestring) raw_dir = j->valuestring;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "name"); cJSON_IsString(j) && j->valuestring) name = j->valuestring;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "size"); cJSON_IsNumber(j) && j->valuedouble > 0) total = static_cast<size_t>(j->valuedouble);
-        if (!normalize_sd_path(raw_dir, dir_path) || !is_safe_filename(name)) {
+        const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "id"));
+        if ((id && std::strlen(id) != 32) || total == 0 || total > 16 * 1024 * 1024 ||
+            !normalize_sd_path(raw_dir, dir_path) || !is_safe_filename(name)) {
             send_rpc_reply(req_id, false, nullptr, "非法目录或文件名");
             return;
         }
@@ -1221,7 +1280,14 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         s_upload.dir = dir_path;
         s_upload.name = name;
         s_upload.target = dir_path + "/" + name;
-        s_upload.part = s_upload.target + ".cld.part";
+        struct stat existing{};
+        if (stat(s_upload.target.c_str(), &existing) == 0) {
+            s_upload = {};
+            send_rpc_reply(req_id, false, nullptr, "File already exists", "file_exists");
+            return;
+        }
+        s_upload.id = id ? id : "";
+        s_upload.part = dir_path + "/." + name + ".cld.part";
         s_upload.written = 0;
         s_upload.expected = total;
         s_upload.fp = fopen(s_upload.part.c_str(), "wb");
@@ -1234,8 +1300,18 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         return;
     }
 
+    if (cmd == "fs_upload_abort") {
+        const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "id"));
+        if (id && s_upload.id == id) abort_cloud_upload();
+        send_rpc_reply(req_id, true, nullptr);
+        return;
+    }
+
     if (cmd == "fs_upload_chunk") {
-        if (!s_upload.fp) {
+        const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "id"));
+        const auto *offset = cJSON_GetObjectItemCaseSensitive(params, "offset");
+        if (!s_upload.fp || s_upload.id != (id ? id : "") ||
+            (!s_upload.id.empty() && (!cJSON_IsNumber(offset) || offset->valuedouble != s_upload.written))) {
             send_rpc_reply(req_id, false, nullptr, "没有正在进行的上传任务");
             return;
         }
@@ -1247,7 +1323,8 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             send_rpc_reply(req_id, false, nullptr, "数据解码失败");
             return;
         }
-        if (!chunk.empty() && fwrite(chunk.data(), 1, chunk.size(), s_upload.fp) != chunk.size()) {
+        if (chunk.empty() || chunk.size() > 20480 || chunk.size() > s_upload.expected - s_upload.written ||
+            fwrite(chunk.data(), 1, chunk.size(), s_upload.fp) != chunk.size()) {
             abort_cloud_upload();
             send_rpc_reply(req_id, false, nullptr, "写入 SD 卡失败");
             return;
@@ -1260,8 +1337,14 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     }
 
     if (cmd == "fs_upload_end") {
-        if (!s_upload.fp) {
+        const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(params, "id"));
+        if (!s_upload.fp || s_upload.id != (id ? id : "")) {
             send_rpc_reply(req_id, false, nullptr, "上传会话已失效");
+            return;
+        }
+        if (s_upload.written != s_upload.expected) {
+            abort_cloud_upload();
+            send_rpc_reply(req_id, false, nullptr, "Upload is incomplete");
             return;
         }
         const int rc = fclose(s_upload.fp);
@@ -1271,10 +1354,12 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             send_rpc_reply(req_id, false, nullptr, "文件刷盘失败");
             return;
         }
-        unlink(s_upload.target.c_str());
-        if (rename(s_upload.part.c_str(), s_upload.target.c_str()) != 0) {
+        const auto commit = storage::publish_new_file(s_upload.part, s_upload.target);
+        if (commit != storage::PublishResult::Saved) {
             abort_cloud_upload();
-            send_rpc_reply(req_id, false, nullptr, "文件保存重命名失败");
+            const bool exists = commit == storage::PublishResult::Exists;
+            send_rpc_reply(req_id, false, nullptr, exists ? "File already exists" : "文件保存重命名失败",
+                           exists ? "file_exists" : nullptr);
             return;
         }
         const bool is_audio = has_ext_ci(s_upload.name, ".mp3") || has_ext_ci(s_upload.name, ".wav") ||
@@ -1502,7 +1587,9 @@ void ota_download_worker(void *arg)
             s_snap.ota_ready_to_install = false;
         }
 
-        if (status == 200) {
+        if (status == 200 && target_len == expected_sz) {
+            remove(kOtaAppliedPath);
+            remove(kOtaFlagPath);
             FILE *fp = fopen(kOtaBinPath, "wb");
             if (fp) {
                 constexpr size_t kDlBufSize = 16384;
@@ -1524,6 +1611,7 @@ void ota_download_worker(void *arg)
                         const int n = esp_http_client_read(client, reinterpret_cast<char *>(buf), static_cast<int>(chunk_cap));
                         if (n < 0) { io_err = true; break; }
                         if (n == 0) break;
+                        if (static_cast<size_t>(n) > expected_sz - total_written) { io_err = true; break; }
                         if (fwrite(buf, 1, static_cast<size_t>(n), fp) != static_cast<size_t>(n)) {
                             io_err = true;
                             break;
@@ -1556,19 +1644,18 @@ void ota_download_worker(void *arg)
 
                     uint8_t digest[32] = {};
                     size_t dig_len = 0;
-                    psa_hash_finish(&sha_op, digest, sizeof(digest), &dig_len);
+                    const auto hash_result = psa_hash_finish(&sha_op, digest, sizeof(digest), &dig_len);
                     free(buf);
 
-                    if (!io_err && total_written > 65536) {
+                    if (!io_err && total_written == expected_sz && hash_result == PSA_SUCCESS && dig_len == sizeof(digest)) {
                         char hex[65] = {};
                         for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
                         actual_sha_hex = hex;
                         dl_ok = true;
                     }
                 }
-                fflush(fp);
-                fsync(fileno(fp));
-                fclose(fp);
+                if (fflush(fp) != 0 || fsync(fileno(fp)) != 0) dl_ok = false;
+                if (fclose(fp) != 0) dl_ok = false;
             }
         }
         esp_http_client_close(client);
@@ -1587,7 +1674,7 @@ void ota_download_worker(void *arg)
 
     std::string exp_lower = expected_sha;
     std::transform(exp_lower.begin(), exp_lower.end(), exp_lower.begin(), [](unsigned char c) { return std::tolower(c); });
-    if (!exp_lower.empty() && actual_sha_hex != exp_lower) {
+    if (actual_sha_hex != exp_lower) {
         ESP_LOGE(TAG, "OTA SHA256 mismatch! expected=%s actual=%s", exp_lower.c_str(), actual_sha_hex.c_str());
         remove(kOtaBinPath);
         report_ota_progress("error", 0, "固件校验失败 · 已丢弃", OtaStage::Error);
@@ -1599,10 +1686,10 @@ void ota_download_worker(void *arg)
     bool flag_ok = false;
     FILE *ff = fopen(kOtaFlagPath, "wb");
     if (ff) {
-        fprintf(ff, "version=%s\nsha256=%s\nsize=%u\n", ver.c_str(), actual_sha_hex.c_str(), static_cast<unsigned>(total_written));
-        fflush(ff);
-        fsync(fileno(ff));
-        flag_ok = (fclose(ff) == 0);
+        flag_ok = fprintf(ff, "version=%s\nsha256=%s\nsize=%u\n", ver.c_str(), actual_sha_hex.c_str(),
+                          static_cast<unsigned>(total_written)) > 0 &&
+                  fflush(ff) == 0 && fsync(fileno(ff)) == 0;
+        if (fclose(ff) != 0) flag_ok = false;
     }
     if (!flag_ok) {
         report_ota_progress("error", 0, "写入 SD 升级标记失败", OtaStage::Error);
@@ -1933,6 +2020,7 @@ void handle_server_json(const std::string &raw)
             watch_alarm::AlarmManager::get_instance().push_notification("云端绑定成功", "已绑定账号: " + std::string(owner ? owner : ""), "云端");
         }
     } else if (mtype == "unbound") {
+        abort_cloud_upload();
         stop_cloud_cam_stream();
         {
             std::lock_guard<std::mutex> lock(s_mu);
@@ -2202,17 +2290,17 @@ void CloudClient::check_ota_async()
     }
 }
 
-void CloudClient::start_ota_async(const std::string &version, const std::string &url,
+OtaStartResult CloudClient::start_ota_async(const std::string &version, const std::string &url,
                                   const std::string &sha256, size_t expected_size,
                                   bool auto_reboot)
 {
     if (!ensure_sd_ready_for_ota()) {
         report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录", OtaStage::Error);
-        return;
+        return OtaStartResult::Failed;
     }
-    if (s_ota_busy.exchange(true)) return;
+    if (s_ota_busy.exchange(true)) return OtaStartResult::Busy;
     auto *job = new (std::nothrow) OtaJobArgs();
-    if (!job) { s_ota_busy.store(false); return; }
+    if (!job) { s_ota_busy.store(false); return OtaStartResult::Failed; }
     {
         std::lock_guard<std::mutex> lock(s_mu);
         job->version = version.empty() ? s_snap.latest_version : version;
@@ -2221,17 +2309,19 @@ void CloudClient::start_ota_async(const std::string &version, const std::string 
         job->size = expected_size > 0 ? expected_size : s_ota_size;
         job->auto_reboot = auto_reboot;
     }
-    if (job->url.empty()) {
+    if (!job->url.starts_with("https://") || job->sha256.size() != 64 || !job->size) {
         delete job;
         report_ota_progress("error", 0, "请先点击检查更新获取下载地址", OtaStage::Error);
         s_ota_busy.store(false);
-        return;
+        return OtaStartResult::Failed;
     }
     if (xTaskCreatePinnedToCoreWithCaps(ota_download_worker, "ota_dl", 10 * 1024, job, 4, nullptr, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
         delete job;
         report_ota_progress("error", 0, "启动下载任务失败", OtaStage::Error);
         s_ota_busy.store(false);
+        return OtaStartResult::Failed;
     }
+    return OtaStartResult::Accepted;
 }
 
 bool CloudClient::confirm_and_install_ota()

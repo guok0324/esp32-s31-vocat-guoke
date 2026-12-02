@@ -20,6 +20,8 @@ public:
     /** Enable/disable LAN camera stream (persists to watch_config and aborts active viewer if disabled). */
     bool set_stream_enabled(bool enabled);
     bool is_stream_enabled() const;
+    /** Open a one-use pairing window after a physical action on the watch. */
+    static std::string begin_pairing();
 
     /** Current STA IPv4 string (e.g. "192.168.137.239"), or empty if offline. */
     static std::string current_ip();

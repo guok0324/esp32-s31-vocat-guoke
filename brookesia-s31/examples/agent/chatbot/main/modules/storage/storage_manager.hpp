@@ -27,4 +27,9 @@ const std::string &record_dir();
 size_t free_kb();
 size_t total_kb();
 
+bool normalize_user_sd_path(const std::string &raw, std::string &out);
+
+enum class PublishResult { Saved, Exists, Failed };
+PublishResult publish_new_file(const std::string &temporary, const std::string &target);
+
 } // namespace storage

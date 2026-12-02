@@ -21,6 +21,7 @@
 #include "private/utils.hpp"
 #include "modules/cloud/cloud_client.hpp"
 #include "modules/config/watch_config.hpp"
+#include "modules/web/web_console.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
@@ -574,6 +575,18 @@ void ScreenSettings::build_ui()
             self->show_page(Page::Cloud);
         }
     }, this, &label_cloud_value_);
+    create_separator(card);
+    create_row(card, ICON_WIFI, "LAN", C_BLUE, [](lv_event_t *) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        const auto ip = web::WebConsole::current_ip();
+        auto *box = lv_msgbox_create(nullptr);
+        lv_obj_set_width(box, 240);
+        lv_msgbox_add_title(box, "LAN");
+        const std::string text = ip.empty() ? "Connect WLAN first"
+                                 : "http://" + ip + "\nPIN: " + web::WebConsole::begin_pairing();
+        lv_msgbox_add_text(box, text.c_str());
+        lv_msgbox_add_close_button(box);
+    }, this, nullptr);
 
     create_group_title(list, "媒体");
     card = create_card(list);

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <tuple>
 
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
@@ -237,40 +238,35 @@ void WeatherService::load_nvs()
     s_snap.lat = s_cities[s_active_idx].lat;
 }
 
-void WeatherService::save_nvs()
+bool WeatherService::save_nvs_locked()
 {
-    std::string json_str;
-    int32_t active = 0;
-    {
-        std::lock_guard<std::mutex> lock(s_mu);
-        active = s_active_idx;
-        cJSON *arr = cJSON_CreateArray();
-        for (const auto &c : s_cities) {
-            cJSON *o = cJSON_CreateObject();
-            cJSON_AddStringToObject(o, "n", c.name.c_str());
-            cJSON_AddNumberToObject(o, "lo", c.lon);
-            cJSON_AddNumberToObject(o, "la", c.lat);
-            cJSON_AddItemToArray(arr, o);
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) return false;
+    for (const auto &city : s_cities) {
+        cJSON *entry = cJSON_CreateObject();
+        if (!entry) {
+            cJSON_Delete(arr);
+            return false;
         }
-        char *printed = cJSON_PrintUnformatted(arr);
-        if (printed) {
-            json_str = printed;
-            cJSON_free(printed);
-        }
-        cJSON_Delete(arr);
+        cJSON_AddStringToObject(entry, "n", city.name.c_str());
+        cJSON_AddNumberToObject(entry, "lo", city.lon);
+        cJSON_AddNumberToObject(entry, "la", city.lat);
+        cJSON_AddItemToArray(arr, entry);
     }
-
-    watch_config::run_on_internal_stack([&]() -> bool {
+    char *encoded = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    if (!encoded) return false;
+    const std::string json(encoded);
+    cJSON_free(encoded);
+    const int32_t active = s_active_idx;
+    return watch_config::run_on_internal_stack([&]() -> bool {
         nvs_handle_t h = 0;
         if (nvs_open(kNvsNs, NVS_READWRITE, &h) != ESP_OK) return false;
-        bool ok = true;
-        if (!json_str.empty()) {
-            ok &= (nvs_set_str(h, "cities", json_str.c_str()) == ESP_OK);
-        }
-        ok &= (nvs_set_i32(h, "active", active) == ESP_OK);
-        if (ok) ok = (nvs_commit(h) == ESP_OK);
+        const bool saved = nvs_set_str(h, "cities", json.c_str()) == ESP_OK &&
+                           nvs_set_i32(h, "active", active) == ESP_OK &&
+                           nvs_commit(h) == ESP_OK;
         nvs_close(h);
-        return ok;
+        return saved;
     });
 }
 
@@ -301,6 +297,7 @@ bool WeatherService::select_city(int index, bool auto_refresh)
         if (index < 0 || index >= static_cast<int>(s_cities.size())) {
             return false;
         }
+        const auto previous = std::tuple{s_active_idx, s_snap};
         s_active_idx = index;
         const auto &c = s_cities[s_active_idx];
         s_snap.active_city_index = s_active_idx;
@@ -314,8 +311,11 @@ bool WeatherService::select_city(int index, bool auto_refresh)
             s_snap.skycon = c.cached_skycon;
             s_snap.skycon_cn = skycon_to_cn(c.cached_skycon);
         }
+        if (!save_nvs_locked()) {
+            std::tie(s_active_idx, s_snap) = previous;
+            return false;
+        }
     }
-    save_nvs();
     if (auto_refresh) {
         request_refresh(true);
     }
@@ -330,6 +330,7 @@ bool WeatherService::add_city(const std::string &name, double lon, double lat, b
     int new_idx = -1;
     {
         std::lock_guard<std::mutex> lock(s_mu);
+        const auto previous = std::tuple{s_cities, s_active_idx, s_snap};
         for (size_t i = 0; i < s_cities.size(); ++i) {
             if (s_cities[i].name == name) {
                 s_cities[i].lon = lon;
@@ -355,8 +356,11 @@ bool WeatherService::add_city(const std::string &name, double lon, double lat, b
             s_snap.lon = s_cities[s_active_idx].lon;
             s_snap.lat = s_cities[s_active_idx].lat;
         }
+        if (!save_nvs_locked()) {
+            std::tie(s_cities, s_active_idx, s_snap) = previous;
+            return false;
+        }
     }
-    save_nvs();
     if (select_new) {
         request_refresh(true);
     }
@@ -371,6 +375,7 @@ bool WeatherService::remove_city(int index)
         if (s_cities.size() <= 1 || index < 0 || index >= static_cast<int>(s_cities.size())) {
             return false;
         }
+        const auto previous = std::tuple{s_cities, s_active_idx, s_snap};
         const bool removed_active = (index == s_active_idx);
         s_cities.erase(s_cities.begin() + index);
         if (s_active_idx >= static_cast<int>(s_cities.size())) {
@@ -378,15 +383,18 @@ bool WeatherService::remove_city(int index)
         } else if (index < s_active_idx) {
             s_active_idx--;
         }
+        s_snap.active_city_index = s_active_idx;
         if (removed_active) {
-            s_snap.active_city_index = s_active_idx;
             s_snap.city_name = s_cities[s_active_idx].name;
             s_snap.lon = s_cities[s_active_idx].lon;
             s_snap.lat = s_cities[s_active_idx].lat;
             need_refresh = true;
         }
+        if (!save_nvs_locked()) {
+            std::tie(s_cities, s_active_idx, s_snap) = previous;
+            return false;
+        }
     }
-    save_nvs();
     if (need_refresh) request_refresh(true);
     return true;
 }
