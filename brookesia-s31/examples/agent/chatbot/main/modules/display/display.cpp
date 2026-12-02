@@ -223,9 +223,34 @@ void Display::start_boot_splash()
 
     const auto &th = watch_ui::theme();
 
-    /* 1. Outer precision Orbital Kinetic ring (344x344, R=172 matching Watch OS v4.0) */
+    /* 1. Sculptural concentric solid backdrop disc (replaces thin wireframe rings) */
+    lv_obj_t *glow_disc = lv_obj_create(boot_stage_);
+    lv_obj_remove_style_all(glow_disc);
+    lv_obj_set_size(glow_disc, 268, 268);
+    lv_obj_center(glow_disc);
+    lv_obj_set_style_radius(glow_disc, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(glow_disc, lv_color_hex(0x081728), 0);
+    lv_obj_set_style_bg_opa(glow_disc, LV_OPA_COVER, 0);
+    lv_obj_set_style_transform_pivot_x(glow_disc, 134, 0);
+    lv_obj_set_style_transform_pivot_y(glow_disc, 134, 0);
+    lv_obj_set_style_transform_scale(glow_disc, 24, 0);
+    lv_obj_remove_flag(glow_disc, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_anim_t a_disc;
+    lv_anim_init(&a_disc);
+    lv_anim_set_var(&a_disc, glow_disc);
+    lv_anim_set_exec_cb(&a_disc, [](void *obj, int32_t v) {
+        lv_obj_set_style_transform_scale(static_cast<lv_obj_t *>(obj), v, 0);
+    });
+    lv_anim_set_values(&a_disc, 24, 256);
+    lv_anim_set_delay(&a_disc, 80);
+    lv_anim_set_duration(&a_disc, 560);
+    lv_anim_set_path_cb(&a_disc, lv_anim_path_overshoot);
+    lv_anim_start(&a_disc);
+
+    /* 2. Bold 8px solid bezel energy ring (348x348, R=174 safe circular bezel) + gliding highlight comet */
     lv_obj_t *outer_arc = lv_arc_create(boot_stage_);
-    lv_obj_set_size(outer_arc, 344, 344);
+    lv_obj_set_size(outer_arc, 348, 348);
     lv_obj_center(outer_arc);
     lv_arc_set_rotation(outer_arc, 270);
     lv_arc_set_bg_angles(outer_arc, 0, 360);
@@ -233,10 +258,10 @@ void Display::start_boot_splash()
     lv_arc_set_value(outer_arc, 0);
     lv_obj_remove_style(outer_arc, nullptr, LV_PART_KNOB);
     lv_obj_remove_flag(outer_arc, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(outer_arc, 3, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(th.rim), LV_PART_MAIN);
-    lv_obj_set_style_arc_opa(outer_arc, LV_OPA_50, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(outer_arc, 3, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(outer_arc, 8, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(0x0E1E32), LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(outer_arc, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(outer_arc, 8, LV_PART_INDICATOR);
     lv_obj_set_style_arc_color(outer_arc, lv_color_hex(th.accent), LV_PART_INDICATOR);
     lv_obj_set_style_arc_rounded(outer_arc, true, LV_PART_INDICATOR);
 
@@ -247,86 +272,154 @@ void Display::start_boot_splash()
         lv_arc_set_value(static_cast<lv_obj_t *>(obj), v);
     });
     lv_anim_set_values(&a_ring, 0, 360);
-    lv_anim_set_delay(&a_ring, 140);
-    lv_anim_set_duration(&a_ring, 820);
+    lv_anim_set_delay(&a_ring, 110);
+    lv_anim_set_duration(&a_ring, 760);
     lv_anim_set_path_cb(&a_ring, lv_anim_path_ease_out);
     lv_anim_start(&a_ring);
 
-    /* 2. Inner subtle counter-sweep orbit ring */
-    lv_obj_t *inner_arc = lv_arc_create(boot_stage_);
-    lv_obj_set_size(inner_arc, 324, 324);
-    lv_obj_center(inner_arc);
-    lv_arc_set_rotation(inner_arc, 90);
-    lv_arc_set_mode(inner_arc, LV_ARC_MODE_REVERSE);
-    lv_arc_set_bg_angles(inner_arc, 0, 360);
-    lv_arc_set_range(inner_arc, 0, 360);
-    lv_arc_set_value(inner_arc, 0);
-    lv_obj_remove_style(inner_arc, nullptr, LV_PART_KNOB);
-    lv_obj_remove_flag(inner_arc, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(inner_arc, 2, LV_PART_MAIN);
-    lv_obj_set_style_arc_opa(inner_arc, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(inner_arc, 2, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(inner_arc, lv_color_hex(th.accent_alt), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(inner_arc, LV_OPA_60, LV_PART_INDICATOR);
+    /* Gliding bright comet highlight hugging the bold outer band */
+    lv_obj_t *comet_arc = lv_arc_create(boot_stage_);
+    lv_obj_set_size(comet_arc, 344, 344);
+    lv_obj_center(comet_arc);
+    lv_arc_set_rotation(comet_arc, 270);
+    lv_arc_set_bg_angles(comet_arc, 0, 360);
+    lv_arc_set_angles(comet_arc, 0, 56);
+    lv_obj_remove_style(comet_arc, nullptr, LV_PART_KNOB);
+    lv_obj_remove_flag(comet_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(comet_arc, 4, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(comet_arc, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(comet_arc, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(comet_arc, lv_color_hex(0xE8F9FF), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(comet_arc, LV_OPA_TRANSP, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(comet_arc, true, LV_PART_INDICATOR);
 
-    lv_anim_t a_inner;
-    lv_anim_init(&a_inner);
-    lv_anim_set_var(&a_inner, inner_arc);
-    lv_anim_set_exec_cb(&a_inner, [](void *obj, int32_t v) {
-        lv_arc_set_value(static_cast<lv_obj_t *>(obj), v);
+    lv_anim_t a_copa;
+    lv_anim_init(&a_copa);
+    lv_anim_set_var(&a_copa, comet_arc);
+    lv_anim_set_exec_cb(&a_copa, [](void *obj, int32_t v) {
+        lv_obj_set_style_arc_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), LV_PART_INDICATOR);
     });
-    lv_anim_set_values(&a_inner, 0, 360);
-    lv_anim_set_delay(&a_inner, 220);
-    lv_anim_set_duration(&a_inner, 900);
-    lv_anim_set_path_cb(&a_inner, lv_anim_path_ease_out);
-    lv_anim_start(&a_inner);
+    lv_anim_set_values(&a_copa, 0, 220);
+    lv_anim_set_delay(&a_copa, 360);
+    lv_anim_set_duration(&a_copa, 260);
+    lv_anim_start(&a_copa);
 
-    /* 3. Geometric VoCat cat-ear medallion emblem with blinking cyan eyes */
+    lv_anim_t a_crot;
+    lv_anim_init(&a_crot);
+    lv_anim_set_var(&a_crot, comet_arc);
+    lv_anim_set_exec_cb(&a_crot, [](void *obj, int32_t v) {
+        lv_arc_set_rotation(static_cast<lv_obj_t *>(obj), static_cast<uint32_t>(v % 360));
+    });
+    lv_anim_set_values(&a_crot, 270, 270 + 420);
+    lv_anim_set_delay(&a_crot, 340);
+    lv_anim_set_duration(&a_crot, 1780);
+    lv_anim_set_path_cb(&a_crot, lv_anim_path_ease_in_out);
+    lv_anim_start(&a_crot);
+
+    /* 3. Solid High-Contrast Cat Mascot Medallion (bright solid accent disc + crisp solid white cat + expressive eyes) */
     lv_obj_t *emblem = lv_obj_create(boot_stage_);
     lv_obj_remove_style_all(emblem);
-    lv_obj_set_size(emblem, 84, 78);
+    lv_obj_set_size(emblem, 112, 112);
     lv_obj_align(emblem, LV_ALIGN_CENTER, 0, 0);
     lv_obj_remove_flag(emblem, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_transform_pivot_x(emblem, 56, 0);
+    lv_obj_set_style_transform_pivot_y(emblem, 56, 0);
+    lv_obj_set_style_transform_scale(emblem, 32, 0);
     lv_obj_set_style_opa(emblem, LV_OPA_TRANSP, 0);
 
+    /* Solid luminous circular badge backing */
+    lv_obj_t *badge = lv_obj_create(emblem);
+    lv_obj_remove_style_all(badge);
+    lv_obj_set_size(badge, 108, 108);
+    lv_obj_center(badge);
+    lv_obj_set_style_radius(badge, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(badge, lv_color_hex(th.accent), 0);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(badge, 4, 0);
+    lv_obj_set_style_border_color(badge, lv_color_hex(0x091A2E), 0);
+    lv_obj_set_style_border_opa(badge, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Solid pure-white sculpted cat ears + inner ear accents */
     auto make_ear = [&](int x, int rot10) {
         lv_obj_t *ear = lv_obj_create(emblem);
         lv_obj_remove_style_all(ear);
-        lv_obj_set_size(ear, 22, 26);
-        lv_obj_set_pos(ear, x, 4);
-        lv_obj_set_style_radius(ear, 8, 0);
-        lv_obj_set_style_bg_color(ear, lv_color_hex(th.surface_hi), 0);
+        lv_obj_set_size(ear, 24, 28);
+        lv_obj_set_pos(ear, x, 14);
+        lv_obj_set_style_radius(ear, 9, 0);
+        lv_obj_set_style_bg_color(ear, lv_color_hex(0xFFFFFF), 0);
         lv_obj_set_style_bg_opa(ear, LV_OPA_COVER, 0);
-        lv_obj_set_style_transform_pivot_x(ear, 11, 0);
-        lv_obj_set_style_transform_pivot_y(ear, 13, 0);
+        lv_obj_set_style_transform_pivot_x(ear, 12, 0);
+        lv_obj_set_style_transform_pivot_y(ear, 14, 0);
         lv_obj_set_style_transform_rotation(ear, rot10, 0);
-    };
-    make_ear(10, -240);
-    make_ear(52, 240);
+        lv_obj_remove_flag(ear, LV_OBJ_FLAG_SCROLLABLE);
 
+        lv_obj_t *inner_ear = lv_obj_create(ear);
+        lv_obj_remove_style_all(inner_ear);
+        lv_obj_set_size(inner_ear, 10, 12);
+        lv_obj_align(inner_ear, LV_ALIGN_CENTER, 0, 1);
+        lv_obj_set_style_radius(inner_ear, 4, 0);
+        lv_obj_set_style_bg_color(inner_ear, lv_color_hex(0xFF7A96), 0);
+        lv_obj_set_style_bg_opa(inner_ear, LV_OPA_COVER, 0);
+    };
+    make_ear(21, -240);
+    make_ear(67, 240);
+
+    /* Solid pure-white rounded cat head */
     lv_obj_t *head = lv_obj_create(emblem);
     lv_obj_remove_style_all(head);
-    lv_obj_set_size(head, 66, 58);
-    lv_obj_align(head, LV_ALIGN_BOTTOM_MID, 0, -2);
+    lv_obj_set_size(head, 74, 62);
+    lv_obj_align(head, LV_ALIGN_CENTER, 0, 10);
     lv_obj_set_style_radius(head, 28, 0);
-    lv_obj_set_style_bg_color(head, lv_color_hex(th.surface_hi), 0);
+    lv_obj_set_style_bg_color(head, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_bg_opa(head, LV_OPA_COVER, 0);
     lv_obj_remove_flag(head, LV_OBJ_FLAG_SCROLLABLE);
 
+    /* Expressive solid dark eyes with white catchlight highlights */
     auto make_eye = [&](int dx) -> lv_obj_t * {
         lv_obj_t *eye = lv_obj_create(head);
         lv_obj_remove_style_all(eye);
-        lv_obj_set_size(eye, 9, 17);
-        lv_obj_align(eye, LV_ALIGN_CENTER, dx, 2);
+        lv_obj_set_size(eye, 10, 18);
+        lv_obj_align(eye, LV_ALIGN_CENTER, dx, -1);
         lv_obj_set_style_radius(eye, 5, 0);
-        lv_obj_set_style_bg_color(eye, lv_color_hex(th.accent), 0);
+        lv_obj_set_style_bg_color(eye, lv_color_hex(0x071322), 0);
         lv_obj_set_style_bg_opa(eye, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(eye, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *glint = lv_obj_create(eye);
+        lv_obj_remove_style_all(glint);
+        lv_obj_set_size(glint, 3, 4);
+        lv_obj_align(glint, LV_ALIGN_TOP_LEFT, 2, 3);
+        lv_obj_set_style_radius(glint, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(glint, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(glint, LV_OPA_COVER, 0);
         return eye;
     };
-    lv_obj_t *eye_l = make_eye(-12);
-    lv_obj_t *eye_r = make_eye(12);
+    lv_obj_t *eye_l = make_eye(-13);
+    lv_obj_t *eye_r = make_eye(13);
 
-    /* Fade emblem in, lift upward to reveal product title, then playful double-eye blink */
+    /* Rosy cheeks + solid nose/smile pill */
+    auto make_cheek = [&](int dx) {
+        lv_obj_t *ck = lv_obj_create(head);
+        lv_obj_remove_style_all(ck);
+        lv_obj_set_size(ck, 11, 6);
+        lv_obj_align(ck, LV_ALIGN_CENTER, dx, 11);
+        lv_obj_set_style_radius(ck, 3, 0);
+        lv_obj_set_style_bg_color(ck, lv_color_hex(0xFF8AA4), 0);
+        lv_obj_set_style_bg_opa(ck, 190, 0);
+    };
+    make_cheek(-22);
+    make_cheek(22);
+
+    lv_obj_t *nose = lv_obj_create(head);
+    lv_obj_remove_style_all(nose);
+    lv_obj_set_size(nose, 10, 5);
+    lv_obj_align(nose, LV_ALIGN_CENTER, 0, 10);
+    lv_obj_set_style_radius(nose, 3, 0);
+    lv_obj_set_style_bg_color(nose, lv_color_hex(0xFF6B8B), 0);
+    lv_obj_set_style_bg_opa(nose, LV_OPA_COVER, 0);
+
+    /* Spring-pop mascot into center, lift gracefully to stage title, then playful wake-up blink */
     lv_anim_t a_eopa;
     lv_anim_init(&a_eopa);
     lv_anim_set_var(&a_eopa, emblem);
@@ -334,9 +427,21 @@ void Display::start_boot_splash()
         lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
     });
     lv_anim_set_values(&a_eopa, 0, LV_OPA_COVER);
-    lv_anim_set_delay(&a_eopa, 180);
-    lv_anim_set_duration(&a_eopa, 420);
+    lv_anim_set_delay(&a_eopa, 130);
+    lv_anim_set_duration(&a_eopa, 260);
     lv_anim_start(&a_eopa);
+
+    lv_anim_t a_escale;
+    lv_anim_init(&a_escale);
+    lv_anim_set_var(&a_escale, emblem);
+    lv_anim_set_exec_cb(&a_escale, [](void *obj, int32_t v) {
+        lv_obj_set_style_transform_scale(static_cast<lv_obj_t *>(obj), v, 0);
+    });
+    lv_anim_set_values(&a_escale, 32, 256);
+    lv_anim_set_delay(&a_escale, 130);
+    lv_anim_set_duration(&a_escale, 460);
+    lv_anim_set_path_cb(&a_escale, lv_anim_path_overshoot);
+    lv_anim_start(&a_escale);
 
     lv_anim_t a_elift;
     lv_anim_init(&a_elift);
@@ -344,12 +449,13 @@ void Display::start_boot_splash()
     lv_anim_set_exec_cb(&a_elift, [](void *obj, int32_t v) {
         lv_obj_align(static_cast<lv_obj_t *>(obj), LV_ALIGN_CENTER, 0, v);
     });
-    lv_anim_set_values(&a_elift, 0, -58);
+    lv_anim_set_values(&a_elift, 0, -64);
     lv_anim_set_delay(&a_elift, 640);
-    lv_anim_set_duration(&a_elift, 480);
+    lv_anim_set_duration(&a_elift, 440);
     lv_anim_set_path_cb(&a_elift, lv_anim_path_ease_out);
     lv_anim_start(&a_elift);
 
+    /* Two playful lively blinks: first on lift arrival, second before waking into Emote */
     for (lv_obj_t *eye : {eye_l, eye_r}) {
         lv_anim_t a_blink;
         lv_anim_init(&a_blink);
@@ -357,19 +463,21 @@ void Display::start_boot_splash()
         lv_anim_set_exec_cb(&a_blink, [](void *obj, int32_t v) {
             lv_obj_set_height(static_cast<lv_obj_t *>(obj), v);
         });
-        lv_anim_set_values(&a_blink, 17, 3);
-        lv_anim_set_delay(&a_blink, 1480);
-        lv_anim_set_duration(&a_blink, 90);
-        lv_anim_set_playback_duration(&a_blink, 110);
+        lv_anim_set_values(&a_blink, 18, 3);
+        lv_anim_set_delay(&a_blink, 1140);
+        lv_anim_set_duration(&a_blink, 85);
+        lv_anim_set_playback_duration(&a_blink, 105);
+        lv_anim_set_repeat_delay(&a_blink, 360);
+        lv_anim_set_repeat_count(&a_blink, 2);
         lv_anim_start(&a_blink);
     }
 
-    /* 4. Product brand title: ESP32-S31 喵伴 + accent divider + by guok0324 + version */
+    /* 4. Brand Typography & Solid Capsule Version Pill (replaces thin line) */
     lv_obj_t *title = lv_label_create(boot_stage_);
     lv_obj_set_style_text_font(title, &font_ui_28, 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(0xF5F8FA), 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
     lv_label_set_text(title, "ESP32-S31 喵伴");
-    lv_obj_align(title, LV_ALIGN_CENTER, 0, 26);
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, 34);
     lv_obj_set_style_opa(title, LV_OPA_TRANSP, 0);
 
     lv_anim_t a_topa;
@@ -379,8 +487,8 @@ void Display::start_boot_splash()
         lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
     });
     lv_anim_set_values(&a_topa, 0, LV_OPA_COVER);
-    lv_anim_set_delay(&a_topa, 780);
-    lv_anim_set_duration(&a_topa, 460);
+    lv_anim_set_delay(&a_topa, 760);
+    lv_anim_set_duration(&a_topa, 400);
     lv_anim_start(&a_topa);
 
     lv_anim_t a_ty;
@@ -389,70 +497,80 @@ void Display::start_boot_splash()
     lv_anim_set_exec_cb(&a_ty, [](void *obj, int32_t v) {
         lv_obj_align(static_cast<lv_obj_t *>(obj), LV_ALIGN_CENTER, 0, v);
     });
-    lv_anim_set_values(&a_ty, 26, 12);
-    lv_anim_set_delay(&a_ty, 780);
-    lv_anim_set_duration(&a_ty, 460);
+    lv_anim_set_values(&a_ty, 34, 18);
+    lv_anim_set_delay(&a_ty, 760);
+    lv_anim_set_duration(&a_ty, 420);
     lv_anim_set_path_cb(&a_ty, lv_anim_path_ease_out);
     lv_anim_start(&a_ty);
 
-    lv_obj_t *rule = lv_obj_create(boot_stage_);
-    lv_obj_remove_style_all(rule);
-    lv_obj_set_size(rule, 2, 3);
-    lv_obj_set_style_radius(rule, 2, 0);
-    lv_obj_set_style_bg_color(rule, lv_color_hex(th.accent), 0);
-    lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, 0);
-    lv_obj_align(rule, LV_ALIGN_CENTER, 0, 44);
+    lv_obj_t *sub = lv_label_create(boot_stage_);
+    lv_obj_set_style_text_font(sub, &font_ui_14, 0);
+    lv_obj_set_style_text_color(sub, lv_color_hex(th.accent), 0);
+    lv_label_set_text(sub, "AI 桌面萌宠伙伴");
+    lv_obj_align(sub, LV_ALIGN_CENTER, 0, 50);
+    lv_obj_set_style_opa(sub, LV_OPA_TRANSP, 0);
 
-    lv_anim_t a_rule;
-    lv_anim_init(&a_rule);
-    lv_anim_set_var(&a_rule, rule);
-    lv_anim_set_exec_cb(&a_rule, [](void *obj, int32_t v) {
-        lv_obj_set_width(static_cast<lv_obj_t *>(obj), v);
-    });
-    lv_anim_set_values(&a_rule, 2, 60);
-    lv_anim_set_delay(&a_rule, 960);
-    lv_anim_set_duration(&a_rule, 420);
-    lv_anim_set_path_cb(&a_rule, lv_anim_path_ease_out);
-    lv_anim_start(&a_rule);
-
-    lv_obj_t *author = lv_label_create(boot_stage_);
-    lv_obj_set_style_text_font(author, &font_ui_20, 0);
-    lv_obj_set_style_text_color(author, lv_color_hex(0x94A8BF), 0);
-    lv_label_set_text(author, "by guok0324");
-    lv_obj_align(author, LV_ALIGN_CENTER, 0, 68);
-    lv_obj_set_style_opa(author, LV_OPA_TRANSP, 0);
-
-    lv_anim_t a_aopa;
-    lv_anim_init(&a_aopa);
-    lv_anim_set_var(&a_aopa, author);
-    lv_anim_set_exec_cb(&a_aopa, [](void *obj, int32_t v) {
+    lv_anim_t a_sopa;
+    lv_anim_init(&a_sopa);
+    lv_anim_set_var(&a_sopa, sub);
+    lv_anim_set_exec_cb(&a_sopa, [](void *obj, int32_t v) {
         lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
     });
-    lv_anim_set_values(&a_aopa, 0, LV_OPA_COVER);
-    lv_anim_set_delay(&a_aopa, 1080);
-    lv_anim_set_duration(&a_aopa, 450);
-    lv_anim_start(&a_aopa);
+    lv_anim_set_values(&a_sopa, 0, LV_OPA_COVER);
+    lv_anim_set_delay(&a_sopa, 920);
+    lv_anim_set_duration(&a_sopa, 380);
+    lv_anim_start(&a_sopa);
 
-    lv_obj_t *ver = lv_label_create(boot_stage_);
-    lv_obj_set_style_text_font(ver, &font_ui_14, 0);
-    lv_obj_set_style_text_color(ver, lv_color_hex(0x526A85), 0);
-    const std::string ver_str = "Watch OS v" + watch_config::firmware_version();
-    lv_label_set_text(ver, ver_str.c_str());
-    lv_obj_align(ver, LV_ALIGN_CENTER, 0, 98);
-    lv_obj_set_style_opa(ver, LV_OPA_TRANSP, 0);
+    /* Solid dark-slate capsule pill for author + version (high contrast, zero thin wireframe box) */
+    lv_obj_t *pill = lv_obj_create(boot_stage_);
+    lv_obj_remove_style_all(pill);
+    lv_obj_set_size(pill, 178, 28);
+    lv_obj_align(pill, LV_ALIGN_CENTER, 0, 96);
+    lv_obj_set_style_radius(pill, 14, 0);
+    lv_obj_set_style_bg_color(pill, lv_color_hex(0x13263E), 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_opa(pill, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_anim_t a_vopa;
-    lv_anim_init(&a_vopa);
-    lv_anim_set_var(&a_vopa, ver);
-    lv_anim_set_exec_cb(&a_vopa, [](void *obj, int32_t v) {
+    lv_obj_t *pill_dot = lv_obj_create(pill);
+    lv_obj_remove_style_all(pill_dot);
+    lv_obj_set_size(pill_dot, 7, 7);
+    lv_obj_align(pill_dot, LV_ALIGN_LEFT_MID, 12, 0);
+    lv_obj_set_style_radius(pill_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(pill_dot, lv_color_hex(th.accent), 0);
+    lv_obj_set_style_bg_opa(pill_dot, LV_OPA_COVER, 0);
+
+    lv_obj_t *pill_lbl = lv_label_create(pill);
+    lv_obj_set_style_text_font(pill_lbl, &font_ui_14, 0);
+    lv_obj_set_style_text_color(pill_lbl, lv_color_hex(0xDCE8F8), 0);
+    const std::string ver_str = "by guok0324 · v" + watch_config::firmware_version();
+    lv_label_set_text(pill_lbl, ver_str.c_str());
+    lv_obj_align(pill_lbl, LV_ALIGN_CENTER, 6, 0);
+
+    lv_anim_t a_popa;
+    lv_anim_init(&a_popa);
+    lv_anim_set_var(&a_popa, pill);
+    lv_anim_set_exec_cb(&a_popa, [](void *obj, int32_t v) {
         lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
     });
-    lv_anim_set_values(&a_vopa, 0, LV_OPA_COVER);
-    lv_anim_set_delay(&a_vopa, 1220);
-    lv_anim_set_duration(&a_vopa, 400);
-    lv_anim_start(&a_vopa);
+    lv_anim_set_values(&a_popa, 0, LV_OPA_COVER);
+    lv_anim_set_delay(&a_popa, 1080);
+    lv_anim_set_duration(&a_popa, 380);
+    lv_anim_start(&a_popa);
 
-    /* Fade stage cleanly to black at 2200ms, then hand over display to Emote at 2580ms via TaskScheduler */
+    lv_anim_t a_py;
+    lv_anim_init(&a_py);
+    lv_anim_set_var(&a_py, pill);
+    lv_anim_set_exec_cb(&a_py, [](void *obj, int32_t v) {
+        lv_obj_align(static_cast<lv_obj_t *>(obj), LV_ALIGN_CENTER, 0, v);
+    });
+    lv_anim_set_values(&a_py, 96, 86);
+    lv_anim_set_delay(&a_py, 1080);
+    lv_anim_set_duration(&a_py, 380);
+    lv_anim_set_path_cb(&a_py, lv_anim_path_ease_out);
+    lv_anim_start(&a_py);
+
+    /* Fade stage cleanly to black at 2220ms, then hand over display to Emote at 2580ms via TaskScheduler */
     lv_anim_t a_exit;
     lv_anim_init(&a_exit);
     lv_anim_set_var(&a_exit, boot_stage_);
@@ -460,8 +578,8 @@ void Display::start_boot_splash()
         lv_obj_set_style_opa(static_cast<lv_obj_t *>(obj), static_cast<lv_opa_t>(v), 0);
     });
     lv_anim_set_values(&a_exit, LV_OPA_COVER, 0);
-    lv_anim_set_delay(&a_exit, 2200);
-    lv_anim_set_duration(&a_exit, 320);
+    lv_anim_set_delay(&a_exit, 2220);
+    lv_anim_set_duration(&a_exit, 300);
     lv_anim_start(&a_exit);
 
     if (task_scheduler_) {
