@@ -44,7 +44,7 @@
 | **云端管理** | 在浏览器绑定手表、查看设备状态、控制主题与媒体、查看账号操作日志。 |
 | **固件更新** | 从手表或控制台发起无线 OTA，也可用浏览器通过 USB 刷写。空板使用出厂整包，已有系统可单独写入主程序。 |
 
-正式版为 v4.0.8。v4.0.9-beta.2 可在固件中心选择 Beta，包含音乐手势、通知卡片和实时监控更新。 [固件中心](https://vocat.yqreal.top/console?tab=firmware) · [嘉立创硬件复刻](https://oshwhub.com/esp-college/project_fqjutmff)
+正式版为 v4.0.8。v4.0.10-beta.2 提供监控对讲和独立的语音、双向视频通话。使用控制台发起来电，手表接听后进入通话界面。 [固件中心](https://vocat.yqreal.top/console?tab=firmware) · [嘉立创硬件复刻](https://oshwhub.com/esp-college/project_fqjutmff)
 
 ---
 

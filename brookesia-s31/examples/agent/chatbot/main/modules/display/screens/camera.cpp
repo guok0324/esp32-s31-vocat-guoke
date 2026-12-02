@@ -14,6 +14,7 @@
 #include "private/utils.hpp"
 #include "modules/display/display.hpp"
 #include "modules/camera_capture.hpp"
+#include "modules/cloud/intercom.hpp"
 #include "modules/hw_jpeg.hpp"
 #include "modules/storage/storage_manager.hpp"
 #include "modules/web/web_console.hpp"
@@ -691,6 +692,7 @@ void ScreenCamera::destroy_ui()
 
 void ScreenCamera::on_frame_timer(lv_timer_t *timer)
 {
+    if (watch_intercom::foreground_call()) return;
     auto *self = static_cast<ScreenCamera *>(lv_timer_get_user_data(timer));
     if (!s_is_active || self == nullptr || self->image_ == nullptr || s_view_buffer == nullptr) {
         return;

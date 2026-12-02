@@ -462,6 +462,27 @@ void AudioProcessorCore::close_common()
     is_opened_ = false;
 }
 
+bool AudioProcessorCore::read_voice_pcm(int16_t *samples, size_t count)
+{
+#if BROOKESIA_HAL_ADAPTOR_AUDIO_HIFI_48K_MODE && BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
+    std::lock_guard lock(mutex_);
+    if (!is_opened_ || is_encoder_started_ || !decimate_48k_to_16k_ || !samples || count > 320) return false;
+    const auto &layout = recorder_iface_->get_info().mic_layout;
+    const auto mic = layout.find('M');
+    if (mic >= kDecimSlots) return false;
+    int32_t pcm[320 * kDecimSlots];
+    if (!read_and_decimate_48k_to_16k(reinterpret_cast<uint8_t *>(pcm), count * kDecimSlots * sizeof(int32_t))) return false;
+    for (size_t i = 0; i < count; ++i) {
+        samples[i] = static_cast<int16_t>(pcm[i * kDecimSlots + mic] >> 16);
+    }
+    return true;
+#else
+    (void)samples;
+    (void)count;
+    return false;
+#endif
+}
+
 bool AudioProcessorCore::play(const std::string &url)
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();

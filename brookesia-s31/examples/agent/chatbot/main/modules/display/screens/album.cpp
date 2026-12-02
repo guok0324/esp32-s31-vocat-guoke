@@ -16,6 +16,7 @@
 #include "esp_log.h"
 
 #include "modules/camera_capture.hpp"
+#include "modules/cloud/intercom.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
@@ -1132,6 +1133,7 @@ void ScreenAlbum::show_video_item(const MediaItem &item)
 
 void ScreenAlbum::step_video_frame()
 {
+    if (watch_intercom::foreground_call()) return;
     if (!mjpg_stream_ || video_paused_ || view_mode_ != ViewMode::Video) return;
     if (mjpg_stream_->pending.exchange(true, std::memory_order_acq_rel)) return;
 

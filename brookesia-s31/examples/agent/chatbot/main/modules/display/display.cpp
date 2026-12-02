@@ -33,6 +33,7 @@
 #include "screens/apps_extra.hpp"
 #include "screens/files.hpp"
 #include "modules/config/watch_config.hpp"
+#include "modules/cloud/intercom.hpp"
 #include "esp_heap_caps.h"
 
 extern lv_font_t font_ui_14;
@@ -967,6 +968,7 @@ void Display::cancel_pointer_press()
 bool Display::set_active_source_role(DrawSource source, std::function<void()> on_ready)
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+    if (watch_intercom::overlay_visible()) source = DrawSource::Lvgl;
 
     /* While the LVGL boot animation is playing, defer switching away to Emote/Video */
     if (boot_splash_active_.load(std::memory_order_acquire) && source != DrawSource::Lvgl) {
@@ -1167,6 +1169,7 @@ void Display::queue_gesture(const GestureInfo &info)
 
 void Display::handle_gesture(const GestureInfo &info)
 {
+    if (watch_intercom::foreground_call()) return;
     if (!ui_state_machine_ || boot_splash_active_.load(std::memory_order_acquire)) {
         return;
     }
@@ -1813,6 +1816,7 @@ bool Display::start_ui_state_machine()
 
 bool Display::trigger_ui_action(const std::string &action)
 {
+    if (watch_intercom::foreground_call()) return false;
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
     BROOKESIA_CHECK_NULL_RETURN(ui_state_machine_, false, "State machine is not created");

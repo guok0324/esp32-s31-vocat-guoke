@@ -187,6 +187,9 @@ public:
      */
     bool set_processor_config(AudioProcessorConfig config);
 
+    // Uses the open processor's microphone path when its agent encoder is suspended.
+    bool read_voice_pcm(int16_t *samples, size_t count);
+
     /**
      * @brief Returns the process-wide singleton audio device.
      *

@@ -19,7 +19,7 @@ if(CMAKE_HOST_WIN32)
     set(CONFIGDEP_ENABLE 0 CACHE BOOL "Disable esp-idf-configdep for Windows AUX path compatibility" FORCE)
 endif()
 
-set(PROJECT_VER "4.0.9-beta.2")
+set(PROJECT_VER "4.0.10-beta.2")
 project(example_agent_chatbot)
 
 # Temporary workaround for `espressif__mcp-c-sdk` stringop-truncation warning

@@ -38,6 +38,7 @@
 #include "brookesia/service_helper.hpp"
 #include "modules/alarm/alarm_manager.hpp"
 #include "modules/camera_capture.hpp"
+#include "modules/cloud/intercom.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
@@ -800,6 +801,10 @@ void send_rpc_reply(const std::string &req_id, bool ok, cJSON *data, const std::
 void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON *params)
 {
     ESP_LOGI(TAG, "RPC cmd=%s req=%s", cmd.c_str(), req_id.c_str());
+    if (watch_intercom::foreground_call() && (cmd == "music_control" || cmd == "music_play")) {
+        send_rpc_reply(req_id, false, nullptr, "手表正在通话，结束后可继续操作音乐", "intercom_busy");
+        return;
+    }
 
     if (cmd == "status") {
         send_rpc_reply(req_id, true, build_telemetry_json(true));
@@ -1842,7 +1847,8 @@ void cloud_cam_worker(void *)
                 }
             }
             const bool touch_busy = Display::get_instance().is_interaction_busy();
-            const int fps = std::clamp(s_cam_fps.load(std::memory_order_acquire), 1, touch_busy ? 5 : 18);
+            const bool calling = watch_intercom::video_call();
+            const int fps = calling ? 10 : std::clamp(s_cam_fps.load(std::memory_order_acquire), 1, touch_busy ? 5 : 18);
             const uint32_t sequence = camera_capture::frame_count();
             if (sequence == last_sequence) {
                 vTaskDelay(pdMS_TO_TICKS(10));
@@ -1861,8 +1867,8 @@ void cloud_cam_worker(void *)
             }
             const int elapsed_ms = static_cast<int>((esp_timer_get_time() - t0) / 1000LL);
             // Leave nominal capacity on the 5 Mbps relay for TLS overhead and control traffic.
-            const int bandwidth_ms = static_cast<int>((frame_bytes * 8000LL + kCloudCamVideoBitsPerSecond - 1)
-                                                       / kCloudCamVideoBitsPerSecond);
+            const int64_t budget = calling ? 3'000'000 : kCloudCamVideoBitsPerSecond;
+            const int bandwidth_ms = static_cast<int>((frame_bytes * 8000LL + budget - 1) / budget);
             const int target_ms = std::max(1000 / fps, bandwidth_ms);
             const int wait_ms = std::max(4, target_ms - elapsed_ms);
             vTaskDelay(pdMS_TO_TICKS(wait_ms));
@@ -2044,9 +2050,26 @@ void handle_server_json(const std::string &raw)
             }
             watch_alarm::AlarmManager::get_instance().push_notification("云端绑定成功", "已绑定账号: " + std::string(owner ? owner : ""), "云端");
         }
+    } else if (mtype == "intercom_invite" || mtype == "intercom_cancel") {
+        const char *token = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "token"));
+        if (token && mtype == "intercom_cancel") watch_intercom::cancel(token);
+        if (token && mtype == "intercom_invite" && CloudClient::get_instance().snapshot().bound) {
+            const auto decline = [](const std::string &key, const char *reason) {
+                cJSON *event = cJSON_CreateObject();
+                cJSON_AddStringToObject(event, "type", "intercom_decline");
+                cJSON_AddStringToObject(event, "token", key.c_str());
+                cJSON_AddStringToObject(event, "reason", reason);
+                enqueue_tx(json_to_string_free(event));
+            };
+            const auto snap = CloudClient::get_instance().snapshot();
+            if (s_ota_busy.load() || snap.ota_ready_to_install) decline(token, "watch_busy");
+            else watch_intercom::invite(token, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, "video")),
+                                        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, "monitor")), decline);
+        }
     } else if (mtype == "unbound") {
         abort_cloud_upload();
         stop_cloud_cam_stream();
+        watch_intercom::cancel();
         {
             std::lock_guard<std::mutex> lock(s_mu);
             s_snap.bound = false;
@@ -2160,6 +2183,8 @@ void cloud_wss_task(void *)
             cJSON_AddStringToObject(hello, "secret", cfg.cloud_secret.c_str());
             cJSON_AddStringToObject(hello, "fw_version", watch_config::firmware_version().c_str());
             cJSON_AddStringToObject(hello, "ota_channel", cfg.ota_channel.c_str());
+            cJSON_AddBoolToObject(hello, "intercom", true);
+            cJSON_AddNumberToObject(hello, "intercom_revision", 2);
             cJSON_AddItemToObject(hello, "telemetry", build_telemetry_json(false));
             const std::string htxt = json_to_string_free(hello);
             ws_send_frame(tls, 0x01, reinterpret_cast<const uint8_t *>(htxt.data()), htxt.size());
@@ -2234,6 +2259,7 @@ void cloud_wss_task(void *)
 disconnect:
         abort_cloud_upload();
         stop_cloud_cam_stream();
+        watch_intercom::cancel();
         esp_tls_conn_destroy(tls);
         {
             std::lock_guard<std::mutex> lock(s_mu);
@@ -2311,6 +2337,7 @@ CloudSnapshot CloudClient::snapshot() const
 void CloudClient::request_local_unbind()
 {
     stop_cloud_cam_stream();
+    watch_intercom::cancel();
     {
         std::lock_guard<std::mutex> lock(s_mu);
         s_snap.bound = false;
@@ -2321,6 +2348,7 @@ void CloudClient::request_local_unbind()
 
 void CloudClient::check_ota_async()
 {
+    if (watch_intercom::busy()) return;
     if (s_ota_busy.exchange(true)) return;
     {
         std::lock_guard<std::mutex> lock(s_mu);
@@ -2340,6 +2368,7 @@ OtaStartResult CloudClient::start_ota_async(const std::string &version, const st
                                   const std::string &sha256, size_t expected_size,
                                   bool auto_reboot)
 {
+    if (watch_intercom::busy()) return OtaStartResult::Busy;
     if (!ensure_sd_ready_for_ota()) {
         report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录", OtaStage::Error);
         return OtaStartResult::Failed;
@@ -2372,6 +2401,7 @@ OtaStartResult CloudClient::start_ota_async(const std::string &version, const st
 
 bool CloudClient::confirm_and_install_ota()
 {
+    if (watch_intercom::busy()) return false;
     const esp_partition_t *loader = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
     const esp_partition_t *running = esp_ota_get_running_partition();
