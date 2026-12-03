@@ -41,6 +41,7 @@ struct CloudSnapshot {
     std::string xiaozhi_state = "unknown";
     std::string xiaozhi_code;
     int xiaozhi_ttl = 0;
+    bool xiaozhi_checking = false;
 };
 
 enum class OtaStartResult { Accepted, Busy, Failed };
@@ -72,6 +73,7 @@ public:
     void ignore_ota_notice();
     void set_xiaozhi_binding(const std::string &code, bool activated);
     void clear_xiaozhi_binding();
+    void refresh_xiaozhi_binding(bool immediate = false);
 
     /** Download & stage latest (or specified) OTA firmware to /sdcard/.ota/update.bin (continues in background). */
     OtaStartResult start_ota_async(const std::string &version = "", const std::string &url = "",

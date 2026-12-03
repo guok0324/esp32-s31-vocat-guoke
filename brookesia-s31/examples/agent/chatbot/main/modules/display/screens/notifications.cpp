@@ -1045,6 +1045,7 @@ bool ScreenNotifications::on_enter(const std::string &from_state, const std::str
     }
     lv_screen_load(root_);
     last_dynamic_hash_ = 0;
+    watch_cloud::CloudClient::get_instance().refresh_xiaozhi_binding();
     refresh_content();
 
     if (!display.set_active_source_role(Display::DrawSource::Lvgl, [this, follow, from_emote]() {

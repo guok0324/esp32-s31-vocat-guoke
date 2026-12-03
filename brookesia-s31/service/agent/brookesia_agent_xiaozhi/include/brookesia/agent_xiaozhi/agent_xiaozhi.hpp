@@ -126,6 +126,7 @@ private:
     std::expected<std::string, std::string> function_explain_image(
         const service::RawBuffer &image, const std::string &question
     );
+    std::expected<boost::json::object, std::string> function_query_binding();
 
     std::vector<service::FunctionSchema> get_function_schemas() override
     {
@@ -155,6 +156,9 @@ private:
             BROOKESIA_SERVICE_HELPER_FUNC_HANDLER_2(
                 Helper, Helper::FunctionId::ExplainImage, service::RawBuffer, std::string,
                 function_explain_image(PARAM1, PARAM2)
+            ),
+            BROOKESIA_SERVICE_HELPER_FUNC_HANDLER_0(
+                Helper, Helper::FunctionId::QueryBinding, function_query_binding()
             ),
         };
     }

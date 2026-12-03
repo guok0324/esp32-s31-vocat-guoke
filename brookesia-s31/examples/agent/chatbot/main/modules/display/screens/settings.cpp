@@ -989,6 +989,13 @@ void ScreenSettings::build_ui()
     };
     label_xiaozhi_code_ = binding_label(&font_ui_28, 137, watch_ui::theme().text);
     label_xiaozhi_hint_ = binding_label(&font_ui_14, 203, watch_ui::theme().text_sub);
+    auto *xiaozhi_refresh = watch_ui::create_solid_pill(page_xiaozhi_, "刷新绑定状态",
+        watch_ui::theme().surface_hi, watch_ui::theme().text, 166, 48);
+    lv_obj_align(xiaozhi_refresh, LV_ALIGN_TOP_MID, 0, 258);
+    lv_obj_add_event_cb(xiaozhi_refresh, [](lv_event_t *event) {
+        watch_cloud::CloudClient::get_instance().refresh_xiaozhi_binding(true);
+        static_cast<ScreenSettings *>(lv_event_get_user_data(event))->refresh_cloud_and_about();
+    }, LV_EVENT_SHORT_CLICKED, this);
 
     /* 1. SOLID Accent Version Hero Card (ZERO hollow green border!) */
     ota_hero_card_ = lv_obj_create(page_ota_);
@@ -1322,6 +1329,9 @@ void ScreenSettings::show_page(Page page)
     if (page == Page::Theme) {
         refresh_theme_cards();
     } else if (page == Page::Cloud || page == Page::XiaoZhi || page == Page::Ota || page == Page::About) {
+        if (page == Page::XiaoZhi) {
+            watch_cloud::CloudClient::get_instance().refresh_xiaozhi_binding(true);
+        }
         if (page == Page::Ota) {
             const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
             if (cs.ota_stage == watch_cloud::OtaStage::Idle) {
@@ -1347,12 +1357,18 @@ void ScreenSettings::refresh_cloud_and_about()
         lv_label_set_text(label_xiaozhi_value_, activated ? "已绑定" : pending ? "待绑定" : "待查询");
     }
     if (current_page_ == Page::XiaoZhi && label_xiaozhi_code_) {
+        if (pending) {
+            watch_cloud::CloudClient::get_instance().refresh_xiaozhi_binding();
+        }
         const std::string code = cs.xiaozhi_code.empty() ?
-            (activated ? "小智已绑定" : "等待绑定码") :
+            (cs.xiaozhi_checking ? "正在查询小智" :
+             activated ? "小智已绑定" : pending ? "等待绑定码" : "待确认绑定状态") :
             cs.xiaozhi_code.substr(0, 3) + " " + cs.xiaozhi_code.substr(3);
         lv_label_set_text(label_xiaozhi_code_, code.c_str());
-        lv_label_set_text(label_xiaozhi_hint_, activated ? "请在小智官网解绑\n解绑后重启获取新码" :
+        lv_label_set_text(label_xiaozhi_hint_, cs.xiaozhi_checking && cs.xiaozhi_code.empty() ? "正在获取最新绑定状态" :
             cs.xiaozhi_state.ends_with("offline") ? "请连接 Wi-Fi 后再试" :
+            activated ? "请在小智官网解绑\n解绑后刷新此页" :
+            !pending ? "请确认网络后重试" :
             "xiaozhi.me/console/agents\n在智能体内添加设备");
     }
 

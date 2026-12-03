@@ -33,6 +33,7 @@ public:
         AddMCP_ToolsWithCustomFunction,
         RemoveMCP_Tools,
         ExplainImage,
+        QueryBinding,
         Max,
     };
 
@@ -158,6 +159,16 @@ private:
                     .description = "Example: \"This image contains a cup on a desk.\"",
                 },
             },
+            {
+                .name = "QueryBinding",
+                .description = "Fetch the current XiaoZhi activation status.",
+                .parameters = {},
+                .require_scheduler = true,
+                .return_value = FunctionReturnSpec{
+                    .type = service::FunctionValueType::Object,
+                    .description = "Binding state and current activation code when available.",
+                },
+            },
         }
     };
     static_assert(FUNCTION_SPECS.size() == static_cast<size_t>(FunctionId::Max));
@@ -238,7 +249,7 @@ public:
  */
 BROOKESIA_DESCRIBE_ENUM(
     XiaoZhi::FunctionId, AddMCP_ToolsWithServiceFunction, AddMCP_ToolsWithCustomFunction, RemoveMCP_Tools,
-    ExplainImage, Max
+    ExplainImage, QueryBinding, Max
 );
 
 /**

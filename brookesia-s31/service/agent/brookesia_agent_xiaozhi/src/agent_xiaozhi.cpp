@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <expected>
+#include <mutex>
 #include <string_view>
 
 #include "boost/format.hpp"
@@ -34,6 +35,25 @@ constexpr uint32_t INTERRUPTED_SPEAKING_RESET_DELAY_MS = 1000;
 constexpr uint32_t OPEN_AUDIO_CHANNEL_DELAY_MS = 5000;
 
 namespace {
+std::mutex activation_info_mutex;
+
+enum class BindingStatus { Pending, Activated, Unavailable };
+
+constexpr BindingStatus binding_status(const esp_xiaozhi_chat_info_t &info)
+{
+    if (info.has_activation_code || info.has_activation_challenge) {
+        return BindingStatus::Pending;
+    }
+    return info.has_mqtt_config || info.has_websocket_config ?
+           BindingStatus::Activated : BindingStatus::Unavailable;
+}
+
+esp_err_t get_activation_info(esp_xiaozhi_chat_info_t &info)
+{
+    std::lock_guard lock(activation_info_mutex);
+    return esp_xiaozhi_chat_get_info(&info);
+}
+
 static uint32_t keystore_nvs_handle_counter = 0;
 static std::map<uint32_t, std::string> keystore_nvs_nspace_map;
 static std::string keystore_nvs_nspace;
@@ -423,6 +443,25 @@ std::expected<std::string, std::string> XiaoZhi::function_explain_image(
     return response_string;
 }
 
+std::expected<boost::json::object, std::string> XiaoZhi::function_query_binding()
+{
+    esp_xiaozhi_chat_info_t info{};
+    lib_utils::FunctionGuard free_info([&info]() { esp_xiaozhi_chat_free_info(&info); });
+    const auto ret = get_activation_info(info);
+    if (ret != ESP_OK) {
+        return std::unexpected("XiaoZhi activation request failed");
+    }
+    switch (binding_status(info)) {
+    case BindingStatus::Pending:
+        return boost::json::object{{"state", "pending"}, {"code", info.activation_code ? info.activation_code : ""}};
+    case BindingStatus::Activated:
+        return boost::json::object{{"state", "activated"}};
+    case BindingStatus::Unavailable:
+        return std::unexpected("XiaoZhi did not return activation or transport information");
+    }
+    return std::unexpected("Unknown XiaoZhi binding status");
+}
+
 bool XiaoZhi::on_activate()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
@@ -433,17 +472,18 @@ bool XiaoZhi::on_activate()
         BROOKESIA_LOGI("Checking activation info...");
 
         esp_xiaozhi_chat_info_t info{};
-        auto ret = esp_xiaozhi_chat_get_info(&info);
+        lib_utils::FunctionGuard free_info_guard([&info]() { esp_xiaozhi_chat_free_info(&info); });
+        auto ret = get_activation_info(info);
         BROOKESIA_CHECK_ESP_ERR_RETURN(
             ret, true, "Failed to get info, retry in %1% ms", BROOKESIA_AGENT_XIAOZHI_GET_HTTP_INFO_INTERVAL_MS
         );
 
-        lib_utils::FunctionGuard free_info_guard([this, &info]() {
-            BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-            esp_xiaozhi_chat_free_info(&info);
-        });
-
-        if (!info.has_activation_code && !info.has_activation_challenge) {
+        const auto status = binding_status(info);
+        if (status == BindingStatus::Unavailable) {
+            BROOKESIA_LOGW("No activation or transport information; will retry");
+            return true;
+        }
+        if (status == BindingStatus::Activated) {
             BROOKESIA_LOGI("No activation code or challenge found, activate successfully");
             set_chat_info(ChatInfo{
                 .has_mqtt_config = info.has_mqtt_config,
@@ -453,7 +493,8 @@ bool XiaoZhi::on_activate()
             return false;
         }
 
-        BROOKESIA_LOGW("Not activated, retry in %1% ms", BROOKESIA_AGENT_XIAOZHI_GET_HTTP_INFO_INTERVAL_MS);
+        BROOKESIA_LOGW("Activation required: code available=%1%, retry in %2% ms",
+                       info.has_activation_code, BROOKESIA_AGENT_XIAOZHI_GET_HTTP_INFO_INTERVAL_MS);
 
         auto result = publish_event(BROOKESIA_DESCRIBE_TO_STR(XiaoZhiHelper::EventId::ActivationCodeReceived),
         service::EventItemMap{

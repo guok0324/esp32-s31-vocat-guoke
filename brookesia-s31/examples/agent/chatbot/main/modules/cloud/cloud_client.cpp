@@ -43,6 +43,7 @@
 #include "modules/cloud/intercom.hpp"
 
 void ai_agents_refresh_bt_emote_banner();
+bool ai_agents_conversation_active();
 #include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
@@ -80,6 +81,8 @@ std::atomic<bool> s_force_reconnect{false};
 std::atomic<bool> s_ota_busy{false};
 std::atomic<int64_t> s_next_ota_check_us{0};
 int64_t s_xiaozhi_expires_us = 0;
+int64_t s_xiaozhi_last_query_us = -15 * 1000000LL;
+uint32_t s_xiaozhi_binding_revision = 0;
 std::string s_last_ota_alert;
 std::atomic<bool> s_guide_shown_boot{false};
 std::atomic<bool> s_auth_rejected{false};
@@ -829,9 +832,12 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     }
 
     if (cmd == "xiaozhi_binding") {
+        CloudClient::get_instance().refresh_xiaozhi_binding();
         const auto state = CloudClient::get_instance().snapshot();
         cJSON *reply = cJSON_CreateObject();
-        cJSON_AddStringToObject(reply, "state", state.xiaozhi_state.c_str());
+        cJSON_AddStringToObject(reply, "state",
+                               state.xiaozhi_checking && state.xiaozhi_code.empty() ? "unknown" :
+                               state.xiaozhi_state.c_str());
         if (!state.xiaozhi_code.empty()) {
             cJSON_AddStringToObject(reply, "code", state.xiaozhi_code.c_str());
             cJSON_AddNumberToObject(reply, "ttl", state.xiaozhi_ttl);
@@ -2462,21 +2468,73 @@ void CloudClient::ignore_ota_notice()
     });
 }
 
-void CloudClient::set_xiaozhi_binding(const std::string &code, bool activated)
+namespace {
+void update_xiaozhi_binding_locked(const std::string &code, bool activated)
 {
     const bool valid = code.size() == 6 && code.find_first_not_of("0123456789") == std::string::npos;
-    std::lock_guard<std::mutex> lock(s_mu);
+    ++s_xiaozhi_binding_revision;
     s_snap.xiaozhi_state = activated ? "activated" : "pending";
     s_snap.xiaozhi_code = valid && !activated ? code : "";
     s_xiaozhi_expires_us = esp_timer_get_time() + 30 * 1000000LL;
+}
+} // namespace
+
+void CloudClient::set_xiaozhi_binding(const std::string &code, bool activated)
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    update_xiaozhi_binding_locked(code, activated);
+    s_xiaozhi_last_query_us = esp_timer_get_time();
 }
 
 void CloudClient::clear_xiaozhi_binding()
 {
     std::lock_guard<std::mutex> lock(s_mu);
+    ++s_xiaozhi_binding_revision;
+    s_xiaozhi_last_query_us = -15 * 1000000LL;
     s_snap.xiaozhi_code.clear();
     s_snap.xiaozhi_state = s_snap.xiaozhi_state.starts_with("pending") ? "pending_offline" : "offline";
     s_xiaozhi_expires_us = 0;
+}
+
+void CloudClient::refresh_xiaozhi_binding(bool immediate)
+{
+    using XiaoZhi = esp_brookesia::service::helper::XiaoZhi;
+    using esp_brookesia::service::FunctionResult;
+    wifi_ap_record_t ap{};
+    if (!XiaoZhi::is_available() || watch_intercom::busy() || ai_agents_conversation_active() ||
+        esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return;
+
+    uint32_t revision;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (s_snap.xiaozhi_checking ||
+            (!immediate && esp_timer_get_time() - s_xiaozhi_last_query_us < 15 * 1000000LL)) return;
+        s_snap.xiaozhi_checking = true;
+        revision = s_xiaozhi_binding_revision;
+    }
+    const auto on_result = [revision](FunctionResult &&result) {
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_snap.xiaozhi_checking = false;
+        if (revision != s_xiaozhi_binding_revision) return;
+        s_xiaozhi_last_query_us = esp_timer_get_time();
+        if (result.success && result.has_data()) {
+            const auto &info = result.get_data<boost::json::object>();
+            const bool activated = info.at("state").as_string() == "activated";
+            const auto *code = info.if_contains("code");
+            update_xiaozhi_binding_locked(code ? std::string(code->as_string()) : "", activated);
+            ESP_LOGI(TAG, "XiaoZhi binding checked: %s, code available=%d",
+                     s_snap.xiaozhi_state.c_str(), !s_snap.xiaozhi_code.empty());
+        } else if (s_snap.xiaozhi_state != "pending") {
+            s_snap.xiaozhi_state = "unknown";
+            s_snap.xiaozhi_code.clear();
+            s_xiaozhi_expires_us = 0;
+            ESP_LOGW(TAG, "XiaoZhi binding check unavailable");
+        }
+    };
+    if (!XiaoZhi::call_function_async(XiaoZhi::FunctionId::QueryBinding, on_result)) {
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_snap.xiaozhi_checking = false;
+    }
 }
 
 void CloudClient::request_local_unbind()
