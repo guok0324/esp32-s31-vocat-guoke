@@ -144,11 +144,6 @@ void ScreenControlCenter::build_ui()
     if (status_pill_) {
         lv_obj_set_height(status_pill_, 24);
     }
-    if (status_banner_label_) {
-        lv_obj_set_width(status_banner_label_, 118);
-        lv_label_set_long_mode(status_banner_label_, LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_align(status_banner_label_, LV_TEXT_ALIGN_CENTER, 0);
-    }
 
     /* Fixed-height layout keeps the controls inside the round panel. */
     scroll_ = lv_obj_create(panel_);

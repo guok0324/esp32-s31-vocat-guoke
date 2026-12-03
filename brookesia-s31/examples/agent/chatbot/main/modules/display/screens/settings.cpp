@@ -1351,9 +1351,9 @@ void ScreenSettings::refresh_cloud_and_about()
             (activated ? "小智已绑定" : "等待绑定码") :
             cs.xiaozhi_code.substr(0, 3) + " " + cs.xiaozhi_code.substr(3);
         lv_label_set_text(label_xiaozhi_code_, code.c_str());
-        lv_label_set_text(label_xiaozhi_hint_, activated ? "解除绑定请到小智官网\n智能体 → 设备列表 → 解绑" :
+        lv_label_set_text(label_xiaozhi_hint_, activated ? "请在小智官网解绑\n解绑后重启获取新码" :
             cs.xiaozhi_state.ends_with("offline") ? "请连接 Wi-Fi 后再试" :
-            "xiaozhi.me/console/agents\n智能体 → 添加设备");
+            "xiaozhi.me/console/agents\n在智能体内添加设备");
     }
 
     if (label_monitor_value_) lv_label_set_text(label_monitor_value_, watch_config::get().monitor_auto_open ? "开启" : "关闭");
