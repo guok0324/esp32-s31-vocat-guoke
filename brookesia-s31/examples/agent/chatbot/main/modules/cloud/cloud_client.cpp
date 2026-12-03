@@ -2469,21 +2469,28 @@ void CloudClient::ignore_ota_notice()
 }
 
 namespace {
-void update_xiaozhi_binding_locked(const std::string &code, bool activated)
+bool update_xiaozhi_binding_locked(const std::string &code, bool activated)
 {
     const bool valid = code.size() == 6 && code.find_first_not_of("0123456789") == std::string::npos;
+    const char *state = activated ? "activated" : "pending";
+    const bool changed = s_snap.xiaozhi_state != state;
     ++s_xiaozhi_binding_revision;
-    s_snap.xiaozhi_state = activated ? "activated" : "pending";
+    s_snap.xiaozhi_state = state;
     s_snap.xiaozhi_code = valid && !activated ? code : "";
     s_xiaozhi_expires_us = esp_timer_get_time() + 30 * 1000000LL;
+    return changed;
 }
 } // namespace
 
 void CloudClient::set_xiaozhi_binding(const std::string &code, bool activated)
 {
-    std::lock_guard<std::mutex> lock(s_mu);
-    update_xiaozhi_binding_locked(code, activated);
-    s_xiaozhi_last_query_us = esp_timer_get_time();
+    bool changed;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        changed = update_xiaozhi_binding_locked(code, activated);
+        s_xiaozhi_last_query_us = esp_timer_get_time();
+    }
+    if (changed) ai_agents_refresh_bt_emote_banner();
 }
 
 void CloudClient::clear_xiaozhi_binding()
@@ -2513,7 +2520,7 @@ void CloudClient::refresh_xiaozhi_binding(bool immediate)
         revision = s_xiaozhi_binding_revision;
     }
     const auto on_result = [revision](FunctionResult &&result) {
-        std::lock_guard<std::mutex> lock(s_mu);
+        std::unique_lock<std::mutex> lock(s_mu);
         s_snap.xiaozhi_checking = false;
         if (revision != s_xiaozhi_binding_revision) return;
         s_xiaozhi_last_query_us = esp_timer_get_time();
@@ -2521,9 +2528,11 @@ void CloudClient::refresh_xiaozhi_binding(bool immediate)
             const auto &info = result.get_data<boost::json::object>();
             const bool activated = info.at("state").as_string() == "activated";
             const auto *code = info.if_contains("code");
-            update_xiaozhi_binding_locked(code ? std::string(code->as_string()) : "", activated);
+            const bool changed = update_xiaozhi_binding_locked(code ? std::string(code->as_string()) : "", activated);
             ESP_LOGI(TAG, "XiaoZhi binding checked: %s, code available=%d",
                      s_snap.xiaozhi_state.c_str(), !s_snap.xiaozhi_code.empty());
+            lock.unlock();
+            if (changed) ai_agents_refresh_bt_emote_banner();
         } else if (s_snap.xiaozhi_state != "pending") {
             s_snap.xiaozhi_state = "unknown";
             s_snap.xiaozhi_code.clear();

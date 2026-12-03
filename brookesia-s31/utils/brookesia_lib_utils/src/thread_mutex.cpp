@@ -23,6 +23,8 @@
 namespace {
 
 constexpr uint32_t MUTEX_ALLOC_CAPS = MALLOC_CAP_DEFAULT | MALLOC_CAP_8BIT;
+// Registry entries are traversed inside a critical section where PSRAM may be inaccessible.
+constexpr uint32_t MUTEX_REGISTRY_ALLOC_CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 
 struct WrappedPthreadMutex {
     SemaphoreHandle_t sem;
@@ -118,7 +120,7 @@ extern "C" int __wrap_pthread_mutex_init(pthread_mutex_t *mutex, const pthread_m
     }
 
     auto *wrapped_mutex = static_cast<WrappedPthreadMutex *>(
-                              heap_caps_malloc(sizeof(WrappedPthreadMutex), MUTEX_ALLOC_CAPS)
+                              heap_caps_malloc(sizeof(WrappedPthreadMutex), MUTEX_REGISTRY_ALLOC_CAPS)
                           );
     if (wrapped_mutex == nullptr) {
         return ENOMEM;

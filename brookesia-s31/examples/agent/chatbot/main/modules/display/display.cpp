@@ -1091,6 +1091,7 @@ bool Display::start_expression_emote_assets()
 }
 
 extern bool ai_agents_is_any_music_playing();
+extern bool ai_agents_xiaozhi_binding_banner_visible();
 
 bool Display::start_gesture()
 {
@@ -1202,9 +1203,15 @@ void Display::handle_gesture(const GestureInfo &info)
         if (is_follow_drag() && !follow_settling_) {
             handle_follow_release(info);
         } else if (!gesture_consumed_ && !gesture_moved_ && !is_input_locked() && !follow_settling_ &&
-                   info.flags_short_duration && ai_agents_is_any_music_playing() &&
+                   info.flags_short_duration &&
                    ui_state_machine_->get_current_state() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
-            trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenMusic));
+            // The 360 px Emote artwork puts the status label at x=100..259, y=40..79.
+            if (ai_agents_xiaozhi_binding_banner_visible() &&
+                info.start_x >= 100 && info.start_x < 260 && info.start_y >= 36 && info.start_y < 84) {
+                open_binding_or_update(true);
+            } else if (ai_agents_is_any_music_playing()) {
+                trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenMusic));
+            }
         }
         gesture_consumed_ = true;
         return;

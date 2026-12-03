@@ -578,8 +578,7 @@ void AI_Agents::process_agent_general_suspend_status_changed()
 
 bool AI_Agents::start_agent()
 {
-    // Only dispatch Activate once per boot; subsequent reconnects jump straight to Start
-    // so swiping desktop / Wi-Fi hiccups never flash "激活小智中" on the Emote page.
+    // Subsequent reconnects can start the existing agent without running activation again.
     if (!s_agent_activated_once.load(std::memory_order_acquire)) {
         auto activate_handler = [this](service::FunctionResult && result) {
             if (!result.success) {
@@ -630,7 +629,8 @@ std::string s_bt_music_title;
 
 std::atomic<bool> s_local_music_playing{false};
 std::string s_local_music_title;
-std::atomic<bool> s_emote_music_banner_shown{false};
+enum class EmoteBanner { None, Activity, XiaoZhiBinding };
+std::atomic<EmoteBanner> s_emote_banner{EmoteBanner::None};
 std::atomic<bool> s_should_resume_local_music{false};
 std::string s_local_music_url;
 std::string s_paused_local_music_url;
@@ -652,13 +652,18 @@ bool ai_agents_is_any_music_playing()
            s_local_music_playing.load(std::memory_order_acquire);
 }
 
+bool ai_agents_xiaozhi_binding_banner_visible()
+{
+    return s_emote_banner.load() == EmoteBanner::XiaoZhiBinding;
+}
+
 void ai_agents_refresh_bt_emote_banner()
 {
     if (!EmoteHelper::is_available()) {
         return;
     }
     if (watch_cloud::CloudClient::get_instance().viewing()) {
-        s_emote_music_banner_shown.store(true);
+        s_emote_banner.store(EmoteBanner::Activity);
         EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEventMessage,
             BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Music), std::string("远程查看中～"));
         return;
@@ -667,10 +672,16 @@ void ai_agents_refresh_bt_emote_banner()
     if (s_agent_awake.load(std::memory_order_acquire)) {
         return;
     }
+    if (watch_cloud::CloudClient::get_instance().snapshot().xiaozhi_state.starts_with("pending")) {
+        s_emote_banner.store(EmoteBanner::XiaoZhiBinding);
+        EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEventMessage,
+            BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Music), std::string("未绑定小智"));
+        return;
+    }
     const bool bt_on = s_bt_music_playing.load(std::memory_order_acquire);
     const bool local_on = s_local_music_playing.load(std::memory_order_acquire);
     if (!bt_on && !local_on) {
-        if (s_emote_music_banner_shown.exchange(false, std::memory_order_acq_rel)) {
+        if (s_emote_banner.exchange(EmoteBanner::None) != EmoteBanner::None) {
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEventMessage,
                 BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Idle));
         }
@@ -695,7 +706,7 @@ void ai_agents_refresh_bt_emote_banner()
             msg = !loc_t.empty() ? ("正在播放: " + loc_t) : "音乐播放中 · 点此进入";
         }
     }
-    s_emote_music_banner_shown.store(true, std::memory_order_release);
+    s_emote_banner.store(EmoteBanner::Activity);
     EmoteHelper::call_function_async(
         EmoteHelper::FunctionId::SetEventMessage,
         BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Music),
@@ -975,10 +986,6 @@ void AI_Agents::process_emote_when_general_action_triggered()
         case AgentHelper::GeneralAction::Activate:
             if (!s_agent_activated_once.load(std::memory_order_acquire)) {
                 EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "winking");
-                EmoteHelper::call_function_async(
-                    EmoteHelper::FunctionId::SetEventMessage,
-                    BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "激活小智中"
-                );
             }
             break;
         case AgentHelper::GeneralAction::Start:
@@ -1046,7 +1053,7 @@ void AI_Agents::process_emote_when_general_action_triggered()
             s_hold_emoji_after_navigation.store(false);
             s_agent_awake.store(true, std::memory_order_release);
             s_has_agent_speech_text.store(false, std::memory_order_release);
-            s_emote_music_banner_shown.store(false, std::memory_order_release);
+            s_emote_banner.store(EmoteBanner::None);
             is_sleeping_ = false;
             is_speaking_ = false;
             EmoteHelper::call_function_async(
@@ -1136,7 +1143,7 @@ void AI_Agents::process_emote_when_general_event_happened()
             is_speaking_ = false;
             s_agent_awake.store(true, std::memory_order_release);
             s_has_agent_speech_text.store(false, std::memory_order_release);
-            s_emote_music_banner_shown.store(false, std::memory_order_release);
+            s_emote_banner.store(EmoteBanner::None);
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
             EmoteHelper::call_function_async(
                 EmoteHelper::FunctionId::SetEventMessage,
@@ -1154,7 +1161,7 @@ void AI_Agents::process_emote_when_general_event_happened()
                 EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "sleepy");
             }
             if (!is_suspended()) {
-                if (ai_agents_is_any_music_playing()) {
+                if (ai_agents_is_any_music_playing() || ai_agents_xiaozhi_binding_banner_visible()) {
                     ai_agents_refresh_bt_emote_banner();
                 } else {
                     EmoteHelper::call_function_async(
@@ -1172,7 +1179,7 @@ void AI_Agents::process_emote_when_general_event_happened()
             s_agent_awake.store(false, std::memory_order_release);
             s_has_agent_speech_text.store(false, std::memory_order_release);
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
-            if (ai_agents_is_any_music_playing()) {
+            if (ai_agents_is_any_music_playing() || ai_agents_xiaozhi_binding_banner_visible()) {
                 ai_agents_refresh_bt_emote_banner();
             } else {
                 EmoteHelper::call_function_async(
