@@ -397,7 +397,7 @@ void GeneralServices::start_bt_speaker()
 
     BtSpeakerHelper::Config config{
         .device = {
-            .device_name = "ESP-Brookesia",
+            .device_name = "ESP-VoCat-S31",
             .discoverable = true,
             .connectable = true,
         },

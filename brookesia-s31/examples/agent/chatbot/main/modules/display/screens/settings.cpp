@@ -588,7 +588,7 @@ void ScreenSettings::build_ui()
         static_cast<ScreenSettings *>(lv_event_get_user_data(event))->show_page(Page::XiaoZhi);
     }, this, &label_xiaozhi_value_);
     create_separator(card);
-    create_row(card, ICON_WIFI, "自动打开查看页", C_BLUE, [](lv_event_t *event) {
+    create_row(card, ICON_WIFI, "监控全屏提示", C_BLUE, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) return;
         auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
         watch_config::update_and_save([](watch_config::Config &cfg) { cfg.monitor_auto_open = !cfg.monitor_auto_open; });
@@ -916,14 +916,14 @@ void ScreenSettings::build_ui()
     lv_obj_set_flex_flow(cloud_id_card_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(cloud_id_card_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_gap(cloud_id_card_, 10, 0);
-    lv_obj_align(cloud_id_card_, LV_ALIGN_TOP_MID, 0, 76);
+    lv_obj_align(cloud_id_card_, LV_ALIGN_TOP_MID, 0, 100);
     lv_obj_remove_flag(cloud_id_card_, LV_OBJ_FLAG_SCROLLABLE);
 
     label_cloud_cid_cap_ = lv_label_create(cloud_id_card_);
     lv_obj_set_style_text_font(label_cloud_cid_cap_, &font_ui_14, 0);
     lv_obj_set_style_text_color(label_cloud_cid_cap_, col(watch_ui::theme().accent_fg), 0);
     lv_obj_set_style_text_opa(label_cloud_cid_cap_, LV_OPA_80, 0);
-    lv_label_set_text(label_cloud_cid_cap_, "设备号 · vocat.yqreal.top");
+    lv_label_set_text(label_cloud_cid_cap_, "vocat.yqreal.top/console");
 
     label_cloud_cid_val_ = lv_label_create(cloud_id_card_);
     lv_obj_set_style_text_font(label_cloud_cid_val_, &font_ui_20, 0);
@@ -932,20 +932,20 @@ void ScreenSettings::build_ui()
     lv_label_set_text(label_cloud_cid_val_, perm_id.c_str());
 
     label_cloud_status_ = lv_label_create(page_cloud_);
-    lv_obj_set_width(label_cloud_status_, 236);
-    lv_label_set_long_mode(label_cloud_status_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(label_cloud_status_, 228);
+    lv_label_set_long_mode(label_cloud_status_, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(label_cloud_status_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(label_cloud_status_, &font_ui_14, 0);
     lv_obj_set_style_text_color(label_cloud_status_, col(watch_ui::theme().text_sub), 0);
     lv_label_set_text(label_cloud_status_, "正在获取云端状态…");
-    lv_obj_align(label_cloud_status_, LV_ALIGN_TOP_MID, 0, 178);
+    lv_obj_align(label_cloud_status_, LV_ALIGN_TOP_MID, 0, 193);
 
     btn_cloud_action_ = lv_obj_create(page_cloud_);
     style_reset(btn_cloud_action_);
-    lv_obj_set_size(btn_cloud_action_, 188, 46);
+    lv_obj_set_size(btn_cloud_action_, 188, 48);
     lv_obj_set_style_radius(btn_cloud_action_, 23, 0);
     lv_obj_set_style_bg_opa(btn_cloud_action_, LV_OPA_COVER, 0);
-    lv_obj_align(btn_cloud_action_, LV_ALIGN_TOP_MID, 0, 238);
+    lv_obj_align(btn_cloud_action_, LV_ALIGN_TOP_MID, 0, 255);
     lv_obj_add_flag(btn_cloud_action_, LV_OBJ_FLAG_CLICKABLE);
     label_cloud_btn_ = lv_label_create(btn_cloud_action_);
     lv_obj_set_style_text_font(label_cloud_btn_, &font_ui_20, 0);
@@ -1351,9 +1351,9 @@ void ScreenSettings::refresh_cloud_and_about()
             (activated ? "小智已绑定" : "等待绑定码") :
             cs.xiaozhi_code.substr(0, 3) + " " + cs.xiaozhi_code.substr(3);
         lv_label_set_text(label_xiaozhi_code_, code.c_str());
-        lv_label_set_text(label_xiaozhi_hint_, activated ? "回到表盘开始对话" :
+        lv_label_set_text(label_xiaozhi_hint_, activated ? "解除绑定请到小智官网\n智能体 → 设备列表 → 解绑" :
             cs.xiaozhi_state.ends_with("offline") ? "请连接 Wi-Fi 后再试" :
-            "xiaozhi.me\n智能体 → 添加设备");
+            "xiaozhi.me/console/agents\n智能体 → 添加设备");
     }
 
     if (label_monitor_value_) lv_label_set_text(label_monitor_value_, watch_config::get().monitor_auto_open ? "开启" : "关闭");
@@ -1758,7 +1758,7 @@ bool ScreenSettings::init_bluetooth()
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
     if (BtSpeakerHelper::is_available()) {
-        bt_name_ = "ESP-Brookesia";
+        bt_name_ = "ESP-VoCat-S31";
         auto cfg_res = BtSpeakerHelper::call_function_sync<boost::json::object>(
                            BtSpeakerHelper::FunctionId::GetConfig);
         if (cfg_res) {

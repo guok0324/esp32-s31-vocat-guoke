@@ -31,7 +31,7 @@ extern lv_font_t font_ui_14;
 extern lv_font_t font_ui_20;
 
 namespace {
-constexpr const char *kProvisionSsid = "ESP32-S31 喵伴-guok0324";
+constexpr const char *kProvisionSsid = "ESP-VoCat-S31";
 lv_obj_t *setup_page = nullptr;
 lv_obj_t *setup_status = nullptr;
 lv_obj_t *setup_exit = nullptr;

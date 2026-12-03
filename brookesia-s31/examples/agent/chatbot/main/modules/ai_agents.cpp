@@ -39,6 +39,7 @@
 #include "modules/web/web_console.hpp"
 #include "ai_agents.hpp"
 #include "wifi_provisioning.hpp"
+#include "modules/cloud/intercom.hpp"
 
 using namespace esp_brookesia;
 
@@ -906,6 +907,16 @@ void AI_Agents::process_bt_speaker_events()
             }
             if (!should_resume_bt_speaker_ && (!prev_playing || title_changed)) {
                 ai_agents_refresh_bt_emote_banner();
+            }
+            if (!prev_playing && !should_resume_bt_speaker_) {
+                Display::get_instance().send_display_task([]() {
+                    auto &display = Display::get_instance();
+                    if (display.current_screen_name() == "Emote" &&
+                        !WifiProvisioning::get_instance().setup_open() && !watch_intercom::foreground_call() &&
+                        !watch_intercom::monitor_page_visible()) {
+                        display.trigger_ui_action("OpenMusic");
+                    }
+                });
             }
         } else if (prev_playing && !should_resume_bt_speaker_) {
             ai_agents_refresh_bt_emote_banner();

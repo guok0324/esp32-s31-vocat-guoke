@@ -18,7 +18,6 @@
 #include "private/utils.hpp"
 #include "brookesia/service_helper.hpp"
 #include "brookesia/service_helper/media/bt_speaker.hpp"
-#include "modules/alarm/alarm_manager.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_transition.hpp"
@@ -147,27 +146,21 @@ void ScreenControlCenter::build_ui()
     }
     if (status_banner_label_) {
         lv_obj_set_width(status_banner_label_, 118);
-        lv_label_set_long_mode(status_banner_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
+        lv_label_set_long_mode(status_banner_label_, LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_align(status_banner_label_, LV_TEXT_ALIGN_CENTER, 0);
     }
 
-    /* Circular-safe vertically scrollable viewport strictly inside r_safe=166 (y=58..298, chord>=232px) */
+    /* Fixed-height layout keeps the controls inside the round panel. */
     scroll_ = lv_obj_create(panel_);
     lv_obj_remove_style_all(scroll_);
-    lv_obj_set_size(scroll_, 360, 240);
-    lv_obj_set_pos(scroll_, 0, 58);
-    lv_obj_add_flag(scroll_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(scroll_, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(scroll_, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_style_pad_bottom(scroll_, 36, 0);
-    lv_obj_add_event_cb(scroll_, [](lv_event_t *) {
-        Display::get_instance().notify_scroll_activity();
-    }, LV_EVENT_SCROLL, nullptr);
+    lv_obj_set_size(scroll_, 360, 244);
+    lv_obj_set_pos(scroll_, 0, 65);
+    lv_obj_remove_flag(scroll_, LV_OBJ_FLAG_SCROLLABLE);
 
     /* Helper: crisp 66x56 solid rounded-square tactile tile (3 tiles + 2x9px gaps = 216px, zero ring clipping!) */
     auto make_circle_tile = [&](int cx, int cy, const char *sym, const lv_font_t *fnt,
                                 lv_obj_t **btn_out, lv_obj_t **ico_out) {
-        constexpr int kW = 66;
+        constexpr int kW = 72;
         constexpr int kH = 56;
         lv_obj_t *b = lv_obj_create(scroll_);
         lv_obj_remove_style_all(b);
@@ -191,9 +184,9 @@ void ScreenControlCenter::build_ui()
 
     /* ================= Row 1 (cy = 32): Wi-Fi | Battery | Bluetooth ================= */
     constexpr int kR1Y = 32;
-    constexpr int kC1X = 105;
+    constexpr int kC1X = 98;
     constexpr int kC2X = 180;
-    constexpr int kC3X = 255;
+    constexpr int kC3X = 262;
 
     /* (1,1) Wi-Fi: short click toggles, long press enters WifiList & returns to CC */
     make_circle_tile(kC1X, kR1Y, WI_WIFI, &font_icons_28, &wifi_btn_, &wifi_icon_);
@@ -228,7 +221,7 @@ void ScreenControlCenter::build_ui()
     /* (1,2) Crisp Solid Battery Readout Tile (66x56 — outer 356px OrbitalRing displays the progress arc;
      * zero cramped inner ring so the charging bolt and percentage never collide!) */
     {
-        constexpr int kW = 66;
+        constexpr int kW = 72;
         constexpr int kH = 56;
         lv_obj_t *ring_box = lv_obj_create(scroll_);
         lv_obj_remove_style_all(ring_box);
@@ -327,13 +320,13 @@ void ScreenControlCenter::build_ui()
     }, LV_EVENT_SHORT_CLICKED, nullptr);
 
     /* ================= Equal-Width Full Capsule Sliders (216x42 — 20px+ clearance from outer ring!) ================= */
-    constexpr int kSlW = 216;
-    constexpr int kSlH = 42;
+    constexpr int kSlW = 236;
+    constexpr int kSlH = 46;
 
     /* Brightness Capsule Slider (y = 132 -> screen y=190..232) */
     bright_slider_ = lv_slider_create(scroll_);
     lv_obj_set_size(bright_slider_, kSlW, kSlH);
-    lv_obj_set_pos(bright_slider_, (round_ui::kScreenSize - kSlW) / 2, 132);
+    lv_obj_set_pos(bright_slider_, (round_ui::kScreenSize - kSlW) / 2, 139);
     lv_slider_set_range(bright_slider_, kMinBrightness, kMaxBrightness);
     lv_slider_set_value(bright_slider_, brightness_, LV_ANIM_OFF);
     lv_obj_set_ext_click_area(bright_slider_, 10);
@@ -395,7 +388,7 @@ void ScreenControlCenter::build_ui()
     /* Volume Capsule Slider (y = 182 -> screen y=240..282, IDENTICAL 216x42 width/height, zero ring clipping!) */
     vol_slider_ = lv_slider_create(scroll_);
     lv_obj_set_size(vol_slider_, kSlW, kSlH);
-    lv_obj_set_pos(vol_slider_, (round_ui::kScreenSize - kSlW) / 2, 182);
+    lv_obj_set_pos(vol_slider_, (round_ui::kScreenSize - kSlW) / 2, 195);
     lv_slider_set_range(vol_slider_, kMinVolume, kMaxVolume);
     lv_slider_set_value(vol_slider_, volume_, LV_ANIM_OFF);
     lv_obj_set_ext_click_area(vol_slider_, 10);
@@ -455,51 +448,6 @@ void ScreenControlCenter::build_ui()
     lv_obj_add_event_cb(vol_slider_, vol_cb, LV_EVENT_RELEASED, this);
     lv_obj_add_event_cb(vol_slider_, vol_cb, LV_EVENT_PRESS_LOST, this);
 
-    /* ================= Scrollable Cloud Reminder Card (y = 236, W = 216, tap -> Notification Center) ================= */
-    notif_card_ = lv_obj_create(scroll_);
-    lv_obj_remove_style_all(notif_card_);
-    lv_obj_set_size(notif_card_, kSlW, 64);
-    lv_obj_set_pos(notif_card_, (round_ui::kScreenSize - kSlW) / 2, 236);
-    lv_obj_set_style_radius(notif_card_, 20, 0);
-    lv_obj_set_style_bg_opa(notif_card_, LV_OPA_COVER, 0);
-    lv_obj_add_flag(notif_card_, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(notif_card_, LV_OBJ_FLAG_SCROLL_CHAIN);
-    lv_obj_remove_flag(notif_card_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(notif_card_, [](lv_event_t *) {
-        if (!Display::get_instance().is_click_allowed()) return;
-        std::string active, err;
-        (void)Display::get_instance().open_app("notifications", active, err, false);
-    }, LV_EVENT_CLICKED, nullptr);
-
-    notif_stripe_ = watch_ui::create_accent_stripe(notif_card_, 36, watch_ui::theme().accent, 10);
-
-    notif_title_lbl_ = lv_label_create(notif_card_);
-    lv_obj_set_style_text_font(notif_title_lbl_, &font_ui_14, 0);
-    lv_label_set_text(notif_title_lbl_, "云端提醒");
-    lv_obj_set_pos(notif_title_lbl_, 22, 11);
-
-    notif_badge_ = lv_obj_create(notif_card_);
-    lv_obj_remove_style_all(notif_badge_);
-    lv_obj_set_size(notif_badge_, LV_SIZE_CONTENT, 20);
-    lv_obj_set_style_radius(notif_badge_, 10, 0);
-    lv_obj_set_style_bg_opa(notif_badge_, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_hor(notif_badge_, 8, 0);
-    lv_obj_align(notif_badge_, LV_ALIGN_TOP_RIGHT, -12, 10);
-    lv_obj_remove_flag(notif_badge_, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(notif_badge_, LV_OBJ_FLAG_SCROLLABLE);
-
-    notif_badge_lbl_ = lv_label_create(notif_badge_);
-    lv_obj_set_style_text_font(notif_badge_lbl_, &font_ui_14, 0);
-    lv_label_set_text(notif_badge_lbl_, "0 条");
-    lv_obj_center(notif_badge_lbl_);
-
-    notif_body_lbl_ = lv_label_create(notif_card_);
-    lv_obj_set_style_text_font(notif_body_lbl_, &font_ui_14, 0);
-    lv_obj_set_width(notif_body_lbl_, kSlW - 34);
-    lv_label_set_long_mode(notif_body_lbl_, LV_LABEL_LONG_DOT);
-    lv_label_set_text(notif_body_lbl_, "暂无云端提醒 · 点击查看");
-    lv_obj_set_pos(notif_body_lbl_, 22, 35);
-
     apply_theme_styles();
 }
 
@@ -529,17 +477,6 @@ void ScreenControlCenter::apply_theme_styles()
     /* Rich warm burnt-amber (0xD97706) ensures >=4.6:1 contrast for crisp white slider text at every % */
     watch_ui::style_capsule_slider(bright_slider_, 0xD97706);
     watch_ui::style_capsule_slider(vol_slider_, t.accent);
-    if (notif_card_) {
-        watch_ui::apply_theme_card(notif_card_, true, 20);
-        watch_ui::apply_theme_press(notif_card_);
-    }
-    if (notif_stripe_) lv_obj_set_style_bg_color(notif_stripe_, col(t.accent), 0);
-    if (notif_title_lbl_) lv_obj_set_style_text_color(notif_title_lbl_, col(t.text), 0);
-    if (notif_body_lbl_) lv_obj_set_style_text_color(notif_body_lbl_, col(t.text_sub), 0);
-    update_cloud_reminder_card();
-    update_wifi_ui();
-    update_bt_ui();
-    update_mute_ui();
 }
 
 void ScreenControlCenter::destroy_ui()
@@ -554,7 +491,6 @@ void ScreenControlCenter::destroy_ui()
     bt_btn_ = bt_icon_ = mute_btn_ = mute_icon_ = nullptr;
     weather_btn_ = weather_icon_ = weather_temp_label_ = settings_btn_ = settings_icon_ = nullptr;
     bright_slider_ = bright_val_label_ = vol_slider_ = vol_icon_label_ = vol_val_label_ = nullptr;
-    notif_card_ = notif_stripe_ = notif_badge_ = notif_badge_lbl_ = notif_title_lbl_ = notif_body_lbl_ = nullptr;
 }
 
 void ScreenControlCenter::subscribe_services()
@@ -756,33 +692,6 @@ void ScreenControlCenter::refresh_battery()
     } else {
         if (batt_bolt_line_) lv_obj_add_flag(batt_bolt_line_, LV_OBJ_FLAG_HIDDEN);
         if (batt_sub_label_) lv_obj_remove_flag(batt_sub_label_, LV_OBJ_FLAG_HIDDEN);
-    }
-}
-
-void ScreenControlCenter::update_cloud_reminder_card()
-{
-    if (!notif_card_ || !notif_badge_ || !notif_badge_lbl_ || !notif_body_lbl_) return;
-    const auto &t = watch_ui::theme();
-    const auto alerts = watch_alarm::AlarmManager::get_instance().list_notifications();
-    char bbuf[20];
-    if (alerts.empty()) {
-        std::snprintf(bbuf, sizeof(bbuf), "暂无");
-        lv_obj_set_style_bg_color(notif_badge_, col(t.surface), 0);
-        lv_obj_set_style_text_color(notif_badge_lbl_, col(t.text_sub), 0);
-        lv_label_set_text(notif_badge_lbl_, bbuf);
-        lv_label_set_text(notif_body_lbl_, "下滑可查收云端推送与日程");
-    } else {
-        std::snprintf(bbuf, sizeof(bbuf), "%u 条", static_cast<unsigned>(alerts.size()));
-        lv_obj_set_style_bg_color(notif_badge_, col(t.accent), 0);
-        lv_obj_set_style_text_color(notif_badge_lbl_, col(t.accent_fg), 0);
-        lv_label_set_text(notif_badge_lbl_, bbuf);
-        const auto &top = alerts.front();
-        std::string preview = top.title;
-        if (!top.body.empty()) {
-            preview += " · " + top.body;
-        }
-        preview = watch_ui::sanitize_text(preview, &font_ui_14);
-        lv_label_set_text(notif_body_lbl_, preview.empty() ? "收到新云端提醒" : preview.c_str());
     }
 }
 
@@ -1006,16 +915,11 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
         build_ui();
     }
     apply_theme_styles();
-    if (scroll_ && from_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
-        lv_obj_scroll_to_y(scroll_, 0, LV_ANIM_OFF);
-    }
-
     refresh_volume();
     refresh_battery();
     update_wifi_ui();
     update_bt_ui();
     update_weather_tile();
-    update_cloud_reminder_card();
     update_status_banner();
     refresh_wifi_state();
     refresh_bt_state();
@@ -1038,7 +942,6 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
             if (Display::get_instance().is_follow_drag()) return;
             self->refresh_battery();
             self->update_weather_tile();
-            self->update_cloud_reminder_card();
             self->update_status_banner();
         }, 2000, this);
     }

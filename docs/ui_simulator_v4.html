@@ -310,6 +310,12 @@
   }
   .w-prog-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--w-sub); }
   .w-transport { display: flex; align-items: center; justify-content: center; gap: 20px; }
+  .firmware-page { position: absolute; inset: 0; text-align: center; }
+  .firmware-label { position: absolute; left: 50%; transform: translateX(-50%); margin: 0; }
+  .firmware-back {
+    position: absolute; top: 38px; left: 77px; width: 48px; height: 48px; border: 0;
+    display: grid; place-items: center; border-radius: 50%; color: var(--w-text); background: var(--w-surface);
+  }
   .w-tbtn {
     width: 48px; height: 48px; border-radius: 50%;
     border: 0; background: var(--w-surface); color: var(--w-text);
@@ -395,9 +401,9 @@
   .w-seg button.on { background: var(--w-accent); color: var(--w-accent-fg); }
 
   /* Control Center Tiles (solid borderless!) */
-  .cc-grid { display: grid; grid-template-columns: repeat(3, 64px); gap: 8px; margin: 8px 0; }
+  .cc-grid { display: grid; grid-template-columns: repeat(3, 72px); gap: 10px; margin: 8px 0; }
   .cc-tile {
-    width: 64px; height: 54px; border-radius: 18px;
+    width: 72px; height: 56px; border-radius: 18px;
     border: 0; background: var(--w-surface); color: var(--w-sub);
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
     font-size: 11.5px; font-weight: 600; transition: background-color 140ms, color 140ms;
@@ -608,8 +614,8 @@
 const THEMES = [
   {
     id: 0, name: '玄黑精密表盘', sub: '深邃表镜 · 冰电蓝焦点',
-    bg: '#080B10', surface: '#141A24', surfaceHi: '#1D2634', track: '#1B2432', rim: '#27384D',
-    text: '#F7FAFF', subText: '#8C9BA5', accent: '#39BEF7', accentFg: '#04131C',
+    bg: '#000000', surface: '#181C21', surfaceHi: '#212831', track: '#182029', rim: '#314152',
+    text: '#F7FAFF', subText: '#8C9BA5', accent: '#39BEF7', accentFg: '#000810',
     accentDim: 'rgba(57,190,247,0.16)', accent2: '#21C65A', glow: 'rgba(57,190,247,0.42)',
     swatches: ['#080B10', '#39BEF7', '#21C65A'],
   },
@@ -680,6 +686,7 @@ const PLAYLIST = [
 const SCREENS = [
   { id: 'setup', label: '首次连接 Wi-Fi' },
   { id: 'setup_qr', label: '二维码配网' },
+  { id: 'cloud_setup', label: '首次绑定云端' },
   { id: 'xiaozhi', label: '小智绑定' },
   { id: 'remote_view', label: '远程查看' },
   { id: 'music', label: '音乐 · 主屏' },
@@ -801,34 +808,51 @@ function renderScreenHtml(scrId) {
   const watchButton = (text, action, primary = false) =>
     `<button type="button" class="w-pill-btn ${primary ? 'accent' : ''}" style="min-height:48px"
       data-act="${action}" data-hit>${text}</button>`;
-  if (scrId === 'setup' || scrId === 'setup_qr' || scrId === 'setup_password') {
+  const pageHeader = (text, back) => `${back ? `<button type="button" class="firmware-back" aria-label="返回" data-act="${back}" data-hit>${IC.chevL}</button>` : ''}
+    <strong class="firmware-label" style="top:50px;font-size:20px">${text}</strong>`;
+  if (scrId === 'setup') {
+    const setupButton = (title, action, y, primary = false) => `<button type="button" class="firmware-label w-pill-btn ${primary ? 'accent' : ''}"
+      style="top:${y}px;width:208px;height:48px;border:0;font-size:14px" data-act="${action}" data-hit>${title}</button>`;
+    return `<div class="firmware-page">${pageHeader('连接 Wi-Fi')}
+      ${setupButton('二维码配网','go_setup_qr',122,true)}
+      ${setupButton('输入 Wi-Fi 密码','go_setup_password',184)}
+      ${setupButton('稍后','go_emote',261)}
+    </div>`;
+  }
+  if (scrId === 'setup_qr' || scrId === 'setup_password') {
     const qrPage = scrId === 'setup_qr';
-    const passwordPage = scrId === 'setup_password';
     const joining = st.setupJoining;
     return `<div class="w-page" style="justify-content:center;gap:12px;text-align:center">
       <div class="w-title" style="margin:0">${qrPage ? '二维码配网' : '连接 Wi-Fi'}</div>
       ${qrPage ? `
-        <div style="font-size:14px;line-height:1.45">连接热点：<br>ESP32-S31 喵伴-guok0324</div>
+        <div style="font-size:14px;line-height:1.45">连接热点：<br>ESP-VoCat-S31</div>
         <div style="display:grid;place-items:center;width:116px;height:116px;background:#fff;color:#151515;font-size:14px">二维码位置</div>
         <small style="font-size:14px;color:var(--w-sub)">未弹出网页？打开 192.168.4.1</small>
-        <div style="display:flex;gap:10px">${watchButton('退出配网','go_setup')}${watchButton('模拟已连接','setup_bound',true)}</div>` : passwordPage ? `
+        <div style="display:flex;gap:10px">${watchButton('退出配网','go_setup')}${watchButton('模拟已连接','setup_bound',true)}</div>` : `
         <input type="password" aria-label="Wi-Fi 密码" placeholder="Wi-Fi 密码" style="width:180px;padding:12px;border-radius:10px" />
         ${watchButton('连接','setup_connect',true)}${watchButton('返回','go_setup')}
         ${joining ? `<div class="w-modal"><strong style="font-size:20px">${joining === 'done' ? 'Wi-Fi 已连接' : '正在连接 Wi-Fi…'}</strong>
-          <span style="font-size:14px;color:var(--w-sub)">家庭 Wi-Fi</span></div>` : ''}` : `
-        ${watchButton('二维码配网','go_setup_qr',true)}
-        ${watchButton('输入 Wi-Fi 密码','go_setup_password')}
-        ${watchButton('稍后','go_emote')}`}
+          <span style="font-size:14px;color:var(--w-sub)">家庭 Wi-Fi</span></div>` : ''}`}
+    </div>`;
+  }
+
+  if (scrId === 'cloud_setup') {
+    return `<div class="firmware-page">
+      <strong class="firmware-label" style="top:36px;font-size:20px">绑定云端总控</strong>
+      <div class="firmware-label" style="top:70px;width:250px;font-size:14px;line-height:1.35;color:var(--w-sub)">
+        vocat.yqreal.top/console<br>登录后添加下方设备号</div>
+      <div class="firmware-label" style="top:114px;width:248px;display:grid;gap:10px;padding:14px;border-radius:20px;background:var(--w-surface)">
+        <span style="font-size:14px;color:var(--w-sub)">设备号</span><span style="font-size:20px">VC-XXXX-XXXX-XXXX</span></div>
+      <span class="firmware-label" style="top:208px;width:248px;font-size:14px;color:var(--w-sub)">稍后可在 设置-云端绑定 开启</span>
+      <button type="button" class="firmware-label w-pill-btn" style="top:242px;width:180px;height:48px;border:0;font-size:20px" data-act="go_emote" data-hit>暂不绑定</button>
     </div>`;
   }
 
   if (scrId === 'xiaozhi' || scrId === 'remote_view') {
     const confirmed = st.viewConfirm;
-    return scrId === 'xiaozhi' ? `<div class="w-page" style="justify-content:center;gap:15px;text-align:center">
-      <div class="w-title" style="margin:0">小智绑定</div>
-      <strong style="font-size:28px">${st.xiaozhiActivated ? '小智已绑定' : '012 345'}</strong>
-      <span style="font-size:14px;line-height:1.4;color:var(--w-sub)">${st.xiaozhiActivated ? '回到表盘开始对话' : 'xiaozhi.me<br>智能体 → 添加设备'}</span>
-      ${watchButton(st.xiaozhiActivated ? '完成' : '模拟激活',st.xiaozhiActivated ? 'go_emote' : 'xz_activate',true)}
+    return scrId === 'xiaozhi' ? `<div class="firmware-page">${pageHeader('小智绑定', 'go_settings')}
+      <strong class="firmware-label" style="top:137px;width:230px;font-size:28px">${st.xiaozhiActivated ? '小智已绑定' : '012 345'}</strong>
+      <span class="firmware-label" style="top:203px;width:230px;font-size:14px;line-height:1.4;color:var(--w-sub)">${st.xiaozhiActivated ? '解除绑定请到小智官网<br>智能体 → 设备列表 → 解绑' : 'xiaozhi.me/console/agents<br>智能体 → 添加设备'}</span>
     </div>` : `<div class="w-page" style="justify-content:center;gap:12px;text-align:center">
       <div style="font-size:14px"><i style="display:inline-block;width:8px;height:8px;background:#f7455a;border-radius:50%"></i> 实时</div>
       <div style="color:var(--w-accent)">${IC.cam}</div>
@@ -841,26 +865,25 @@ function renderScreenHtml(scrId) {
 
   if (scrId === 'music') {
     return `
-      ${orbitalSvg({ fast: st.playing, paused: !st.playing })}
-      <div class="w-page" style="justify-content:center;padding-bottom:14px;">
-        <div class="w-top-pill" style="margin-top:0;margin-bottom:14px;">${tr.artist}</div>
-        <div style="font-size:21px;font-weight:800;color:var(--w-text);max-width:240px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;">
+      <div class="firmware-page">
+        <span class="firmware-label" style="top:32px;font-size:14px;color:var(--w-sub)">音乐</span>
+        <div class="firmware-label" style="top:62px;width:236px;font-size:20px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
           ${tr.title}
         </div>
-        <div class="w-eq ${st.playing ? '' : 'is-paused'}" style="margin:20px 0 18px;" aria-hidden="true">
+        <div class="firmware-label" style="top:90px;width:226px;font-size:14px;color:var(--w-sub)">${tr.artist}</div>
+        <div class="firmware-label w-eq ${st.playing ? '' : 'is-paused'}" style="top:118px;height:52px;" aria-hidden="true">
           <span></span><span></span><span></span><span></span><span></span>
         </div>
-        <div class="w-prog-wrap" style="margin-bottom:20px;">
-          <div class="w-prog-bar" id="wMusicProg" data-hit><div class="w-prog-fill" style="width:${st.progress}%"></div></div>
-          <div class="w-prog-meta mono"><span>02:01</span><span>${tr.dur}</span></div>
+        <div class="firmware-label w-prog-wrap" style="top:186px;width:216px;gap:5px">
+          <div class="w-prog-bar" id="wMusicProg" style="height:7px" data-hit><div class="w-prog-fill" style="width:${st.progress}%"></div></div>
+          <div class="w-prog-meta" style="font-size:14px"><span>02:01</span><span>${tr.dur}</span></div>
         </div>
-        <div class="w-transport">
+        <div class="firmware-label w-transport" style="top:234px;gap:24px">
           <button type="button" class="w-tbtn" data-act="m_prev" data-hit aria-label="上一首">${IC.prev}</button>
-          <button type="button" class="w-tbtn play" data-act="m_toggle" data-hit aria-label="播放或暂停">${st.playing ? IC.pause : IC.play}</button>
+          <button type="button" class="w-tbtn play" style="width:60px;height:60px;box-shadow:none" data-act="m_toggle" data-hit aria-label="播放或暂停">${st.playing ? IC.pause : IC.play}</button>
           <button type="button" class="w-tbtn" data-act="m_next" data-hit aria-label="下一首">${IC.next}</button>
         </div>
-        <button type="button" class="w-swipe-cue" data-act="go_music_ext" data-hit title="左滑打开音量、搜歌与歌单" aria-label="左滑打开音量、搜歌与歌单">${IC.chevR}</button>
-        <div class="w-page-dots">
+        <div class="w-page-dots" style="top:316px;bottom:auto;gap:6px">
           <button type="button" class="w-dot on" data-act="go_music" aria-label="音乐主界面"></button>
           <button type="button" class="w-dot" data-act="go_music_ext" aria-label="音量搜歌与歌单"></button>
         </div>
@@ -1038,22 +1061,28 @@ function renderScreenHtml(scrId) {
   }
 
   if (scrId === 'control') {
+    const slider = (label, input, min, value, icon, accent, y) => `
+      <label class="firmware-label" style="top:${y}px;width:236px;height:46px;border-radius:24px;overflow:hidden;background:var(--w-surface)" data-hit>
+        <span style="position:absolute;inset:0 auto 0 0;width:${(value - min) / (100 - min) * 100}%;border-radius:24px;background:${accent}"></span>
+        <span style="position:absolute;inset:0 18px;display:flex;align-items:center;gap:9px;font-size:14px;color:white">
+          ${icon}${label}<span style="margin-left:auto">${value}%</span></span>
+        <input type="range" aria-label="${label}" min="${min}" max="100" value="${value}" id="${input}" style="position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0" />
+      </label>`;
     return `
       ${orbitalSvg({ progress: 86 })}
-      <div class="w-page">
-        <div class="w-top-pill accent" style="margin-bottom:6px;">电量 86% · Wi-Fi 6</div>
-        <div class="cc-grid">
-          <button type="button" class="cc-tile ${st.cc.wifi ? 'on' : ''}" data-act="cc_wifi" data-hit>${IC.wifi}<span>Wi-Fi</span></button>
-          <button type="button" class="cc-tile ${st.cc.bt ? 'on' : ''}" data-act="cc_bt" data-hit>${IC.bt}<span>蓝牙</span></button>
-          <button type="button" class="cc-tile ${st.cc.mute ? 'on' : ''}" data-act="cc_mute" data-hit>${IC.mute}<span>静音</span></button>
-          <button type="button" class="cc-tile ${st.cc.dnd ? 'on' : ''}" data-act="cc_dnd" data-hit>${IC.moon}<span>勿扰</span></button>
-          <button type="button" class="cc-tile" data-act="go_weather" data-hit>${IC.cloud}<span>天气</span></button>
-          <button type="button" class="cc-tile" data-act="go_settings" data-hit>${IC.gear}<span>设置</span></button>
+      <div class="firmware-page">
+        <span class="firmware-label" style="top:15px;width:34px;height:4px;border-radius:99px;background:var(--w-rim)"></span>
+        <div class="firmware-label w-top-pill" style="top:28px;width:138px;height:24px;margin:0;justify-content:center">控制中心</div>
+        <div class="firmware-label cc-grid" style="top:69px;margin:0;row-gap:8px">
+          <button type="button" class="cc-tile ${st.cc.wifi ? 'on' : ''}" aria-label="Wi-Fi" data-act="cc_wifi" data-hit>${IC.wifi}</button>
+          <div class="cc-tile"><span>电量</span><strong style="font-size:20px">86%</strong></div>
+          <button type="button" class="cc-tile ${st.cc.bt ? 'on' : ''}" aria-label="蓝牙" data-act="cc_bt" data-hit>${IC.bt}</button>
+          <button type="button" class="cc-tile ${st.cc.mute ? 'on' : ''}" aria-label="静音" data-act="cc_mute" data-hit>${IC.mute}</button>
+          <button type="button" class="cc-tile" aria-label="天气" style="background:#184d8c;color:white" data-act="go_weather" data-hit>${IC.cloud}<span>${city.temp}°C</span></button>
+          <button type="button" class="cc-tile" aria-label="设置" data-act="go_settings" data-hit>${IC.gear}</button>
         </div>
-        <div style="display:flex;flex-direction:column;align-items:center;gap:7px;margin-top:4px;">
-          <div class="cc-slider-row" data-hit><span style="color:var(--w-accent);">${IC.sun}</span><input type="range" min="10" max="100" value="${st.brightness}" id="wBright" /><span class="mono" style="font-size:11.5px;width:32px;text-align:right;">${st.brightness}%</span></div>
-          <div class="cc-slider-row narrow" data-hit><span style="color:var(--w-accent2);">${IC.vol}</span><input type="range" min="0" max="100" value="${st.volume}" id="wVolCc" /><span class="mono" style="font-size:11.5px;width:32px;text-align:right;">${st.volume}%</span></div>
-        </div>
+        ${slider('亮度', 'wBright', 10, st.brightness, IC.sun, '#c87b31', 204)}
+        ${slider('音量', 'wVolCc', 0, st.volume, IC.vol, 'var(--w-accent)', 260)}
       </div>`;
   }
 
@@ -1225,20 +1254,16 @@ function renderScreenHtml(scrId) {
   if (scrId === 'settings') {
     if (st.settingsPage === 'cloud') {
       return `
-        ${orbitalSvg({ fast: false })}
-        <div class="w-page" style="justify-content:center;gap:14px;">
-          <div class="w-title" style="margin:0;">云端绑定</div>
-          <div class="w-row" style="width:236px;flex-direction:column;align-items:center;gap:6px;padding:14px;border-radius:20px;">
-            <span style="font-size:14px;color:var(--w-sub)">vocat.yqreal.top/console</span>
-            <span class="mono" style="font-size:17.5px;font-weight:800;">VC-XXXX-XXXX-XXXX</span>
+        <div class="firmware-page">${pageHeader('云端绑定', 'sp_main')}
+          <div class="firmware-label" style="top:100px;width:244px;display:grid;gap:10px;padding:14px;border-radius:20px;background:var(--w-accent);color:var(--w-accent-fg)">
+            <span style="font-size:14px;opacity:.8">vocat.yqreal.top/console</span>
+            <span style="font-size:20px">VC-XXXX-XXXX-XXXX</span>
           </div>
-          <div style="font-size:13px;color:var(--w-sub);text-align:center;">
-            ${st.bound ? '云端在线 · 已绑定账号 yqreal' : '云端在线 · 等待网页输入设备号'}
+          <div class="firmware-label" style="top:193px;width:228px;font-size:14px;color:var(--w-sub)">
+            ${st.bound ? '云端在线 · 已绑定账号<br>演示账号' : '云端在线 · 等待绑定<br>在网页输入上方设备号即可'}
           </div>
-          <div style="display:flex;gap:10px;">
-            <button type="button" class="w-pill-btn" data-act="sp_main" data-hit>返回</button>
-            <button type="button" class="w-pill-btn ${st.bound ? 'danger' : 'accent'}" data-act="tog_bound" data-hit>${st.bound ? '解除绑定' : '模拟绑定'}</button>
-          </div>
+          <button type="button" class="firmware-label w-pill-btn ${st.bound ? 'danger' : 'accent'}" style="top:255px;width:188px;height:48px;border:0;font-size:20px"
+            data-act="tog_bound" data-hit>${st.bound ? '解除云端绑定' : '重新连接云端'}</button>
         </div>`;
     }
     return `
@@ -1327,7 +1352,7 @@ function renderScreenHtml(scrId) {
 }
 
 const SPECS = {
-  music: `<strong>音乐 · 极简星环主屏（按你的构想设计）</strong><ul><li>外圈随播放状态流畅旋转的星环光轨（暂停时平滑静止）。</li><li>中心留出充沛呼吸感：歌名 + <strong>5 柱动态音频频谱</strong> + 细长胶囊进度条 + 底部大尺寸 <code>上一首 / 播放暂停 / 下一首</code> 控键。</li><li><strong>往左滑动（或点右侧指示条）</strong>即丝滑进入扩展页，收纳音量调节、在线搜歌与歌单，主屏零杂乱。</li></ul>`,
+  music: `<strong>音乐 · 播放界面</strong><ul><li>中间显示曲名、五柱频谱和播放进度，下方是上一首、播放暂停和下一首。</li><li>左滑进入音量调节、搜歌和歌单。</li></ul>`,
   music_ext: `<strong>音乐 · 左滑扩展页（音量 / 搜歌 / 歌单）</strong><ul><li>将所有高频但偏功能性的操作集中到第二页：顶部三段胶囊秒切「音量」「搜歌」「歌单」。</li><li>歌单中当前曲目带迷你 3 柱动态频谱，点击曲目立即切歌；右滑即返回极简主播控页。</li></ul>`,
   weather: `<strong>天气 · 星环实况主屏</strong><ul><li>延续你喜欢的极简大数字 + 5 柱温差胶囊 + 旋转星环语言，顶部城市胶囊点按即可切换多城市。</li><li>底部补充湿度与风力，<strong>左滑或点底部圆点</strong>可直达完整的 48 小时逐小时柱图、未来 3 天预报与生活指数。</li></ul>`,
   weather_more: `<strong>天气 · 逐小时 / 多天 / 生活指数全功能页</strong><ul><li>完整保留彩云天气 v2.6 全部能力：逐小时温度柱状趋势图、未来 3 天温差列表与湿度/紫外线/体感/风力生活指数。</li><li>所有列表与卡片严格收敛在 <code>254px</code> 安全弦内，圆屏边缘零裁切。</li></ul>`,
