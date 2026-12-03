@@ -188,6 +188,7 @@ static bool read_expected_sha256(char out_hex[65])
                 out_hex[n] = (char)tolower((unsigned char)p[n]);
                 n++;
             }
+            if (n != 64 || (p[n] && p[n] != '\r' && p[n] != '\n')) n = 0;
             out_hex[n] = '\0';
             break;
         }
@@ -198,6 +199,7 @@ static bool read_expected_sha256(char out_hex[65])
 
 static bool verify_file_sha256(const char *path, const char *expected_hex, size_t *out_size)
 {
+    if (!expected_hex || strlen(expected_hex) != 64) return false;
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     uint8_t *buf = (uint8_t *)malloc(CHUNK_SIZE);
@@ -206,26 +208,28 @@ static bool verify_file_sha256(const char *path, const char *expected_hex, size_
         return false;
     }
 
-    psa_crypto_init();
     psa_hash_operation_t ctx = PSA_HASH_OPERATION_INIT;
-    psa_hash_setup(&ctx, PSA_ALG_SHA_256);
+    bool ok = psa_crypto_init() == PSA_SUCCESS && psa_hash_setup(&ctx, PSA_ALG_SHA_256) == PSA_SUCCESS;
 
     size_t total = 0;
     size_t n = 0;
     unsigned chunks = 0;
-    while ((n = fread(buf, 1, CHUNK_SIZE, f)) > 0) {
-        psa_hash_update(&ctx, buf, n);
+    while (ok && (n = fread(buf, 1, CHUNK_SIZE, f)) > 0) {
+        ok = psa_hash_update(&ctx, buf, n) == PSA_SUCCESS;
         total += n;
         if ((++chunks & 7u) == 0) {
             vTaskDelay(1);
         }
     }
+    ok = ok && !ferror(f);
     fclose(f);
     free(buf);
 
     uint8_t dig[32] = {0};
     size_t dig_len = 0;
-    psa_hash_finish(&ctx, dig, sizeof(dig), &dig_len);
+    ok = ok && psa_hash_finish(&ctx, dig, sizeof(dig), &dig_len) == PSA_SUCCESS && dig_len == sizeof(dig);
+    psa_hash_abort(&ctx);
+    if (!ok) return false;
 
     if (out_size) *out_size = total;
     if (total < 65536) return false;

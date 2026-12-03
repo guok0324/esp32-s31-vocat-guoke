@@ -45,7 +45,7 @@ void fmt_rel_age(char *out, size_t n, int64_t created_us)
 {
     const int64_t now_us = esp_timer_get_time();
     const int64_t diff_s = (created_us > 0 && now_us > created_us) ? ((now_us - created_us) / 1000000LL) : 0LL;
-    if (diff_s < 45) {
+    if (diff_s < 60) {
         std::snprintf(out, n, "刚刚");
     } else if (diff_s < 3600) {
         std::snprintf(out, n, "%lld分钟前", static_cast<long long>(diff_s / 60));
@@ -97,7 +97,7 @@ bool ScreenNotifications::owns_slider(int x, int y) const
     if (seek_dragging_.load(std::memory_order_acquire)) {
         return true;
     }
-    if (!music_seek_ || !music_card_ ||
+    if (!music_seek_ || !music_card_ || !lv_obj_has_flag(music_seek_, LV_OBJ_FLAG_CLICKABLE) ||
         lv_obj_has_flag(music_card_, LV_OBJ_FLAG_HIDDEN) ||
         lv_obj_has_flag(music_seek_, LV_OBJ_FLAG_HIDDEN)) {
         return false;
@@ -344,9 +344,13 @@ void ScreenNotifications::build_ui()
         if (!self || !self->music_seek_) return;
         const lv_event_code_t code = lv_event_get_code(e);
         if (code == LV_EVENT_PRESSED) {
-            self->seek_dragging_.store(true, std::memory_order_release);
+            const auto track = media::MusicSession::get_instance().snapshot(false);
+            if (track.source == media::MusicSource::Bluetooth || track.source == media::MusicSource::None) return;
+            self->drag_url_ = track.play_url.empty() ? track.url : track.play_url;
+            self->seek_dragging_.store(!self->drag_url_.empty(), std::memory_order_release);
             return;
         }
+        if (!self->seek_dragging_.load()) return;
         const int32_t permille = lv_slider_get_value(self->music_seek_);
         const uint32_t dur = self->music_duration_ms_;
         const uint32_t target_ms = dur > 0 ? static_cast<uint32_t>((static_cast<uint64_t>(dur) * permille) / 1000ULL) : 0U;
@@ -357,7 +361,10 @@ void ScreenNotifications::build_ui()
         }
         if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
             self->seek_dragging_.store(false, std::memory_order_release);
-            if (dur > 0) {
+            const auto track = media::MusicSession::get_instance().snapshot(false);
+            const auto &url = track.play_url.empty() ? track.url : track.play_url;
+            if (code == LV_EVENT_RELEASED && dur > 0 && track.source != media::MusicSource::Bluetooth &&
+                track.source != media::MusicSource::None && url == self->drag_url_ && !watch_intercom::busy()) {
                 GeneralServices::get_instance().seek_playback(target_ms, dur, [self](bool) {
                     if (self && self->is_active_.load(std::memory_order_acquire)) {
                         self->refresh_content();
@@ -434,6 +441,12 @@ void ScreenNotifications::build_ui()
 void ScreenNotifications::apply_theme_styles()
 {
     if (!panel_) return;
+    for (const auto &item : age_labels_) {
+        char age[32];
+        fmt_rel_age(age, sizeof(age), item.created_us);
+        const auto text = item.prefix + age;
+        if (text != lv_label_get_text(item.label)) lv_label_set_text(item.label, text.c_str());
+    }
     const auto &t = watch_ui::theme();
 
     watch_ui::apply_screen_bg(panel_);
@@ -473,6 +486,7 @@ void ScreenNotifications::apply_theme_styles()
 
 void ScreenNotifications::destroy_ui()
 {
+    age_labels_.clear();
     music_eq_.destroy();
     if (root_) {
         lv_obj_delete(root_);
@@ -636,6 +650,9 @@ void ScreenNotifications::refresh_content()
 
             /* Keep track duration & live elapsed progress synchronized for the seek bar */
             const std::string active_url = !msnap.play_url.empty() ? msnap.play_url : msnap.url;
+            const bool can_seek = msnap.source != media::MusicSource::Bluetooth && !active_url.empty();
+            lv_obj_set_flag(music_seek_, LV_OBJ_FLAG_CLICKABLE, can_seek);
+            if (!can_seek || active_url != drag_url_) seek_dragging_.store(false);
             if (active_url != duration_url_) {
                 duration_url_ = active_url;
                 music_duration_ms_ = msnap.duration_ms;
@@ -643,14 +660,15 @@ void ScreenNotifications::refresh_content()
             }
             if (msnap.duration_ms > 0) {
                 music_duration_ms_ = msnap.duration_ms;
-            } else if (!duration_req_pending_ && active_url.starts_with("file://")) {
+            } else if (!music_duration_ms_ && !duration_req_pending_ && active_url.starts_with("file://")) {
                 duration_req_pending_ = true;
-                GeneralServices::get_instance().read_track_duration(active_url, [this, url = active_url](uint32_t dur) {
+                if (!GeneralServices::get_instance().read_track_duration(active_url, [this, url = active_url](uint32_t dur) {
+                    if (url != duration_url_) return;
                     duration_req_pending_ = false;
                     if (url == duration_url_ && dur > 0) {
                         music_duration_ms_ = dur;
                     }
-                });
+                })) duration_req_pending_ = false;
             }
 
             if (msnap.source != media::MusicSource::Bluetooth) {
@@ -736,6 +754,7 @@ void ScreenNotifications::refresh_content()
     if (dynamic_box_ && !notice_swiping_ && !notice_dismissing_ && h != last_dynamic_hash_) {
         last_dynamic_hash_ = h;
         countdown_label_ = nullptr;
+        age_labels_.clear();
         lv_obj_clean(dynamic_box_);
         if (xiaozhi_pending) {
             const auto &theme = watch_ui::theme();
@@ -817,6 +836,7 @@ void ScreenNotifications::refresh_content()
                 lv_obj_set_style_text_font(age_lbl, &font_ui_14, 0);
                 lv_obj_set_style_text_color(age_lbl, watch_ui::lv_col(t.text_sub), 0);
                 lv_label_set_text(age_lbl, age_buf);
+                age_labels_.push_back({age_lbl, n.created_us, ""});
 
                 lv_obj_t *tl = lv_label_create(card);
                 lv_obj_set_style_text_font(tl, &font_ui_20, 0);
@@ -897,6 +917,7 @@ void ScreenNotifications::refresh_content()
                 lv_obj_set_style_text_font(src_lbl, &font_ui_14, 0);
                 lv_obj_set_style_text_color(src_lbl, watch_ui::lv_col(t.accent), 0);
                 lv_label_set_text(src_lbl, meta_buf);
+                age_labels_.push_back({src_lbl, n.created_us, (src_txt.empty() ? std::string("通知") : src_txt) + " · "});
 
                 lv_obj_t *xbtn = lv_obj_create(hdr);
                 lv_obj_remove_style_all(xbtn);

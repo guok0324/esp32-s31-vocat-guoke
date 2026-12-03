@@ -54,6 +54,7 @@ private:
 
     std::atomic<bool> is_initialized_{false};
     std::atomic<bool> reconnect_in_flight_{false};
+    std::atomic<bool> watchdog_started_{false};
     std::atomic<bool> scan_running_{false};
     std::atomic<bool> first_setup_pending_{false};
     std::atomic<bool> first_manual_setup_{false};

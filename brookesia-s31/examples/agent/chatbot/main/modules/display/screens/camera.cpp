@@ -153,27 +153,6 @@ int next_video_index()
     return max_id + 1;
 }
 
-int next_photo_index()
-{
-    DIR *dir = opendir(storage::photo_dir().c_str());
-    if (dir == nullptr) {
-        return 1;
-    }
-    int max_id = 0;
-    struct dirent *ent = nullptr;
-    while ((ent = readdir(dir)) != nullptr) {
-        if (ent->d_name[0] == '.') {
-            continue;
-        }
-        int id = 0;
-        if (sscanf(ent->d_name, "p_%d", &id) == 1 && id > max_id) {
-            max_id = id;
-        }
-    }
-    closedir(dir);
-    return max_id + 1;
-}
-
 struct AsyncCaptureArgs {
     ScreenCamera *self;
     uint16_t *fallback_preview;
@@ -210,21 +189,10 @@ void async_capture_task(void *arg)
         uint8_t *jpg = nullptr;
         size_t jpg_size = 0;
         if (hw_jpeg::encode_rgb565(src, enc_w, enc_h, 85, &jpg, &jpg_size) && jpg != nullptr && jpg_size > 0) {
-            mkdir(storage::photo_dir().c_str(), 0777);
-            int idx = next_photo_index();
-            char path[96];
-            snprintf(path, sizeof(path), "%s/p_%04d.jpg", storage::photo_dir().c_str(), idx);
-            FILE *f = fopen(path, "wb");
-            if (f != nullptr) {
-                size_t wr = fwrite(jpg, 1, jpg_size, f);
-                const int close_result = fclose(f);
-                if (wr == jpg_size && close_result == 0) {
-                    ESP_LOGI(TAG, "saved HD photo %s (%dx%d, %u bytes)", path, enc_w, enc_h, (unsigned)jpg_size);
-                    snprintf(status_msg, sizeof(status_msg), "已保存 %dx%d", enc_w, enc_h);
-                    saved = true;
-                } else {
-                    remove(path);
-                }
+            std::string path;
+            if (storage::save_photo(jpg, jpg_size, path)) {
+                snprintf(status_msg, sizeof(status_msg), "已保存 %dx%d", enc_w, enc_h);
+                saved = true;
             }
             heap_caps_free(jpg);
         }

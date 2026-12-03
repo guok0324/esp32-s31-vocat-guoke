@@ -79,16 +79,10 @@ bool WifiProvisioning::start()
         auto get_aps_result = WifiHelper::call_function_sync<boost::json::array>(
                                   WifiHelper::FunctionId::GetConnectedAps
                               );
-        if (!get_aps_result) {
-            BROOKESIA_LOGE("Failed to get connected APs: %1%", get_aps_result.error());
-            return;
-        }
-
         std::vector<WifiHelper::ConnectApInfo> saved_aps;
-        auto parse_result = BROOKESIA_DESCRIBE_FROM_JSON(get_aps_result.value(), saved_aps);
-        BROOKESIA_CHECK_FALSE_EXIT(parse_result, "Failed to parse connected APs");
-
-        if (saved_aps.empty()) {
+        const bool known = get_aps_result && BROOKESIA_DESCRIBE_FROM_JSON(get_aps_result.value(), saved_aps);
+        if (!known) BROOKESIA_LOGW("Unable to read saved APs; starting station and provisioning UI");
+        if (!known || saved_aps.empty()) {
             first_setup_pending_.store(true);
             Display::get_instance().send_display_task([this]() { show_first_setup_if_needed(); });
         }
@@ -115,7 +109,8 @@ void WifiProvisioning::start_auto_reconnect_watchdog()
     }
     /* Every 15 seconds: if Wi-Fi radio is ON (Started / Disconnected, NOT Stopped / Connecting / Connected)
        and not already scanning, scan for available saved APs so ServiceWifi picks the strongest signal. */
-    config_.task_scheduler->post_periodic([this]() -> bool {
+    if (watchdog_started_.exchange(true)) return;
+    if (!config_.task_scheduler->post_periodic([this]() -> bool {
         if (hotspot_requested_.load() || !WifiHelper::is_available() || !WifiHelper::is_running()) {
             return true;
         }
@@ -168,7 +163,7 @@ void WifiProvisioning::start_auto_reconnect_watchdog()
             });
         if (!state_requested) reconnect_in_flight_.store(false, std::memory_order_release);
         return true;
-    }, 15000);
+    }, 15000)) watchdog_started_.store(false);
 }
 
 void WifiProvisioning::start_sta_connect_flow()

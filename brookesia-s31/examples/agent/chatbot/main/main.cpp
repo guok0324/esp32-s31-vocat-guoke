@@ -17,6 +17,12 @@
 #include "brookesia/lib_utils.hpp"
 #include "brookesia/service_manager.hpp"
 #include "modules/wifi_provisioning.hpp"
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <string_view>
+#include "esp_app_format.h"
+#include "esp_ota_ops.h"
 #include "modules/ai_agents.hpp"
 #include "modules/general_services.hpp"
 #include "modules/config/watch_config.hpp"
@@ -82,6 +88,32 @@ static void reset_residual_dma_peripherals_if_soft_boot()
     ESP_LOGI("Main", "Reset residual DMA/I2S/LCDCAM after soft reset (reason=%d)", (int)reason);
 }
 
+// A blank board cannot execute the app. These checks cover a bootable board
+// with a compatible partition table but missing factory or resource data.
+static bool factory_components_present()
+{
+#if CONFIG_IDF_TARGET_ESP32S31
+    const auto *factory = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+    if (!factory) return false;
+    esp_app_desc_t description{};
+    if (esp_ota_get_partition_description(factory, &description) != ESP_OK ||
+        std::string_view(description.project_name, strnlen(description.project_name, sizeof(description.project_name))) != "vocat_ota_loader") {
+        return false;
+    }
+    esp_image_header_t header{};
+    if (esp_partition_read(factory, 0, &header, sizeof(header)) != ESP_OK ||
+        header.magic != ESP_IMAGE_HEADER_MAGIC || !header.segment_count ||
+        header.segment_count > ESP_IMAGE_MAX_SEGMENTS) return false;
+    for (const char *name : {"model", "littlefs_data"}) {
+        const auto *partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, name);
+        std::array<uint8_t, 64> sample{};
+        if (!partition || esp_partition_read(partition, 0, sample.data(), sample.size()) != ESP_OK ||
+            std::all_of(sample.begin(), sample.end(), [](uint8_t value) { return value == 0xff; })) return false;
+    }
+#endif
+    return true;
+}
+
 extern "C" void app_main(void)
 {
     reset_residual_dma_peripherals_if_soft_boot();
@@ -109,6 +141,10 @@ extern "C" void app_main(void)
     esp_log_level_set("ESP_XIAOZHI_CHAT", ESP_LOG_WARN);
     esp_log_level_set("AFE", ESP_LOG_ERROR);
 
+    // Flash reads disable the cache on this build. Check from the IDF main
+    // task's internal-SRAM stack before starting the PSRAM backend workers.
+    const bool factory_ready = factory_components_present();
+
     /* Create a task scheduler for backend usage */
     std::shared_ptr<lib_utils::TaskScheduler> backend_scheduler;
     BROOKESIA_CHECK_EXCEPTION_EXIT(
@@ -132,7 +168,7 @@ extern "C" void app_main(void)
     });
     BROOKESIA_CHECK_FALSE_EXIT(start_result, "Failed to start task scheduler");
 
-    auto setup_task = [backend_scheduler]() {
+    auto setup_task = [backend_scheduler, factory_ready]() {
         /* Initialize general services */
         GeneralServices::get_instance().init(backend_scheduler);
         GeneralServices::get_instance().init_audio();
@@ -175,6 +211,7 @@ extern "C" void app_main(void)
         /* Start display UI */
         Display::get_instance().start({
             .task_scheduler = backend_scheduler,
+            .factory_components_present = factory_ready,
         });
 
         /* Start WiFi provisioning module */

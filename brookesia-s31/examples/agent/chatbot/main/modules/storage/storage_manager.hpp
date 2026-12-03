@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace storage {
@@ -28,6 +29,9 @@ size_t free_kb();
 size_t total_kb();
 
 bool normalize_user_sd_path(const std::string &raw, std::string &out);
+
+int delete_user_path(const std::string &raw, std::string &error);
+bool save_photo(const uint8_t *jpeg, size_t size, std::string &path);
 
 enum class PublishResult { Saved, Exists, Failed };
 PublishResult publish_new_file(const std::string &temporary, const std::string &target);

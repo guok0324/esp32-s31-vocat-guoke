@@ -39,6 +39,7 @@ std::vector<CityEntry> s_cities;
 int s_active_idx = 0;
 WeatherSnapshot s_snap;
 std::atomic<bool> s_fetching{false};
+bool s_refresh_pending = false;
 esp_timer_handle_t s_periodic_timer = nullptr;
 
 bool has_wifi_ip()
@@ -300,6 +301,7 @@ bool WeatherService::select_city(int index, bool auto_refresh)
         const auto previous = std::tuple{s_active_idx, s_snap};
         s_active_idx = index;
         const auto &c = s_cities[s_active_idx];
+        if (s_snap.city_name != c.name || s_snap.lon != c.lon || s_snap.lat != c.lat) s_snap = {};
         s_snap.active_city_index = s_active_idx;
         s_snap.city_name = c.name;
         s_snap.lon = c.lon;
@@ -332,10 +334,9 @@ bool WeatherService::add_city(const std::string &name, double lon, double lat, b
         std::lock_guard<std::mutex> lock(s_mu);
         const auto previous = std::tuple{s_cities, s_active_idx, s_snap};
         for (size_t i = 0; i < s_cities.size(); ++i) {
-            if (s_cities[i].name == name) {
+            if (s_cities[i].name == name.substr(0, 24) && s_cities[i].lon == lon && s_cities[i].lat == lat) {
                 s_cities[i].lon = lon;
                 s_cities[i].lat = lat;
-                s_cities[i].has_cache = false;
                 new_idx = static_cast<int>(i);
                 break;
             }
@@ -350,6 +351,7 @@ bool WeatherService::add_city(const std::string &name, double lon, double lat, b
             new_idx = static_cast<int>(s_cities.size()) - 1;
         }
         if (select_new) {
+            if (s_active_idx != new_idx) s_snap = {};
             s_active_idx = new_idx;
             s_snap.active_city_index = s_active_idx;
             s_snap.city_name = s_cities[s_active_idx].name;
@@ -385,6 +387,8 @@ bool WeatherService::remove_city(int index)
         }
         s_snap.active_city_index = s_active_idx;
         if (removed_active) {
+            s_snap = {};
+            s_snap.active_city_index = s_active_idx;
             s_snap.city_name = s_cities[s_active_idx].name;
             s_snap.lon = s_cities[s_active_idx].lon;
             s_snap.lat = s_cities[s_active_idx].lat;
@@ -407,27 +411,42 @@ bool WeatherService::request_refresh(bool force)
             return true;
         }
     }
-    if (s_fetching.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (s_fetching.load()) {
+        if (force) s_refresh_pending = true;
         return true;
     }
-    auto sched = GeneralServices::get_instance().task_scheduler();
+    const auto sched = GeneralServices::get_instance().task_scheduler();
     if (!sched) return false;
-    return sched->post([]() {
-        WeatherService::get_instance().fetch_now_sync();
-    });
+    s_fetching.store(true);
+    if (sched->post([]() { WeatherService::get_instance().drain_refresh(); })) return true;
+    s_fetching.store(false);
+    return false;
 }
 
 bool WeatherService::fetch_now_sync()
 {
-    if (s_fetching.exchange(true, std::memory_order_acq_rel)) {
-        return false;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (s_fetching.exchange(true)) {
+            s_refresh_pending = true;
+            return false;
+        }
     }
-    struct Guard {
-        ~Guard() { s_fetching.store(false, std::memory_order_release); }
-    } guard;
+    return drain_refresh();
+}
 
-    const int idx = active_city_index();
-    return do_fetch_city(idx);
+bool WeatherService::drain_refresh()
+{
+    for (;;) {
+        const bool ok = do_fetch_city(active_city_index());
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (!s_refresh_pending) {
+            s_fetching.store(false);
+            return ok;
+        }
+        s_refresh_pending = false;
+    }
 }
 
 bool WeatherService::do_fetch_city(int city_idx)
@@ -470,7 +489,8 @@ bool WeatherService::do_fetch_city(int city_idx)
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
         std::lock_guard<std::mutex> lock(s_mu);
-        s_snap.error = "HTTP 客户端初始化失败";
+        if (s_snap.city_name == target.name && s_snap.lon == target.lon && s_snap.lat == target.lat)
+            s_snap.error = "HTTP 客户端初始化失败";
         return false;
     }
 
@@ -479,7 +499,8 @@ bool WeatherService::do_fetch_city(int city_idx)
         ESP_LOGW(TAG, "Caiyun open failed: %s", esp_err_to_name(err));
         esp_http_client_cleanup(client);
         std::lock_guard<std::mutex> lock(s_mu);
-        s_snap.error = "无法连接彩云天气";
+        if (s_snap.city_name == target.name && s_snap.lon == target.lon && s_snap.lat == target.lat)
+            s_snap.error = "无法连接彩云天气";
         return false;
     }
 
@@ -497,14 +518,16 @@ bool WeatherService::do_fetch_city(int city_idx)
     if (status != 200 || body.empty()) {
         ESP_LOGW(TAG, "Caiyun HTTP %d (len=%u)", status, static_cast<unsigned>(body.size()));
         std::lock_guard<std::mutex> lock(s_mu);
-        s_snap.error = "天气请求失败(" + std::to_string(status) + ")";
+        if (s_snap.city_name == target.name && s_snap.lon == target.lon && s_snap.lat == target.lat)
+            s_snap.error = "天气请求失败(" + std::to_string(status) + ")";
         return false;
     }
 
     cJSON *root = cJSON_Parse(body.c_str());
     if (!root) {
         std::lock_guard<std::mutex> lock(s_mu);
-        s_snap.error = "天气数据解析失败";
+        if (s_snap.city_name == target.name && s_snap.lon == target.lon && s_snap.lat == target.lat)
+            s_snap.error = "天气数据解析失败";
         return false;
     }
 
@@ -513,7 +536,8 @@ bool WeatherService::do_fetch_city(int city_idx)
     if (!cJSON_IsString(jst) || std::strcmp(jst->valuestring, "ok") != 0 || !cJSON_IsObject(jres)) {
         cJSON_Delete(root);
         std::lock_guard<std::mutex> lock(s_mu);
-        s_snap.error = "彩云接口返回异常";
+        if (s_snap.city_name == target.name && s_snap.lon == target.lon && s_snap.lat == target.lat)
+            s_snap.error = "彩云接口返回异常";
         return false;
     }
 
@@ -664,7 +688,13 @@ bool WeatherService::do_fetch_city(int city_idx)
 
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        if (city_idx >= 0 && city_idx < static_cast<int>(s_cities.size())) {
+        const auto found = std::find_if(s_cities.begin(), s_cities.end(), [&](const CityEntry &c) {
+            return c.name == target.name && c.lon == target.lon && c.lat == target.lat;
+        });
+        if (found == s_cities.end()) return true;
+        city_idx = static_cast<int>(found - s_cities.begin());
+        next.active_city_index = city_idx;
+        {
             s_cities[city_idx].has_cache = true;
             s_cities[city_idx].cached_temp = next.temp;
             s_cities[city_idx].cached_min = next.min_temp;

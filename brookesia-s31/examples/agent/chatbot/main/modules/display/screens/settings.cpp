@@ -388,11 +388,13 @@ lv_obj_t *ScreenSettings::create_row(lv_obj_t *parent, const char *symbol, const
         *value_label = value;
     }
 
-    auto *chev = lv_label_create(row);
-    lv_label_set_text(chev, ICON_CHEV_R);
-    lv_obj_set_style_text_color(chev, col(C_DIM), 0);
-    lv_obj_set_style_text_font(chev, &font_icons, 0);
-    lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -10, 0);
+    if (cb) {
+        auto *chev = lv_label_create(row);
+        lv_label_set_text(chev, ICON_CHEV_R);
+        lv_obj_set_style_text_color(chev, col(C_DIM), 0);
+        lv_obj_set_style_text_font(chev, &font_icons, 0);
+        lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -10, 0);
+    }
 
     return row;
 }
@@ -785,7 +787,7 @@ void ScreenSettings::build_ui()
     page_bluetooth_ = create_page(root_);
     create_sub_header(page_bluetooth_, "蓝牙");
     auto *bt_card = create_card(page_bluetooth_);
-    lv_obj_align(bt_card, LV_ALIGN_TOP_MID, 0, 70);
+    lv_obj_align(bt_card, LV_ALIGN_TOP_MID, 0, 96);
     lv_obj_set_style_pad_left(bt_card, 0, 0);
 
     auto *bt_row = create_row(bt_card, ICON_BT, "蓝牙", C_CYAN, nullptr, nullptr, nullptr);
@@ -815,8 +817,15 @@ void ScreenSettings::build_ui()
         self->refresh_bluetooth_state();
     }, LV_EVENT_VALUE_CHANGED, this);
 
+    lv_obj_add_event_cb(bt_row, [](lv_event_t *e) {
+        auto *sw = static_cast<lv_obj_t *>(lv_event_get_user_data(e));
+        lv_obj_set_state(sw, LV_STATE_CHECKED, !lv_obj_has_state(sw, LV_STATE_CHECKED));
+        lv_obj_send_event(sw, LV_EVENT_VALUE_CHANGED, nullptr);
+    }, LV_EVENT_SHORT_CLICKED, sw_bluetooth_);
     create_separator(bt_card);
     auto *name_row = create_row(bt_card, ICON_INFO, "设备名称", C_PURPLE, nullptr, nullptr, &label_bt_name_);
+    lv_obj_set_width(label_bt_name_, 104);
+    lv_obj_align(label_bt_name_, LV_ALIGN_RIGHT_MID, -8, 0);
     lv_obj_remove_flag(name_row, LV_OBJ_FLAG_CLICKABLE);
 
     label_bt_detail_ = lv_label_create(page_bluetooth_);
@@ -826,7 +835,7 @@ void ScreenSettings::build_ui()
     lv_obj_set_style_text_font(label_bt_detail_, &font_ui_14, 0);
     lv_obj_set_style_text_align(label_bt_detail_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(label_bt_detail_, "");
-    lv_obj_align(label_bt_detail_, LV_ALIGN_TOP_MID, 0, 200);
+    lv_obj_align(label_bt_detail_, LV_ALIGN_TOP_MID, 0, 226);
 
     /* ---------------- sound page ---------------- */
     page_sound_ = create_page(root_);
@@ -1375,7 +1384,7 @@ void ScreenSettings::refresh_cloud_and_about()
     if (label_monitor_value_) lv_label_set_text(label_monitor_value_, watch_config::get().monitor_auto_open ? "开启" : "关闭");
     if (label_cloud_value_) {
         if (cs.bound) {
-            lv_label_set_text(label_cloud_value_, "已绑定");
+            lv_label_set_text(label_cloud_value_, cs.unbind_pending ? "解绑中" : "已绑定");
         } else if (cs.connected) {
             lv_label_set_text(label_cloud_value_, "未绑定");
         } else if (cs.last_error.find("密钥") != std::string::npos) {
@@ -1393,7 +1402,7 @@ void ScreenSettings::refresh_cloud_and_about()
                  (cs.owner.empty() ? std::string("当前用户") : cs.owner);
             lv_obj_set_style_bg_color(btn_cloud_action_, col(t.danger), 0);
             lv_obj_set_style_text_color(label_cloud_btn_, col(0xFFFFFF), 0);
-            lv_label_set_text(label_cloud_btn_, "解除云端绑定");
+            lv_label_set_text(label_cloud_btn_, cs.unbind_pending ? "等待云端确认" : "解除云端绑定");
         } else {
             warn_status = !cs.connected && !cs.last_error.empty();
             st = cs.connected ? "云端在线 · 等待绑定\n在网页输入上方设备号即可"

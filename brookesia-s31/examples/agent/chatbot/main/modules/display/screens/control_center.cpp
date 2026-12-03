@@ -324,7 +324,7 @@ void ScreenControlCenter::build_ui()
     lv_obj_set_pos(bright_slider_, (round_ui::kScreenSize - kSlW) / 2, 139);
     lv_slider_set_range(bright_slider_, kMinBrightness, kMaxBrightness);
     lv_slider_set_value(bright_slider_, brightness_, LV_ANIM_OFF);
-    lv_obj_set_ext_click_area(bright_slider_, 10);
+    lv_obj_set_ext_click_area(bright_slider_, 2);
 
     lv_obj_t *b_ico = lv_label_create(bright_slider_);
     lv_obj_set_style_text_font(b_ico, &font_icons, 0);
@@ -386,7 +386,7 @@ void ScreenControlCenter::build_ui()
     lv_obj_set_pos(vol_slider_, (round_ui::kScreenSize - kSlW) / 2, 195);
     lv_slider_set_range(vol_slider_, kMinVolume, kMaxVolume);
     lv_slider_set_value(vol_slider_, volume_, LV_ANIM_OFF);
-    lv_obj_set_ext_click_area(vol_slider_, 10);
+    lv_obj_set_ext_click_area(vol_slider_, 2);
 
     vol_icon_label_ = lv_label_create(vol_slider_);
     lv_obj_set_style_text_font(vol_icon_label_, &font_icons, 0);
@@ -469,9 +469,9 @@ void ScreenControlCenter::apply_theme_styles()
     }
     style_tile_solid(weather_btn_, weather_icon_, t.weather_day, 0xFFFFFF);
     style_tile_solid(settings_btn_, settings_icon_, t.surface, t.text);
-    /* Rich warm burnt-amber (0xD97706) ensures >=4.6:1 contrast for crisp white slider text at every % */
-    watch_ui::style_capsule_slider(bright_slider_, 0xD97706);
-    watch_ui::style_capsule_slider(vol_slider_, t.accent);
+    /* White labels cross both the track and the fill. */
+    watch_ui::style_capsule_slider(bright_slider_, 0x965012);
+    watch_ui::style_capsule_slider(vol_slider_, 0x155A83);
 }
 
 void ScreenControlCenter::destroy_ui()

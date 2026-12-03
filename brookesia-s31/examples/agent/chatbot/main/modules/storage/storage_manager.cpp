@@ -4,11 +4,16 @@
  * SPDX-License-Identifier: CC0-1.0
  */
 #include "storage_manager.hpp"
+#include "modules/media/music_session.hpp"
+#include <unistd.h>
+#include <strings.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <dirent.h>
+#include <climits>
 #include <cstdio>
 #include <mutex>
 #include <sys/stat.h>
@@ -86,6 +91,69 @@ PublishResult publish_new_file(const std::string &temporary, const std::string &
     if (stat(target.c_str(), &existing) == 0) return PublishResult::Exists;
     if (errno != ENOENT || rename(temporary.c_str(), target.c_str()) != 0) return PublishResult::Failed;
     return PublishResult::Saved;
+}
+
+int delete_user_path(const std::string &raw, std::string &error)
+{
+    std::string path;
+    if (!normalize_user_sd_path(raw, path)) { error = "非法路径"; return 400; }
+    for (const char *dir : {"/sdcard", "/sdcard/music", "/sdcard/photos", "/sdcard/records"}) {
+        if (!strcasecmp(path.c_str(), dir)) { error = "系统媒体目录禁止删除"; return 403; }
+    }
+    if (path.size() >= 5 && !strcasecmp(path.c_str() + path.size() - 5, ".part")) {
+        error = "传输中的文件禁止删除";
+        return 409;
+    }
+    auto &music = media::MusicSession::get_instance();
+    const auto track = music.snapshot(false);
+    const auto url = "file://" + path.substr(1);
+    if (track.source == media::MusicSource::Local && track.state != media::PlayStatus::Idle &&
+        track.state != media::PlayStatus::Error && !strcasecmp(track.url.c_str(), url.c_str())) {
+        error = "请先停止播放后再删除";
+        return 409;
+    }
+    struct stat st{};
+    if (stat(path.c_str(), &st)) { error = "目标不存在"; return 404; }
+    if (S_ISDIR(st.st_mode) ? rmdir(path.c_str()) : unlink(path.c_str())) {
+        error = "删除失败，请确认目录为空且文件未被占用";
+        return 400;
+    }
+    if (!strncasecmp(path.c_str(), "/sdcard/music/", 14) || path.find('/', 8) == std::string::npos)
+        music.scan_local_tracks();
+    return 200;
+}
+
+bool save_photo(const uint8_t *jpeg, size_t size, std::string &path)
+{
+    static std::mutex capture_mutex;
+    std::lock_guard<std::mutex> lock(capture_mutex);
+    const std::string dir = photo_dir();
+    ensure_dir(dir);
+    DIR *entries = opendir(dir.c_str());
+    if (!entries) return false;
+    int last = 0;
+    while (const auto *entry = readdir(entries)) {
+        int number = 0;
+        if (sscanf(entry->d_name, "p_%d", &number) == 1) last = std::max(last, number);
+    }
+    closedir(entries);
+    const auto temporary = dir + "/.capture.part";
+    FILE *file = fopen(temporary.c_str(), "wb");
+    if (!file) return false;
+    const auto written = fwrite(jpeg, 1, size, file);
+    const int closed = fclose(file);
+    if (written == size && size && closed == 0) {
+        while (last < INT_MAX) {
+            char name[32];
+            snprintf(name, sizeof(name), "/p_%04d.jpg", ++last);
+            path = dir + name;
+            const auto result = publish_new_file(temporary, path);
+            if (result == PublishResult::Saved) return true;
+            if (result != PublishResult::Exists) break;
+        }
+    }
+    remove(temporary.c_str());
+    return false;
 }
 
 bool mount()

@@ -24,6 +24,7 @@ enum class OtaStage {
 struct CloudSnapshot {
     bool connected = false;
     bool bound = false;
+    bool unbind_pending = false;
     std::string owner;
     std::string ota_channel = "stable";
     std::string last_error;

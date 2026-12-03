@@ -22,6 +22,7 @@ struct Config {
     std::string cloud_secret;       // 32-hex NVS auth secret for vocat.yqreal.top
     std::string ota_channel = "stable"; // "stable" or "beta"
     std::string ignored_ota_release;
+    int32_t pending_unbind_generation = -1;
     bool cloud_guide_seen = false;  // First-boot optional cloud bind wizard dismissed/done
     uint32_t revision = 0;
 };

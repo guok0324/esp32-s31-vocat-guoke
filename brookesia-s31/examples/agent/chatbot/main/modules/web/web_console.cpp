@@ -233,12 +233,6 @@ bool is_valid_filename(const std::string &name)
     return true;
 }
 
-bool is_protected_sd_dir(const std::string &path)
-{
-    return path == "/sdcard" || path == "/sdcard/music" ||
-           path == "/sdcard/photos" || path == "/sdcard/records";
-}
-
 bool has_audio_ext(const std::string &name)
 {
     static const char *const kExts[] = {".mp3", ".wav", ".aac", ".flac", ".ogg", ".m4a"};
@@ -273,21 +267,6 @@ const char *mime_for_path(const std::string &path)
     if (ends(".json")) return "application/json; charset=utf-8";
     if (ends(".txt") || ends(".log") || ends(".md")) return "text/plain; charset=utf-8";
     return "application/octet-stream";
-}
-
-int next_photo_index_in(const std::string &dir_path)
-{
-    DIR *dir = opendir(dir_path.c_str());
-    if (!dir) return 1;
-    int max_id = 0;
-    while (const auto *ent = readdir(dir)) {
-        int id = 0;
-        if (sscanf(ent->d_name, "p_%d", &id) == 1 && id > max_id) {
-            max_id = id;
-        }
-    }
-    closedir(dir);
-    return max_id + 1;
 }
 
 /* ==================== Port 80 Handlers ==================== */
@@ -609,25 +588,10 @@ esp_err_t handle_control(httpd_req_t *req)
                 ok = false;
                 err = "拍照编码失败";
             } else {
-                mkdir(storage::photo_dir().c_str(), 0777);
-                const int idx = next_photo_index_in(storage::photo_dir());
-                char path[96];
-                snprintf(path, sizeof(path), "%s/p_%04d.jpg", storage::photo_dir().c_str(), idx);
-                FILE *f = fopen(path, "wb");
-                if (f != nullptr) {
-                    const size_t wr = fwrite(jpg.data(), 1, jpg.size(), f);
-                    const int rc = fclose(f);
-                    if (wr == jpg.size() && rc == 0) {
-                        msg = std::string("已保存 ") + path;
-                    } else {
-                        unlink(path);
-                        ok = false;
-                        err = "写入SD卡失败";
-                    }
-                } else {
-                    ok = false;
-                    err = "无法创建照片文件";
-                }
+                std::string path;
+                ok = storage::save_photo(jpg.data(), jpg.size(), path);
+                if (ok) msg = "已保存 " + path;
+                else err = "保存照片失败";
             }
         }
     } else if (action == "reboot") {
@@ -994,8 +958,7 @@ esp_err_t handle_weather_post(httpd_req_t *req)
         const int idx = cJSON_IsNumber(ji) ? ji->valueint : -1;
         ok = ws.select_city(idx, false);
         if (ok) {
-            (void)ws.fetch_now_sync();
-            msg = "已切换城市并刷新天气";
+            msg = ws.request_refresh(true) ? "已切换城市，天气更新中" : "已切换城市，暂时无法刷新";
         } else {
             msg = "城市索引无效";
         }
@@ -1434,37 +1397,11 @@ esp_err_t handle_files_delete(httpd_req_t *req)
     const std::string raw_path = (cJSON_IsString(jp) && jp->valuestring) ? jp->valuestring : "";
     cJSON_Delete(body);
 
-    std::string path;
-    if (!normalize_user_sd_path(raw_path, path)) {
-        return send_error_json(req, "400 Bad Request", "非法路径");
-    }
-    if (is_protected_sd_dir(path)) {
-        return send_error_json(req, "403 Forbidden", "系统媒体目录禁止删除");
-    }
-    if (path.ends_with(".part")) {
-        return send_error_json(req, "409 Conflict", "正在传输的临时文件禁止删除");
-    }
-    // Refuse deleting currently playing local music track
-    const auto st = media::MusicSession::get_instance().snapshot(false);
-    if ((st.state == media::PlayStatus::Playing || st.state == media::PlayStatus::Buffering) &&
-        st.source == media::MusicSource::Local && !st.url.empty()) {
-        const std::string expected_url = "file://" + path.substr(1); // file://sdcard/...
-        if (st.url == expected_url) {
-            return send_error_json(req, "409 Conflict", "该歌曲正在播放，请先停止播放后再删除");
-        }
-    }
-
-    struct stat fst{};
-    if (stat(path.c_str(), &fst) != 0) {
-        return send_error_json(req, "404 Not Found", "目标不存在");
-    }
-    int rc = S_ISDIR(fst.st_mode) ? rmdir(path.c_str()) : unlink(path.c_str());
-    if (rc != 0) {
-        return send_error_json(req, "400 Bad Request",
-                               S_ISDIR(fst.st_mode) ? "删除失败（请先清空文件夹）" : "删除文件失败");
-    }
-    if (path.starts_with("/sdcard/music/")) {
-        media::MusicSession::get_instance().scan_local_tracks();
+    const int status = storage::delete_user_path(raw_path, err);
+    if (status != 200) {
+        const char *http = status == 403 ? "403 Forbidden" : status == 404 ? "404 Not Found" :
+                           status == 409 ? "409 Conflict" : "400 Bad Request";
+        return send_error_json(req, http, err);
     }
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);

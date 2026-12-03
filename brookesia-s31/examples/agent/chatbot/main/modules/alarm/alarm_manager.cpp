@@ -6,6 +6,7 @@
 #include "alarm_manager.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -55,7 +56,35 @@ struct PackedBlob {
     uint8_t count;
     PackedAlarm items[kMaxAlarms];
 };
+struct ScheduleBlob {
+    PackedBlob alarms;
+    int64_t last_fired_min;
+    int64_t snooze_at;
+    PackedAlarm snooze;
+    uint8_t due_count;
+    PackedAlarm due[kMaxAlarms + 1];
+};
 #pragma pack(pop)
+
+PackedAlarm pack_alarm(const AlarmItem &a)
+{
+    PackedAlarm p{a.id, a.hour, a.minute, a.repeat_mask, static_cast<uint8_t>(a.enabled), {}};
+    std::snprintf(p.label, sizeof(p.label), "%s", a.label.c_str());
+    return p;
+}
+
+AlarmItem unpack_alarm(const PackedAlarm &p)
+{
+    AlarmItem a{};
+    a.id = p.id;
+    a.hour = p.hour;
+    a.minute = p.minute;
+    a.repeat_mask = p.repeat_mask & 0x7f;
+    a.enabled = p.enabled != 0;
+    a.label.assign(p.label, strnlen(p.label, sizeof(p.label)));
+    if (a.label.empty()) a.label = "闹钟";
+    return a;
+}
 
 constexpr uint32_t kBlobMagic = 0x414C4D31; /* "ALM1" */
 
@@ -66,6 +95,7 @@ uint32_t s_next_notify_id = 1;
 bool s_initialized = false;
 esp_timer_handle_t s_tick_timer = nullptr;
 
+std::vector<AlarmItem> s_due;
 bool s_ringing = false;
 AlarmItem s_ringing_item{};
 int64_t s_last_fired_epoch_min = -1;
@@ -158,62 +188,50 @@ void AlarmManager::init()
 
 void AlarmManager::load_from_nvs()
 {
-    PackedBlob blob{};
-    bool ok = watch_config::run_on_internal_stack([&blob]() -> bool {
-        nvs_handle_t h = 0;
-        if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) {
-            return false;
+    ScheduleBlob state{};
+    state.last_fired_min = -1;
+    const bool loaded = watch_config::run_on_internal_stack([&state]() {
+        nvs_handle_t h;
+        if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return false;
+        size_t len = sizeof(state);
+        auto err = nvs_get_blob(h, "schedule_v2", &state, &len);
+        bool valid = err == ESP_OK && len == sizeof(state);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            len = sizeof(state.alarms);
+            valid = nvs_get_blob(h, kNvsBlobKey, &state.alarms, &len) == ESP_OK && len == sizeof(state.alarms);
         }
-        size_t len = sizeof(blob);
-        const esp_err_t err = nvs_get_blob(h, kNvsBlobKey, &blob, &len);
         nvs_close(h);
-        return err == ESP_OK && len == sizeof(blob) && blob.magic == kBlobMagic;
+        return valid && state.alarms.magic == kBlobMagic;
     });
-
+    if (!loaded) return;
     std::lock_guard<std::mutex> lock(s_mu);
-    s_alarms.clear();
-    if (!ok) {
-        return;
+    for (size_t i = 0; i < std::min<size_t>(state.alarms.count, kMaxAlarms); ++i) {
+        const auto &p = state.alarms.items[i];
+        if (p.id && p.hour < 24 && p.minute < 60) s_alarms.push_back(unpack_alarm(p));
     }
-    const size_t n = std::min<size_t>(blob.count, kMaxAlarms);
-    for (size_t i = 0; i < n; ++i) {
-        const auto &p = blob.items[i];
-        if (p.id == 0 || p.hour > 23 || p.minute > 59) continue;
-        AlarmItem item{};
-        item.id = p.id;
-        item.hour = p.hour;
-        item.minute = p.minute;
-        item.repeat_mask = p.repeat_mask & 0x7F;
-        item.enabled = (p.enabled != 0);
-        char lbuf[sizeof(p.label) + 1]{};
-        std::memcpy(lbuf, p.label, sizeof(p.label));
-        item.label = lbuf[0] ? std::string(lbuf) : std::string("闹钟");
-        s_alarms.push_back(std::move(item));
-    }
+    for (size_t i = 0; i < std::min<size_t>(state.due_count, kMaxAlarms + 1); ++i)
+        s_due.push_back(unpack_alarm(state.due[i]));
+    s_last_fired_epoch_min = state.last_fired_min;
+    s_snooze_target_epoch_sec = state.snooze_at;
+    if (state.snooze_at) s_snooze_item = unpack_alarm(state.snooze);
 }
 
 bool AlarmManager::save_to_nvs_locked()
 {
-    PackedBlob blob{};
-    blob.magic = kBlobMagic;
-    blob.count = static_cast<uint8_t>(std::min(s_alarms.size(), kMaxAlarms));
-    for (size_t i = 0; i < blob.count; ++i) {
-        const auto &a = s_alarms[i];
-        auto &p = blob.items[i];
-        p.id = a.id;
-        p.hour = a.hour;
-        p.minute = a.minute;
-        p.repeat_mask = a.repeat_mask;
-        p.enabled = a.enabled ? 1 : 0;
-        std::snprintf(p.label, sizeof(p.label), "%s", a.label.c_str());
-    }
-
-    return watch_config::run_on_internal_stack([blob]() -> bool {
-        nvs_handle_t h = 0;
-        if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) {
-            return false;
-        }
-        const esp_err_t e1 = nvs_set_blob(h, kNvsBlobKey, &blob, sizeof(blob));
+    ScheduleBlob state{};
+    state.alarms.magic = kBlobMagic;
+    state.alarms.count = s_alarms.size();
+    for (size_t i = 0; i < s_alarms.size(); ++i) state.alarms.items[i] = pack_alarm(s_alarms[i]);
+    if (s_due.size() > kMaxAlarms + 1) return false;
+    state.due_count = s_due.size();
+    for (size_t i = 0; i < s_due.size(); ++i) state.due[i] = pack_alarm(s_due[i]);
+    state.last_fired_min = s_last_fired_epoch_min;
+    state.snooze_at = s_snooze_target_epoch_sec;
+    state.snooze = pack_alarm(s_snooze_item);
+    return watch_config::run_on_internal_stack([&state]() {
+        nvs_handle_t h;
+        if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return false;
+        const auto e1 = nvs_set_blob(h, "schedule_v2", &state, sizeof(state));
         const esp_err_t e2 = (e1 == ESP_OK) ? nvs_commit(h) : e1;
         nvs_close(h);
         return e2 == ESP_OK;
@@ -263,7 +281,9 @@ uint8_t AlarmManager::upsert_alarm(AlarmItem item)
                 break;
             }
         }
-        if (!used) break;
+        if (!used && std::none_of(s_due.begin(), s_due.end(), [next_id](const AlarmItem &a) {
+            return a.id == next_id;
+        }) && (!s_snooze_target_epoch_sec || s_snooze_item.id != next_id)) break;
         ++next_id;
     }
     item.id = next_id;
@@ -382,33 +402,44 @@ void AlarmManager::check_tick()
     bool should_fire = false;
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        if (s_ringing) {
-            return;
-        }
-        if (s_snooze_target_epoch_sec > 0 && static_cast<int64_t>(now) >= s_snooze_target_epoch_sec) {
-            s_snooze_target_epoch_sec = 0;
-            fired = s_snooze_item;
-            should_fire = true;
-        } else {
-            const int64_t epoch_min = static_cast<int64_t>(now) / 60;
-            if (epoch_min != s_last_fired_epoch_min) {
-                for (auto &a : s_alarms) {
-                    if (!a.enabled) continue;
-                    if (a.hour == tm_now.tm_hour && a.minute == tm_now.tm_min) {
-                        const bool day_ok = (a.repeat_mask == 0) || ((a.repeat_mask & (1u << tm_now.tm_wday)) != 0);
-                        if (day_ok) {
-                            s_last_fired_epoch_min = epoch_min;
-                            fired = a;
-                            should_fire = true;
-                            if (a.repeat_mask == 0) {
-                                a.enabled = false;
-                                save_to_nvs_locked();
-                            }
-                            break;
-                        }
-                    }
+        const int64_t minute = static_cast<int64_t>(now) / 60;
+        const auto previous_minute = s_last_fired_epoch_min;
+        const auto previous_snooze = s_snooze_target_epoch_sec;
+        const auto previous_count = s_due.size();
+        std::array<bool, kMaxAlarms> disabled{};
+        if (minute != previous_minute) {
+            bool full = false;
+            for (size_t i = 0; i < s_alarms.size(); ++i) {
+                auto &alarm = s_alarms[i];
+                if (!alarm.enabled || alarm.hour != tm_now.tm_hour || alarm.minute != tm_now.tm_min) continue;
+                if (alarm.repeat_mask && !(alarm.repeat_mask & (1u << tm_now.tm_wday))) continue;
+                const bool queued = std::any_of(s_due.begin(), s_due.end(), [&](const AlarmItem &a) {
+                    return a.id == alarm.id;
+                });
+                if (!queued && s_due.size() >= kMaxAlarms + 1) { full = true; continue; }
+                if (!queued) s_due.push_back(alarm);
+                if (!alarm.repeat_mask) {
+                    alarm.enabled = false;
+                    disabled[i] = true;
                 }
             }
+            if (!full) s_last_fired_epoch_min = minute;
+        }
+        if (previous_snooze > 0 && now >= previous_snooze && s_due.size() < kMaxAlarms + 1) {
+            s_due.push_back(s_snooze_item);
+            s_snooze_target_epoch_sec = 0;
+        }
+        if ((s_due.size() != previous_count || previous_snooze != s_snooze_target_epoch_sec ||
+             std::any_of(disabled.begin(), disabled.end(), [](bool flag) { return flag; })) &&
+            !save_to_nvs_locked()) {
+            s_due.resize(previous_count);
+            s_snooze_target_epoch_sec = previous_snooze;
+            s_last_fired_epoch_min = previous_minute;
+            for (size_t i = 0; i < s_alarms.size(); ++i) if (disabled[i]) s_alarms[i].enabled = true;
+        }
+        if (!s_ringing && !s_due.empty()) {
+            fired = s_due.front();
+            should_fire = true;
         }
     }
 
@@ -542,6 +573,11 @@ void AlarmManager::dismiss_ringing()
     {
         std::lock_guard<std::mutex> lock(s_mu);
         if (!s_ringing) return;
+        s_due.erase(s_due.begin());
+        if (!save_to_nvs_locked()) {
+            s_due.insert(s_due.begin(), s_ringing_item);
+            return;
+        }
         s_ringing = false;
     }
     if (AudioPlaybackHelper::is_running()) {
@@ -560,7 +596,8 @@ void AlarmManager::snooze_ringing(int snooze_minutes)
         std::lock_guard<std::mutex> lock(s_mu);
         if (!s_ringing) return;
         item = s_ringing_item;
-        s_ringing = false;
+        const auto previous_time = s_snooze_target_epoch_sec;
+        const auto previous_item = s_snooze_item;
         const time_t now = std::time(nullptr);
         s_snooze_target_epoch_sec = static_cast<int64_t>(now) + static_cast<int64_t>(snooze_minutes) * 60LL;
         time_t snooze_t = static_cast<time_t>(s_snooze_target_epoch_sec);
@@ -569,6 +606,14 @@ void AlarmManager::snooze_ringing(int snooze_minutes)
         item.hour = static_cast<uint8_t>(tm_s.tm_hour);
         item.minute = static_cast<uint8_t>(tm_s.tm_min);
         s_snooze_item = item;
+        s_due.erase(s_due.begin());
+        if (!save_to_nvs_locked()) {
+            s_due.insert(s_due.begin(), s_ringing_item);
+            s_snooze_item = previous_item;
+            s_snooze_target_epoch_sec = previous_time;
+            return;
+        }
+        s_ringing = false;
     }
     if (AudioPlaybackHelper::is_running()) {
         AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Stop);

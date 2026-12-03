@@ -118,6 +118,7 @@ bool write_to_nvs_on_internal_stack(const Config &snapshot)
     check_set("cld_sec", nvs_set_str(h, "cld_sec", snapshot.cloud_secret.c_str()));
     check_set("ota_ch", nvs_set_str(h, "ota_ch", snapshot.ota_channel.c_str()));
     check_set("ota_ignore", nvs_set_str(h, "ota_ignore", snapshot.ignored_ota_release.c_str()));
+    check_set("unbind_gen", nvs_set_i32(h, "unbind_gen", snapshot.pending_unbind_generation));
     check_set("cld_gde", nvs_set_u8(h, "cld_gde", snapshot.cloud_guide_seen ? 1 : 0));
     check_set("cfg_rev", nvs_set_u32(h, "cfg_rev", snapshot.revision));
     if (ok) {
@@ -225,7 +226,8 @@ bool run_on_internal_stack_impl(const std::function<bool()> &fn)
         delete holder;
         j->ok = j->fn();
         xSemaphoreGive(j->done);
-        vTaskDelete(nullptr);
+        j.reset();
+        vTaskDeleteWithCaps(nullptr);
     };
     const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
         task_fn, "nvs_io_tmp", 2816, arg_holder, 5, nullptr, 0,
@@ -277,6 +279,7 @@ void init()
             if (nvs_get_u8(h, "monitor_page", &uv) == ESP_OK) loaded.monitor_auto_open = uv != 0;
             if (nvs_get_u8(h, "cam_fs", &uv) == ESP_OK) loaded.cam_fullscreen = (uv != 0);
             if (nvs_get_u8(h, "web_cam", &uv) == ESP_OK) loaded.web_stream_enabled = (uv != 0);
+            (void)nvs_get_i32(h, "unbind_gen", &loaded.pending_unbind_generation);
             if (nvs_get_u8(h, "cld_gde", &uv) == ESP_OK) loaded.cloud_guide_seen = (uv != 0);
             nvs_get_u32(h, "cfg_rev", &loaded.revision);
             nvs_close(h);

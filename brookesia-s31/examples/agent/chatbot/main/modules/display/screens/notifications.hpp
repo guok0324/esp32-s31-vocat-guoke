@@ -73,6 +73,9 @@ private:
     std::atomic<bool> seek_dragging_{false};
     uint32_t music_duration_ms_ = 0;
     std::string duration_url_;
+    std::string drag_url_;
+    struct AgeLabel { lv_obj_t *label; int64_t created_us; std::string prefix; };
+    std::vector<AgeLabel> age_labels_;
     bool duration_req_pending_ = false;
     std::atomic<bool> music_command_pending_{false};
     int64_t music_status_deadline_us_ = 0;

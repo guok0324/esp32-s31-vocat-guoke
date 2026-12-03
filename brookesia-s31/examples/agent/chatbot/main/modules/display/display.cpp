@@ -13,6 +13,8 @@
 #include "boost/json/value.hpp"
 #include "esp_lv_adapter.h"
 #include "esp_timer.h"
+#include "modules/alarm/alarm_manager.hpp"
+#include "modules/display/ui/ui_widgets.hpp"
 #include "private/utils.hpp"
 #include "brookesia/lib_utils.hpp"
 #include "brookesia/service_helper.hpp"
@@ -115,9 +117,15 @@ bool Display::start(const Config &config)
     boot_backlight_on_.store(false, std::memory_order_release);
     deferred_post_boot_source_.store(static_cast<uint8_t>(DrawSource::Emote), std::memory_order_release);
 
-    BROOKESIA_CHECK_FALSE_RETURN(
-        start_expression_emote_assets(), false, "Failed to start expression emote"
-    );
+    expression_assets_ready_ = start_expression_emote_assets();
+    const bool components_ok = config.factory_components_present;
+    factory_warning_pending_.store(!expression_assets_ready_ || !components_ok);
+    if (factory_warning_pending_.load()) {
+        ESP_LOGW("Display", "Incomplete factory image: recovery/resources=%d, expression=%d",
+                 components_ok, expression_assets_ready_);
+        watch_alarm::AlarmManager::get_instance().push_notification(
+            "系统组件不完整", "请从 vocat.yqreal.top 下载完整出厂包后重新刷机", "系统");
+    }
     memchk("emote assets done");
     /* Configure Display::TASK_GROUP_NAME (with esp_lv_adapter_lock) BEFORE touching LVGL objects */
     BROOKESIA_CHECK_FALSE_RETURN(start_ui_state_machine(), false, "Failed to start UI state machine");
@@ -544,6 +552,11 @@ void Display::finish_boot_splash()
             true
         );
     }
+    if (factory_warning_pending_.load()) {
+        force_lvgl_overlay(true);
+        show_factory_warning();
+        return;
+    }
     const auto target = static_cast<DrawSource>(deferred_post_boot_source_.load(std::memory_order_acquire));
     ESP_LOGI("Display", "Boot splash finished -> activating source=%d", static_cast<int>(target));
     set_active_source_role(target);
@@ -551,6 +564,50 @@ void Display::finish_boot_splash()
         EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
     }
     WifiProvisioning::get_instance().show_first_setup_if_needed();
+}
+
+void Display::show_factory_warning()
+{
+    auto *top = lv_layer_top();
+    if (!top) {
+        factory_warning_pending_.store(false);
+        WifiProvisioning::get_instance().show_first_setup_if_needed();
+        return;
+    }
+    auto *overlay = lv_obj_create(top);
+    lv_obj_remove_style_all(overlay);
+    lv_obj_set_size(overlay, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(overlay, lv_color_hex(0x080F18), 0);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+
+    auto *title = lv_label_create(overlay);
+    lv_label_set_text(title, "系统组件不完整");
+    lv_obj_set_style_text_font(title, &font_ui_20, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xFFD37C), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 79);
+
+    auto *body = lv_label_create(overlay);
+    lv_obj_set_width(body, 240);
+    lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(body, "请下载完整出厂包并重新刷机\nvocat.yqreal.top\n本次可先继续使用");
+    lv_obj_set_style_text_font(body, &font_ui_14, 0);
+    lv_obj_set_style_text_align(body, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(body, lv_color_hex(0xE2EAF3), 0);
+    lv_obj_set_style_text_line_space(body, 8, 0);
+    lv_obj_align(body, LV_ALIGN_TOP_MID, 0, 126);
+
+    auto *dismiss = watch_ui::create_solid_pill(overlay, "暂时忽略", 0x30445D, 0xFFFFFF, 135, 52);
+    lv_obj_align(dismiss, LV_ALIGN_TOP_MID, 0, 227);
+    lv_obj_add_event_cb(dismiss, [](lv_event_t *event) {
+        auto *self = static_cast<Display *>(lv_event_get_user_data(event));
+        auto *button = static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+        lv_obj_delete_async(lv_obj_get_parent(button));
+        self->factory_warning_pending_.store(false);
+        self->force_lvgl_overlay(false);
+        WifiProvisioning::get_instance().show_first_setup_if_needed();
+    }, LV_EVENT_CLICKED, this);
 }
 
 bool Display::start_display_service()
@@ -970,7 +1027,8 @@ void Display::cancel_pointer_press()
 bool Display::set_active_source_role(DrawSource source, std::function<void()> on_ready)
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-    if (watch_intercom::overlay_visible()) source = DrawSource::Lvgl;
+    if (watch_intercom::overlay_visible() || factory_warning_pending_.load() ||
+        (!expression_assets_ready_ && source == DrawSource::Emote)) source = DrawSource::Lvgl;
 
     /* While the LVGL boot animation is playing, defer switching away to Emote/Video */
     if (boot_splash_active_.load(std::memory_order_acquire) && source != DrawSource::Lvgl) {
@@ -1185,7 +1243,7 @@ void Display::handle_gesture(const GestureInfo &info)
         gesture_consumed_ = true;
         return;
     }
-    if (!ui_state_machine_ || boot_splash_active_.load(std::memory_order_acquire)) {
+    if (!ui_state_machine_ || booting()) {
         return;
     }
     heal_stale_follow_settling();
