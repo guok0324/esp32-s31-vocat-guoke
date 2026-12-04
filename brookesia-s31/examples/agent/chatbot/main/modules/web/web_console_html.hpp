@@ -880,33 +880,50 @@ async function delPath(path){
     toast('已删除'); loadDir(curDir);
   }catch(e){toast('删除失败: '+e.message);}
 }
+let uploadingFiles=false;
 async function uploadFiles(fileList){
-  if(!fileList||!fileList.length) return;
+  if(uploadingFiles||!fileList||!fileList.length) return;
   const files=Array.from(fileList);
+  const dir=curDir;
+  let saved=0;
+  uploadingFiles=true;
   q('upBarWrap').style.display='block';
-  for(let i=0;i<files.length;i++){
-    const f=files[i];
-    q('upStatus').textContent=`正在上传 (${i+1}/${files.length}): ${f.name} (${fmtSize(f.size)})...`;
-    q('upBar').style.width='0%';
-    await new Promise((res,rej)=>{
-      const xhr=new XMLHttpRequest();
-      xhr.open('POST',`/api/files/upload?dir=${encodeURIComponent(curDir)}&name=${encodeURIComponent(f.name)}`);
-      xhr.upload.onprogress=e=>{
-        if(e.lengthComputable) q('upBar').style.width=Math.round(e.loaded*100/e.total)+'%';
-      };
-      xhr.onload=()=>{
-        if(xhr.status>=200 && xhr.status<300) res();
-        else rej(new Error(xhr.responseText||('HTTP '+xhr.status)));
-      };
-      xhr.onerror=()=>rej(new Error('网络中断'));
-      xhr.send(f);
-    }).catch(e=>{ toast('上传失败: '+e.message); });
+  try{
+    for(let i=0;i<files.length;i++){
+      const f=files[i];
+      q('upStatus').textContent=`正在上传 (${i+1}/${files.length}): ${f.name} (${fmtSize(f.size)})...`;
+      q('upBar').style.width='0%';
+      try{
+        await new Promise((res,rej)=>{
+          const xhr=new XMLHttpRequest();
+          xhr.open('POST',`/api/files/upload?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(f.name)}`);
+          xhr.responseType='json';
+          xhr.upload.onprogress=e=>{
+            if(e.lengthComputable) q('upBar').style.width=Math.round(e.loaded*100/e.total)+'%';
+          };
+          xhr.upload.onload=()=>{q('upStatus').textContent=`等待桌宠写入 MicroSD · ${f.name}`;};
+          xhr.onload=()=>{
+            const result=xhr.response;
+            if(xhr.status>=200 && xhr.status<300 && result?.ok && result.size===f.size && result.path) res();
+            else rej(new Error(xhr.status===401?'配对已过期，请刷新页面重新配对。':
+              result?.error||'桌宠未确认写入（HTTP '+xhr.status+'）'));
+          };
+          xhr.onerror=()=>rej(new Error('连接中断，写入结果未确认'));
+          xhr.send(f);
+        });
+        saved++;
+      }catch(e){toast(`${f.name} · ${e.message}`);}
+    }
+    const result=saved===files.length?`已写入 MicroSD · ${saved} 个文件`:
+      `成功 ${saved} 个，未确认写入 ${files.length-saved} 个`;
+    q('upStatus').textContent=result;
+    if(saved) toast(result);
+    if(curDir===dir) loadDir(dir);
+    refreshStatus();
+  }finally{
+    uploadingFiles=false;
+    q('fileInput').value='';
   }
-  q('fileInput').value='';
-  q('upStatus').textContent='上传完成';
-  toast('文件已写入 SD 卡');
-  loadDir(curDir);
-  refreshStatus();
 }
 const dz=q('dropzone');
 dz.addEventListener('dragover',e=>{e.preventDefault();dz.classList.add('drag');});

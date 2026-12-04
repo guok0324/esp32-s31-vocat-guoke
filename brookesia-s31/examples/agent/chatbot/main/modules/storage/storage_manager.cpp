@@ -85,10 +85,14 @@ bool normalize_user_sd_path(const std::string &raw, std::string &out)
     return true;
 }
 
-PublishResult publish_new_file(const std::string &temporary, const std::string &target)
+PublishResult publish_new_file(const std::string &temporary, const std::string &target, size_t expected_bytes)
 {
     std::lock_guard<std::mutex> lock(s_publish_mutex);
     struct stat existing{};
+    if (expected_bytes && (stat(temporary.c_str(), &existing) != 0 || !S_ISREG(existing.st_mode) ||
+                           existing.st_size < 0 || static_cast<size_t>(existing.st_size) != expected_bytes)) {
+        return PublishResult::Failed;
+    }
     if (stat(target.c_str(), &existing) == 0) return PublishResult::Exists;
     if (errno != ENOENT || rename(temporary.c_str(), target.c_str()) != 0) return PublishResult::Failed;
     return PublishResult::Saved;

@@ -28,6 +28,8 @@ public:
     void set_drag_offset(int offset);
     void settle_drag(bool commit, bool dismissing = false);
     bool owns_slider(int x, int y) const;
+    bool owns_status_swipe(int x, int y) const;
+    bool dismiss_status_at(int x, int y);
     bool is_at_top() const;
 
 private:
@@ -43,7 +45,8 @@ private:
     void refresh_battery();
 
     void update_status_banner();
-    void update_ota_status();
+    void update_background_status();
+    lv_obj_t *status_card_at(int x, int y) const;
     void update_wifi_ui();
     void update_bt_ui();
     void update_mute_ui();
@@ -97,6 +100,12 @@ private:
     lv_obj_t *ota_card_ = nullptr;
     lv_obj_t *ota_label_ = nullptr;
     lv_obj_t *ota_bar_ = nullptr;
+    lv_obj_t *download_card_ = nullptr;
+    lv_obj_t *download_label_ = nullptr;
+    lv_obj_t *download_bar_ = nullptr;
+    lv_obj_t *status_dismissing_ = nullptr;
+    bool ota_card_dismissed_ = false;
+    bool download_card_dismissed_ = false;
 
     lv_timer_t *refresh_timer_ = nullptr;
     uint32_t theme_listener_ = 0;

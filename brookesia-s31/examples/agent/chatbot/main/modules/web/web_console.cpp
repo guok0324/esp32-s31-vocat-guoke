@@ -4,12 +4,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -19,6 +23,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_private/esp_cache_private.h"
 #include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_system.h"
@@ -39,6 +44,7 @@
 #include "modules/cloud/cloud_client.hpp"
 #include "modules/cloud/intercom.hpp"
 #include "modules/media/music_session.hpp"
+#include "modules/media/music_downloader.hpp"
 #include "modules/power/battery.hpp"
 #include "modules/storage/storage_manager.hpp"
 
@@ -53,6 +59,7 @@ constexpr const char *TAG = "WebConsole";
 constexpr uint16_t kControlPort = 80;
 constexpr uint16_t kStreamPort = 81;
 constexpr size_t kChunkBytes = 4096;
+constexpr size_t kUploadChunkBytes = 16 * 1024;
 constexpr size_t kMaxJsonBodyBytes = 4096;
 constexpr size_t kMaxListEntries = 128;
 constexpr uint64_t kUploadFreeMarginBytes = 4ULL * 1024ULL * 1024ULL; // 4 MB safety reserve
@@ -71,6 +78,7 @@ std::string s_pair_code;
 std::string s_session_token;
 int64_t s_pair_expires_us = 0;
 int64_t s_session_expires_us = 0;
+int64_t s_last_pair_prompt_us = -5000000;
 unsigned s_pair_attempts = 0;
 
 std::string header(httpd_req_t *req, const char *name, size_t maximum)
@@ -279,18 +287,43 @@ esp_err_t handle_index(httpd_req_t *req)
 <style>body{font:16px system-ui;background:#14151a;color:#eee;margin:10vh auto;padding:24px;max-width:380px}
 input,button{font:inherit;padding:.6em;margin:.3em .3em .3em 0;border-radius:8px;border:1px solid #777}
 input{width:7em}button{background:#92e7cb;color:#14231d}</style>
-<h1>局域网管理</h1><p>打开手表的「设置 → LAN」，输入手表显示的六位配对码。</p>
+<h1>局域网管理</h1><p>输入桌宠弹窗上的六位配对码。也可以从「设置 → 局域网管理」查看。</p>
 <form><input name="code" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code" required aria-label="配对码">
-<button>连接</button><p role="status"></p></form>
+<button>连接</button><button type="button" id="showCode">在桌宠上显示</button><p role="status"></p></form>
 <script>const f=document.querySelector('form'),st=f.querySelector('[role=status]');
+async function showCode(){try{const r=await fetch('/api/local/pairing-prompt',{method:'POST',mode:'same-origin'});
+st.textContent=r.ok?'请查看桌宠屏幕。':'请在桌宠设置中打开局域网管理，或稍后重试。'}
+catch{st.textContent='请求未送达，请重试。'}}
+document.getElementById('showCode').onclick=showCode;
+if(window.top===window&&document.visibilityState==='visible')showCode();
 f.onsubmit=async e=>{e.preventDefault();try{const r=await fetch('/api/local/session',{method:'POST',
 headers:{'Content-Type':'application/json'},body:JSON.stringify({code:f.elements.code.value})});
 if(r.ok){location.reload();return}st.textContent='配对失败，请在手表重新获取配对码。'}
 catch{st.textContent='连接中断，请重试。'}};</script></html>)html";
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
     const bool authorized = session_matches(header(req, "Cookie", 512));
     return httpd_resp_send(req, authorized ? kWebConsoleHtml : pair_page, HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t handle_pairing_prompt(httpd_req_t *req)
+{
+    if (!valid_host(req) || header(req, "Origin", 72) != "http://" + header(req, "Host", 32)) {
+        return send_error_json(req, "403 Forbidden", "Invalid origin");
+    }
+    bool throttled;
+    {
+        std::lock_guard lock(s_lan_mu);
+        const auto now = esp_timer_get_time();
+        throttled = now - s_last_pair_prompt_us < 5000000;
+        if (!throttled) s_last_pair_prompt_us = now;
+    }
+    if (!throttled && !Display::get_instance().request_lan_pairing_prompt()) {
+        return send_error_json(req, "503 Service Unavailable", "请在桌宠设置中查看配对码");
+    }
+    httpd_resp_set_status(req, "202 Accepted");
+    return httpd_resp_send(req, nullptr, 0);
 }
 
 esp_err_t handle_pair(httpd_req_t *req)
@@ -1104,7 +1137,8 @@ esp_err_t handle_music_download(httpd_req_t *req)
 
     const auto res = media::MusicSession::get_instance().download_track(tid);
     if (!res.ok) {
-        return send_error_json(req, "400 Bad Request", res.message.empty() ? "下载失败" : res.message);
+        return send_error_json(req, res.status == "busy" ? "409 Conflict" : "400 Bad Request",
+                               res.message.empty() ? "下载失败" : res.message);
     }
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);
@@ -1173,6 +1207,36 @@ esp_err_t handle_files_list(httpd_req_t *req)
     return send_json(req, root);
 }
 
+bool parse_file_range(std::string_view range, size_t size, size_t &start, size_t &end)
+{
+    if (!size || !range.starts_with("bytes=")) return false;
+    range.remove_prefix(6);
+    const auto dash = range.find('-');
+    if (dash == std::string_view::npos) return false;
+    const auto first = range.substr(0, dash);
+    const auto last = range.substr(dash + 1);
+    const auto parse = [](std::string_view value, uint64_t &number) {
+        if (value.empty()) return false;
+        const auto *finish = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), finish, number);
+        return result.ec == std::errc{} && result.ptr == finish;
+    };
+
+    uint64_t left = 0;
+    uint64_t right = size - 1;
+    if (first.empty()) {
+        uint64_t suffix = 0;
+        if (!parse(last, suffix) || !suffix) return false;
+        left = suffix >= size ? 0 : size - suffix;
+    } else if (!parse(first, left) || left >= size ||
+               (!last.empty() && (!parse(last, right) || right < left))) {
+        return false;
+    }
+    start = static_cast<size_t>(left);
+    end = static_cast<size_t>(std::min<uint64_t>(right, size - 1));
+    return true;
+}
+
 esp_err_t handle_files_raw(httpd_req_t *req)
 {
     if (!storage::mount()) {
@@ -1191,33 +1255,33 @@ esp_err_t handle_files_raw(httpd_req_t *req)
     if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) {
         return send_error_json(req, "404 Not Found", "文件不存在");
     }
-    const size_t total_size = static_cast<size_t>(st.st_size);
-
     FILE *f = fopen(path.c_str(), "rb");
     if (!f) {
         return send_error_json(req, "500 Internal Server Error", "无法打开文件");
     }
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        fclose(f);
+        return send_error_json(req, "500 Internal Server Error", "无法读取文件信息");
+    }
+    const size_t total_size = static_cast<size_t>(st.st_size);
 
     // Optional HTTP Range support for audio/video seeking in browser
     size_t range_start = 0;
     size_t range_end = (total_size > 0) ? (total_size - 1) : 0;
-    bool partial = false;
+    const bool partial = httpd_req_get_hdr_value_len(req, "Range") > 0;
     char range_hdr[64] = {};
-    if (total_size > 0 && httpd_req_get_hdr_value_str(req, "Range", range_hdr, sizeof(range_hdr)) == ESP_OK) {
-        unsigned long long s = 0, e = 0;
-        if (sscanf(range_hdr, "bytes=%llu-%llu", &s, &e) == 2 && s < total_size) {
-            range_start = static_cast<size_t>(s);
-            range_end = std::min(static_cast<size_t>(e), total_size - 1);
-            partial = true;
-        } else if (sscanf(range_hdr, "bytes=%llu-", &s) == 1 && s < total_size) {
-            range_start = static_cast<size_t>(s);
-            range_end = total_size - 1;
-            partial = true;
-        }
+    if (partial && (httpd_req_get_hdr_value_str(req, "Range", range_hdr, sizeof(range_hdr)) != ESP_OK ||
+                    !parse_file_range(range_hdr, total_size, range_start, range_end))) {
+        fclose(f);
+        char content_range[48]{};
+        snprintf(content_range, sizeof(content_range), "bytes */%zu", total_size);
+        httpd_resp_set_hdr(req, "Content-Range", content_range);
+        return send_error_json(req, "416 Range Not Satisfiable", "无效的文件字节范围");
     }
 
-    if (range_start > 0) {
-        fseek(f, static_cast<long>(range_start), SEEK_SET);
+    if (range_start > LONG_MAX || (range_start > 0 && fseek(f, static_cast<long>(range_start), SEEK_SET) != 0)) {
+        fclose(f);
+        return send_error_json(req, "500 Internal Server Error", "无法定位文件字节范围");
     }
 
     httpd_resp_set_type(req, mime_for_path(path));
@@ -1234,8 +1298,7 @@ esp_err_t handle_files_raw(httpd_req_t *req)
     char cr_hdr[96] = {};
     if (partial) {
         httpd_resp_set_status(req, "206 Partial Content");
-        snprintf(cr_hdr, sizeof(cr_hdr), "bytes %u-%u/%u",
-                 (unsigned)range_start, (unsigned)range_end, (unsigned)total_size);
+        snprintf(cr_hdr, sizeof(cr_hdr), "bytes %zu-%zu/%zu", range_start, range_end, total_size);
         httpd_resp_set_hdr(req, "Content-Range", cr_hdr);
     }
 
@@ -1294,44 +1357,65 @@ esp_err_t handle_files_upload(httpd_req_t *req)
     }
     const std::string part = dir_path + "/." + name + ".upload.part";
 
-    FILE *f = fopen(part.c_str(), "wb");
-    if (!f) {
+    const int fd = open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
         return send_error_json(req, "500 Internal Server Error", "无法创建临时写入文件");
     }
-    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(kChunkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    constexpr uint32_t kUploadCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    size_t alignment = 0;
+    esp_cache_get_alignment(kUploadCaps, &alignment);
+    auto *buf = static_cast<uint8_t *>(heap_caps_aligned_alloc(std::max(alignment, alignof(void *)),
+                                                              kUploadChunkBytes, kUploadCaps));
     if (!buf) {
-        fclose(f);
+        close(fd);
         unlink(part.c_str());
         return send_error_json(req, "500 Internal Server Error", "OOM");
     }
 
+    auto &downloader = media::MusicDownloader::get_instance();
+    downloader.set_lan_upload_boost(true);
+    const auto started_us = esp_timer_get_time();
+    int64_t receive_us = 0;
+    int64_t write_us = 0;
     size_t remaining = static_cast<size_t>(req->content_len);
+    size_t buffered = 0;
     bool ok = true;
     std::string err;
     while (remaining > 0) {
-        const size_t want = std::min(remaining, kChunkBytes);
-        const int r = httpd_req_recv(req, reinterpret_cast<char *>(buf), want);
+        const size_t want = std::min(remaining, kUploadChunkBytes - buffered);
+        const auto receive_start = esp_timer_get_time();
+        const int r = httpd_req_recv(req, reinterpret_cast<char *>(buf + buffered), want);
+        receive_us += esp_timer_get_time() - receive_start;
         if (r <= 0) {
             ok = false;
             err = r == HTTPD_SOCK_ERR_TIMEOUT ? "上传接收超时" : "客户端连接中断";
             break;
         }
-        if (fwrite(buf, 1, static_cast<size_t>(r), f) != static_cast<size_t>(r)) {
-            ok = false;
-            err = "写入SD卡失败";
-            break;
-        }
         remaining -= static_cast<size_t>(r);
+        buffered += static_cast<size_t>(r);
+        if (buffered == kUploadChunkBytes || remaining == 0) {
+            // Send aligned full blocks directly to FatFS, without a stdio staging buffer.
+            const auto write_start = esp_timer_get_time();
+            const auto written = write(fd, buf, buffered);
+            write_us += esp_timer_get_time() - write_start;
+            if (written != static_cast<ssize_t>(buffered)) {
+                ok = false;
+                err = "写入SD卡失败";
+                break;
+            }
+            buffered = 0;
+        }
     }
 
-    const int close_rc = fclose(f);
+    downloader.set_lan_upload_boost(false);
+    const int close_rc = close(fd);
     heap_caps_free(buf);
     if (!ok || close_rc != 0) {
         unlink(part.c_str());
         return send_error_json(req, "500 Internal Server Error", err.empty() ? "文件关闭刷盘失败" : err);
     }
 
-    const auto commit = storage::publish_new_file(part, target);
+    const auto commit = storage::publish_new_file(part, target, req->content_len);
     if (commit != storage::PublishResult::Saved) {
         unlink(part.c_str());
         if (commit == storage::PublishResult::Exists) {
@@ -1342,10 +1426,13 @@ esp_err_t handle_files_upload(httpd_req_t *req)
 
     // Auto-refresh watch MusicSession library if an audio file was uploaded
     if ((dir_path == "/sdcard/music" || dir_path == "/sdcard") && has_audio_ext(name)) {
-        media::MusicSession::get_instance().scan_local_tracks();
+        const auto refresh = [] { media::MusicSession::get_instance().scan_local_tracks(); };
+        if (!Display::get_instance().send_storage_task(refresh)) refresh();
     }
 
-    ESP_LOGI(TAG, "Uploaded %s (%u bytes)", target.c_str(), (unsigned)req->content_len);
+    ESP_LOGI(TAG, "LAN upload %u B in %lld ms (receive %lld ms, SD write %lld ms)",
+             static_cast<unsigned>(req->content_len), (esp_timer_get_time() - started_us) / 1000,
+             receive_us / 1000, write_us / 1000);
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);
     cJSON_AddStringToObject(root, "path", target.c_str());
@@ -1604,6 +1691,7 @@ bool WebConsole::start()
 
         static const httpd_uri_t uris[] = {
             {"/api/local/session",   HTTP_POST, handle_pair,            nullptr},
+            {"/api/local/pairing-prompt", HTTP_POST, handle_pairing_prompt, nullptr},
             {"/",                    HTTP_GET,  handle_index,           nullptr},
             {"/api/status",          HTTP_GET,  handle_status,          nullptr},
             {"/api/config",          HTTP_GET,  handle_get_config,      nullptr},
@@ -1631,7 +1719,7 @@ bool WebConsole::start()
         };
         for (const auto &u : uris) {
             httpd_uri_t route = u;
-            if (u.handler != handle_index && u.handler != handle_pair) {
+            if (u.handler != handle_index && u.handler != handle_pair && u.handler != handle_pairing_prompt) {
                 route.handler = require_session;
                 route.user_ctx = const_cast<httpd_uri_t *>(&u);
             }
@@ -1686,6 +1774,14 @@ std::string WebConsole::begin_pairing()
     return s_pair_code;
 }
 
+int WebConsole::pairing_seconds_left(const std::string &code)
+{
+    std::lock_guard<std::mutex> lock(s_lan_mu);
+    if (code.empty() || code != s_pair_code || s_pair_attempts >= 5) return 0;
+    const int64_t remaining = s_pair_expires_us - esp_timer_get_time();
+    return remaining > 0 ? static_cast<int>((remaining + 999999) / 1000000) : 0;
+}
+
 void WebConsole::stop()
 {
     {
@@ -1698,15 +1794,15 @@ void WebConsole::stop()
         vTaskDelay(pdMS_TO_TICKS(25));
     }
     std::lock_guard<std::mutex> lock(s_srv_mu);
-    if (s_stream_srv != nullptr) {
-        httpd_stop(s_stream_srv);
-        s_stream_srv = nullptr;
-    }
-    if (s_ctrl_srv != nullptr) {
-        httpd_stop(s_ctrl_srv);
-        s_ctrl_srv = nullptr;
-    }
-    ESP_LOGI(TAG, "Web Master Console stopped");
+    const auto stop_server = [](httpd_handle_t &server, uint16_t port) {
+        if (server == nullptr) return;
+        const auto result = httpd_stop(server);
+        if (result == ESP_OK) server = nullptr;
+        else ESP_LOGW(TAG, "HTTP server on port %u failed to stop: %s", unsigned(port), esp_err_to_name(result));
+    };
+    stop_server(s_stream_srv, kStreamPort);
+    stop_server(s_ctrl_srv, kControlPort);
+    if (!s_ctrl_srv && !s_stream_srv) ESP_LOGI(TAG, "Web Master Console stopped");
 }
 
 bool WebConsole::is_running() const

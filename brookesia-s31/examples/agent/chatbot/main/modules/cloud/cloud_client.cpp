@@ -93,6 +93,10 @@ std::deque<std::string> s_tx_queue;
 std::atomic<bool> s_running{false};
 std::atomic<bool> s_force_reconnect{false};
 std::atomic<bool> s_ota_busy{false};
+std::mutex s_ota_worker_mu;
+TaskHandle_t s_ota_task = nullptr;
+TaskFunction_t s_ota_pending = nullptr;
+void *s_ota_pending_arg = nullptr;
 std::atomic<int64_t> s_next_ota_check_us{0};
 int64_t s_xiaozhi_expires_us = 0;
 int64_t s_xiaozhi_last_query_us = -15 * 1000000LL;
@@ -115,6 +119,7 @@ void reconcile_unbind(bool bound, int32_t generation)
     }
 }
 std::atomic<bool> s_session_welcomed{false};
+std::mutex s_wss_mu;
 TaskHandle_t s_wss_task = nullptr;
 
 /* Cloud live camera streaming (owner-only remote monitor) */
@@ -301,7 +306,8 @@ std::string sanitize_watch_text(std::string s)
 
 void cleanup_stale_ota_files()
 {
-    if (s_ota_busy.load() || !storage::sd_ready()) return;
+    std::lock_guard lock(s_ota_worker_mu);
+    if (s_ota_busy.load() || s_ota_installing.load() || !storage::sd_ready()) return;
     FILE *applied = fopen(kOtaAppliedPath, "rb");
     if (applied) {
         char digest[65]{};
@@ -1026,6 +1032,8 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         if (cJSON *ja = cJSON_GetObjectItemCaseSensitive(params, "action"); cJSON_IsString(ja) && ja->valuestring) {
             act = ja->valuestring;
         }
+        bool ok = true;
+        std::string error;
         if (act == "volume") {
             int val = 60;
             if (cJSON *jv = cJSON_GetObjectItemCaseSensitive(params, "value"); cJSON_IsNumber(jv)) val = std::clamp(jv->valueint, 0, 100);
@@ -1034,15 +1042,17 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::SetVolume, static_cast<double>(val));
         } else if (act == "mute") {
             GeneralServices::get_instance().toggle_mute();
-        } else if (act == "toggle") {
-            const auto snap = media::MusicSession::get_instance().snapshot(false);
-            media::MusicSession::get_instance().control(snap.state == media::PlayStatus::Playing ? "pause" : "resume");
-        } else if (act == "prev") {
-            media::MusicSession::get_instance().control("previous");
-        } else if (act == "next" || act == "pause" || act == "resume" || act == "play" || act == "stop") {
-            media::MusicSession::get_instance().control(act);
+        } else {
+            const auto result = media::MusicSession::get_instance().control(act);
+            ok = result.ok;
+            error = result.error;
+            if (ok && (result.status == "playing" || result.snapshot.state == media::PlayStatus::Buffering) &&
+                (act == "play" || act == "resume" || act == "toggle")) {
+                std::string app, ignored;
+                Display::get_instance().open_app("music", app, ignored, true);
+            }
         }
-        send_rpc_reply(req_id, true, build_telemetry_json(false));
+        send_rpc_reply(req_id, ok, ok ? build_telemetry_json(false) : nullptr, error);
         return;
     }
 
@@ -1061,9 +1071,12 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
 
     if (cmd == "ota_start") {
         if (!ensure_sd_ready_for_ota()) {
-            report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录", OtaStage::Error);
+            const std::string message = "请插入 SD 卡，或使用网页 USB 刷机";
+            report_ota_progress("error", 0, message, OtaStage::Error);
+            watch_alarm::AlarmManager::get_instance().push_notification("系统更新失败", message, "系统更新");
+            if (!watch_intercom::busy()) Display::get_instance().open_notifications_for_alert();
             send_rpc_reply(req_id, false, nullptr,
-                           "手表未插入 MicroSD 卡，无法进行无线 OTA，请前往 vocat.yqreal.top/console 网页自行烧录");
+                           "手表未插入 MicroSD 卡，无法进行无线 OTA", "ota_failed");
             return;
         }
         std::string ver, url, sha;
@@ -1098,7 +1111,8 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         return;
     }
 
-    if (cmd == "reboot" && (watch_intercom::busy() || s_cam_streaming.load() || s_ota_busy.load())) {
+    if (cmd == "reboot" && (watch_intercom::busy() || s_cam_streaming.load() ||
+                            s_ota_busy.load() || s_ota_installing.load())) {
         send_rpc_reply(req_id, false, nullptr, "请先结束通话、查看或升级", "device_busy");
         return;
     }
@@ -1204,7 +1218,11 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         const auto res = !tid.empty()
             ? media::MusicSession::get_instance().play_track_id(tid, true)
             : media::MusicSession::get_instance().play_query(q, "auto", true);
-        send_rpc_reply(req_id, res.ok, build_telemetry_json(false), res.error);
+        if (res.status == "choose") {
+            send_rpc_reply(req_id, false, nullptr, "找到多首歌曲，请选择要播放的曲目");
+        } else {
+            send_rpc_reply(req_id, res.ok, build_telemetry_json(false), res.error);
+        }
         return;
     }
     if (cmd == "music_download") {
@@ -1212,9 +1230,11 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "track_id"); cJSON_IsString(j) && j->valuestring) tid = j->valuestring;
         const auto res = media::MusicSession::get_instance().download_track(tid);
         cJSON *d = cJSON_CreateObject();
+        cJSON_AddNumberToObject(d, "request_id", res.request_id);
         cJSON_AddStringToObject(d, "status", res.status.c_str());
         cJSON_AddStringToObject(d, "message", res.message.c_str());
-        send_rpc_reply(req_id, res.ok, d, res.ok ? "" : (res.message.empty() ? "下载失败" : res.message));
+        send_rpc_reply(req_id, res.ok, d, res.ok ? "" : (res.message.empty() ? "下载失败" : res.message),
+                       res.status == "busy" ? "music_download_busy" : nullptr);
         return;
     }
 
@@ -1500,7 +1520,7 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             send_rpc_reply(req_id, false, nullptr, "文件刷盘失败");
             return;
         }
-        const auto commit = storage::publish_new_file(s_upload.part, s_upload.target);
+        const auto commit = storage::publish_new_file(s_upload.part, s_upload.target, s_upload.expected);
         if (commit != storage::PublishResult::Saved) {
             abort_cloud_upload();
             const bool exists = commit == storage::PublishResult::Exists;
@@ -1512,7 +1532,8 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
                               has_ext_ci(s_upload.name, ".flac") || has_ext_ci(s_upload.name, ".aac") ||
                               has_ext_ci(s_upload.name, ".m4a") || has_ext_ci(s_upload.name, ".ogg");
         if ((s_upload.dir == "/sdcard/music" || s_upload.dir == "/sdcard") && is_audio) {
-            media::MusicSession::get_instance().scan_local_tracks();
+            const auto refresh = [] { media::MusicSession::get_instance().scan_local_tracks(); };
+            if (!Display::get_instance().send_storage_task(refresh)) refresh();
         }
         cJSON *d = cJSON_CreateObject();
         cJSON_AddStringToObject(d, "path", s_upload.target.c_str());
@@ -1652,6 +1673,45 @@ bool query_ota()
     return s_snap.ota_has_update;
 }
 
+bool reserve_ota_operation(std::atomic<bool> &operation)
+{
+    std::lock_guard lock(s_ota_worker_mu);
+    if (s_ota_busy.load() || s_ota_installing.load()) return false;
+    operation.store(true);
+    return true;
+}
+
+void ota_worker(void *)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        TaskFunction_t work;
+        void *arg;
+        {
+            std::lock_guard lock(s_ota_worker_mu);
+            work = s_ota_pending;
+            arg = s_ota_pending_arg;
+            s_ota_pending = nullptr;
+            s_ota_pending_arg = nullptr;
+        }
+        if (work) work(arg);
+    }
+}
+
+bool queue_ota_operation(TaskFunction_t work, void *arg)
+{
+    std::lock_guard lock(s_ota_worker_mu);
+    if (s_ota_pending) return false;
+    if (!s_ota_task && xTaskCreatePinnedToCoreWithCaps(
+            ota_worker, "ota_worker", 10 * 1024, nullptr, 4, &s_ota_task, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+        return false;
+    }
+    s_ota_pending = work;
+    s_ota_pending_arg = arg;
+    xTaskNotifyGive(s_ota_task);
+    return true;
+}
+
 void ota_check_worker(void *download)
 {
     const bool available = query_ota();
@@ -1675,7 +1735,6 @@ void ota_check_worker(void *download)
                 std::string("发现系统更新 · 下拉查看"));
         }
     }
-    vTaskDeleteWithCaps(nullptr);
 }
 
 void download_ota(void *arg)
@@ -1854,7 +1913,7 @@ void download_ota(void *arg)
             report_ota_progress("rebooting", 100, "校验通过 · 即将重启升级", OtaStage::ReadyReboot);
             s_ota_busy.store(false);
             CloudClient::get_instance().confirm_and_install_ota();
-                return;
+            return;
         }
         report_ota_progress("ready", 100, "新版本已下载校验完成 · 可立即重启更新", OtaStage::ReadyReboot);
         watch_alarm::AlarmManager::get_instance().push_notification(
@@ -1868,12 +1927,6 @@ void download_ota(void *arg)
 }
 
 /* ================= RFC-6455 TLS WEBSOCKET TRANSPORT (PSRAM STACK) ================= */
-void ota_download_worker(void *arg)
-{
-    download_ota(arg);
-    vTaskDeleteWithCaps(nullptr);
-}
-
 bool tls_write_all(esp_tls_t *tls, const uint8_t *data, size_t len)
 {
     size_t sent = 0;
@@ -1958,7 +2011,7 @@ void stop_cloud_cam_stream()
     s_cam_pending_jpeg.clear();
 }
 
-void cloud_cam_worker(void *)
+void run_cloud_cam_stream()
 {
     std::vector<uint8_t> jpg;
     jpg.reserve(24 * 1024);
@@ -1968,7 +2021,6 @@ void cloud_cam_worker(void *)
             ESP_LOGW(TAG, "Cloud camera acquire failed");
             std::lock_guard<std::mutex> lock(s_cam_mu);
             s_cam_streaming.store(false, std::memory_order_release);
-            s_cam_task = nullptr;
             break;
         }
         uint32_t last_sequence = 0;
@@ -2017,14 +2069,19 @@ void cloud_cam_worker(void *)
         std::lock_guard<std::mutex> lock(s_cam_mu);
         s_cam_pending_jpeg.clear();
         if (!s_cam_streaming.load(std::memory_order_acquire) || !s_running.load(std::memory_order_acquire)) {
-            s_cam_task = nullptr;
             break;
         }
     }
-    std::vector<uint8_t>().swap(jpg);
     ai_agents_refresh_bt_emote_banner();
     ESP_LOGI(TAG, "Cloud camera monitor stopped");
-    vTaskDeleteWithCaps(nullptr);
+}
+
+void cloud_cam_worker(void *)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (s_cam_streaming.load() && s_running.load()) run_cloud_cam_stream();
+    }
 }
 
 void start_cloud_cam_stream(int fps, int quality)
@@ -2047,7 +2104,9 @@ void start_cloud_cam_stream(int fps, int quality)
             cloud_cam_worker, "cloud_cam", 8 * 1024, nullptr, 5, &s_cam_task, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
         ESP_LOGE(TAG, "Failed to spawn cloud_cam worker");
         s_cam_streaming.store(false, std::memory_order_release);
+        return;
     }
+    xTaskNotifyGive(s_cam_task);
 }
 
 bool ws_handshake(esp_tls_t *tls)
@@ -2298,7 +2357,7 @@ void handle_server_json(const std::string &raw)
     cJSON_Delete(msg);
 }
 
-void cloud_wss_task(void *)
+void run_cloud_connection()
 {
     int backoff_ms = 2500;
     while (s_running.load()) {
@@ -2471,8 +2530,14 @@ disconnect:
         }
     }
 
-    s_wss_task = nullptr;
-    vTaskDeleteWithCaps(nullptr);
+}
+
+void cloud_wss_task(void *)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        run_cloud_connection();
+    }
 }
 
 } // namespace
@@ -2515,6 +2580,7 @@ CloudClient &CloudClient::get_instance()
 void CloudClient::start()
 {
     cleanup_stale_ota_files();
+    std::lock_guard lock(s_wss_mu);
     if (s_running.exchange(true)) {
         s_force_reconnect.store(true);
         return;
@@ -2526,14 +2592,18 @@ void CloudClient::start()
         if (ok != pdPASS) {
             ESP_LOGE(TAG, "Failed to start cloud_wss task in PSRAM");
             s_running.store(false);
+            return;
         }
     }
+    xTaskNotifyGive(s_wss_task);
 }
 
 void CloudClient::stop()
 {
-    stop_cloud_cam_stream();
+    std::lock_guard worker_lock(s_wss_mu);
     s_running.store(false);
+    s_force_reconnect.store(true);
+    stop_cloud_cam_stream();
     std::lock_guard<std::mutex> lock(s_mu);
     s_snap.connected = false;
 }
@@ -2720,8 +2790,7 @@ void CloudClient::request_local_unbind(int32_t expected_generation)
 
 void CloudClient::check_ota_async(bool download)
 {
-    if (watch_intercom::busy() || s_ota_installing.load()) return;
-    if (s_ota_busy.exchange(true)) return;
+    if (watch_intercom::busy() || !reserve_ota_operation(s_ota_busy)) return;
     {
         std::lock_guard<std::mutex> lock(s_mu);
         if (s_snap.ota_ready_to_install || esp_timer_get_time() < s_requested_ota_expires_us) {
@@ -2732,8 +2801,7 @@ void CloudClient::check_ota_async(bool download)
         s_snap.ota_status = "正在检测更新…";
         s_snap.ota_progress = 0;
     }
-    if (xTaskCreatePinnedToCoreWithCaps(ota_check_worker, "ota_chk", 8192, download ? this : nullptr,
-                                      4, nullptr, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+    if (!queue_ota_operation(ota_check_worker, download ? this : nullptr)) {
         std::lock_guard<std::mutex> lock(s_mu);
         s_snap.ota_stage = OtaStage::Error;
         s_snap.ota_status = "内存不足";
@@ -2750,7 +2818,7 @@ OtaStartResult CloudClient::start_ota_async(const std::string &version, const st
         report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录", OtaStage::Error);
         return OtaStartResult::Failed;
     }
-    if (s_ota_busy.exchange(true)) return OtaStartResult::Busy;
+    if (!reserve_ota_operation(s_ota_busy)) return OtaStartResult::Busy;
     auto *job = new (std::nothrow) OtaJobArgs();
     if (!job) { s_ota_busy.store(false); return OtaStartResult::Failed; }
     {
@@ -2768,7 +2836,7 @@ OtaStartResult CloudClient::start_ota_async(const std::string &version, const st
         return OtaStartResult::Failed;
     }
     report_ota_progress("downloading", 0, "正在连接固件服务器…", OtaStage::Downloading);
-    if (xTaskCreatePinnedToCoreWithCaps(ota_download_worker, "ota_dl", 10 * 1024, job, 4, nullptr, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+    if (!queue_ota_operation(download_ota, job)) {
         delete job;
         report_ota_progress("error", 0, "启动下载任务失败", OtaStage::Error);
         s_ota_busy.store(false);
@@ -2779,7 +2847,7 @@ OtaStartResult CloudClient::start_ota_async(const std::string &version, const st
 
 bool CloudClient::confirm_and_install_ota()
 {
-    if (watch_intercom::busy() || s_ota_busy.load() || s_ota_installing.exchange(true)) return false;
+    if (watch_intercom::busy() || !reserve_ota_operation(s_ota_installing)) return false;
     const esp_partition_t *loader = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
     const esp_partition_t *running = esp_ota_get_running_partition();
@@ -2813,11 +2881,8 @@ bool CloudClient::confirm_and_install_ota()
             report_ota_progress("error", 0, "切换恢复升级分区失败", OtaStage::Error);
             s_ota_installing.store(false);
         }
-        vTaskDeleteWithCaps(nullptr);
     };
-    const bool started = xTaskCreatePinnedToCoreWithCaps(
-               worker, "ota_inst", 6 * 1024, const_cast<esp_partition_t *>(loader),
-               5, nullptr, 0, MALLOC_CAP_SPIRAM) == pdPASS;
+    const bool started = queue_ota_operation(worker, const_cast<esp_partition_t *>(loader));
     if (!started) {
         s_ota_installing.store(false);
         report_ota_progress("error", 0, "无法启动安装，请稍后重试", OtaStage::Error);

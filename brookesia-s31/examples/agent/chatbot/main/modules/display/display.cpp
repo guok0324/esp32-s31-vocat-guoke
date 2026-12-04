@@ -1409,6 +1409,14 @@ void Display::handle_gesture(const GestureInfo &info)
     if (!ui_state_machine_ || booting()) {
         return;
     }
+    if (screen_settings_ && screen_settings_->lan_pairing_open()) {
+        gesture_consumed_ = true;
+        if (info.event_type == GestureEventType::Release && info.stop_x - info.start_x >= 54 &&
+            info.stop_x - info.start_x > std::abs(info.stop_y - info.start_y)) {
+            send_display_task([this] { screen_settings_->close_lan_pairing(); });
+        }
+        return;
+    }
     heal_stale_follow_settling();
     if (info.event_type == GestureEventType::Press) {
         gesture_moved_ = false;
@@ -1423,6 +1431,16 @@ void Display::handle_gesture(const GestureInfo &info)
     if (info.event_type == GestureEventType::Release) {
         if (is_follow_drag() && !follow_settling_) {
             handle_follow_release(info);
+        } else if (!gesture_consumed_ && !is_input_locked() && dx >= 54 &&
+                   dx * 10 > std::abs(dy) * 13) {
+            const auto current = ui_state_machine_->get_current_state();
+            bool removed = false;
+            if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Notifications)) {
+                removed = screen_notifications_->dismiss_notice_at(info.start_x, info.start_y);
+            } else if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::ControlCenter)) {
+                removed = screen_control_center_->dismiss_status_at(info.start_x, info.start_y);
+            }
+            if (removed) cancel_pointer_press();
         } else if (!gesture_consumed_ && !gesture_moved_ && !is_input_locked() && !follow_settling_ &&
                    info.flags_short_duration &&
                    ui_state_machine_->get_current_state() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
@@ -1708,7 +1726,6 @@ bool Display::start_ui_state_machine()
     /* MinusOne transitions (slides right from left; dismiss leftward OR via intuitive left-edge right swipe) */
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_scroll_left, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_edge_scroll_left, screen_emote->get_name()), false, "Failed to add transition");
-    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_edge_scroll_right, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_back_to_emote, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_open_alarm, screen_alarm->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_open_music, screen_music->get_name()), false, "Failed to add transition");
@@ -2597,15 +2614,16 @@ DisplayAction Display::get_ui_action_from_gesture(const GestureInfo &info) const
     }
     if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::MinusOne)) {
         if (info.direction == GestureDirection::Left) return DisplayAction::ScrollLeft;
-        if (back_edge) return DisplayAction::EdgeScrollRight;
         return DisplayAction::Max;
     }
     if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::ControlCenter)) {
-        return back_edge && !screen_control_center_->owns_slider(info.start_x, info.start_y) ?
+        return back_edge && !screen_control_center_->owns_slider(info.start_x, info.start_y) &&
+               !screen_control_center_->owns_status_swipe(info.start_x, info.start_y) ?
                DisplayAction::EdgeScrollRight : DisplayAction::Max;
     }
     if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Notifications)) {
-        return back_edge && !screen_notifications_->owns_slider(info.start_x, info.start_y) ?
+        return back_edge && !screen_notifications_->owns_slider(info.start_x, info.start_y) &&
+               !screen_notifications_->owns_notice_swipe(info.start_x, info.start_y) ?
                DisplayAction::EdgeScrollRight : DisplayAction::Max;
     }
     if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
@@ -2682,9 +2700,21 @@ void Display::open_binding_or_update(bool binding)
 {
     const auto current = current_screen_name();
     if (!screen_settings_ || (current != "Emote" && current != "Settings" &&
-                              current != "Notifications" && current != "Launcher")) return;
+                              current != "Notifications" && current != "Launcher" &&
+                              current != "ControlCenter")) return;
     screen_settings_->open_binding_or_update(binding, current == "Settings");
     if (current != "Settings") trigger_ui_action("OpenSettings");
+}
+
+bool Display::request_lan_pairing_prompt()
+{
+    if (!screen_settings_ || booting() || watch_intercom::overlay_visible() ||
+        WifiProvisioning::get_instance().setup_open()) return false;
+    return send_display_task([this] {
+        if (!watch_intercom::overlay_visible() && !WifiProvisioning::get_instance().setup_open()) {
+            screen_settings_->show_lan_pairing(true);
+        }
+    });
 }
 
 void Display::force_lvgl_overlay(bool enable)

@@ -22,6 +22,7 @@ public:
     bool is_stream_enabled() const;
     /** Open a one-use pairing window after a physical action on the watch. */
     static std::string begin_pairing();
+    static int pairing_seconds_left(const std::string &code);
 
     /** Current STA IPv4 string (e.g. "192.168.137.239"), or empty if offline. */
     static std::string current_ip();

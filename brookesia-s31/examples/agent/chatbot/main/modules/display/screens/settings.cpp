@@ -20,6 +20,7 @@
 #include "boost/format.hpp"
 #include "private/utils.hpp"
 #include "modules/cloud/cloud_client.hpp"
+#include "modules/cloud/intercom.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/web/web_console.hpp"
 #include "modules/display/display.hpp"
@@ -253,6 +254,7 @@ bool ScreenSettings::on_exit(const std::string &to_state, const std::string &act
 
     BROOKESIA_LOGI("Exiting '%1%' to '%2%' with action '%3%'", get_name(), to_state, action);
 
+    close_lan_pairing();
     if (refresh_timer_ != nullptr) {
         lv_timer_delete(refresh_timer_);
         refresh_timer_ = nullptr;
@@ -281,11 +283,15 @@ void ScreenSettings::open_binding_or_update(bool binding, bool already_in_settin
 
 bool ScreenSettings::is_subpage_open() const
 {
-    return !direct_return_mode_ && current_page_ != Page::Main;
+    return lan_pair_open_.load() || (!direct_return_mode_ && current_page_ != Page::Main);
 }
 
 bool ScreenSettings::handle_back()
 {
+    if (lan_pair_overlay_) {
+        close_lan_pairing();
+        return true;
+    }
     if (cloud_unbind_overlay_) {
         close_unbind_confirmation();
         return true;
@@ -355,6 +361,105 @@ void ScreenSettings::show_unbind_confirmation(int32_t generation)
         watch_cloud::CloudClient::get_instance().request_local_unbind(self->cloud_unbind_generation_);
         self->refresh_cloud_and_about();
     }, LV_EVENT_CLICKED, this);
+}
+
+void ScreenSettings::show_lan_pairing(bool remote)
+{
+    if (lan_pair_overlay_) return;
+    const auto &theme = watch_ui::theme();
+    lan_pair_remote_ = remote;
+    auto *overlay = lan_pair_overlay_ = lv_obj_create(remote ? lv_layer_top() : page_main_);
+    style_reset(overlay);
+    lv_obj_set_size(overlay, SCR_W, SCR_H);
+    lv_obj_center(overlay);
+    lv_obj_set_style_bg_color(overlay, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_70, 0);
+    lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+
+    auto *card = lv_obj_create(overlay);
+    style_reset(card);
+    lv_obj_set_size(card, 232, 216);
+    watch_ui::apply_solid_accent_card(card, false, 22);
+    lv_obj_set_style_bg_color(card, col(theme.surface), 0);
+    lv_obj_center(card);
+    auto label = [card](lv_font_t *font, uint32_t color, int y) {
+        auto *obj = lv_label_create(card);
+        lv_obj_set_width(obj, 208);
+        lv_label_set_long_mode(obj, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_font(obj, font, 0);
+        lv_obj_set_style_text_color(obj, col(color), 0);
+        lv_obj_set_style_text_align(obj, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(obj, LV_ALIGN_TOP_MID, 0, y);
+        return obj;
+    };
+    lv_label_set_text(label(&font_ui_20, theme.text, 17), "局域网管理");
+    lan_pair_address_ = label(&font_ui_14, theme.text_sub, 50);
+    lan_pair_code_ = label(&font_ui_28, theme.text, 77);
+    lv_obj_set_style_text_letter_space(lan_pair_code_, 4, 0);
+    lan_pair_hint_ = label(&font_ui_14, theme.text_sub, 122);
+
+    auto *close = watch_ui::create_solid_pill(card, "关闭", theme.surface_hi, theme.text, 92, 43);
+    lv_obj_align(close, LV_ALIGN_BOTTOM_MID, -50, -12);
+    lv_obj_add_event_cb(close, [](lv_event_t *e) {
+        static_cast<ScreenSettings *>(lv_event_get_user_data(e))->close_lan_pairing();
+    }, LV_EVENT_SHORT_CLICKED, this);
+    lan_pair_refresh_ = watch_ui::create_solid_pill(card, "换新码", theme.accent, theme.accent_fg, 92, 43);
+    lv_obj_align(lan_pair_refresh_, LV_ALIGN_BOTTOM_MID, 50, -12);
+    lv_obj_add_event_cb(lan_pair_refresh_, [](lv_event_t *e) {
+        static_cast<ScreenSettings *>(lv_event_get_user_data(e))->refresh_lan_pairing(true);
+    }, LV_EVENT_SHORT_CLICKED, this);
+    lan_pair_open_.store(true);
+    refresh_lan_pairing(true);
+    if (!lan_pair_overlay_) return;
+    lan_pair_timer_ = lv_timer_create([](lv_timer_t *timer) {
+        static_cast<ScreenSettings *>(lv_timer_get_user_data(timer))->refresh_lan_pairing();
+    }, 1000, this);
+    if (remote) {
+        Display::get_instance().force_lvgl_overlay(true);
+        ESP_LOGI(TAG, "LAN pairing prompt opened from browser");
+    }
+}
+
+void ScreenSettings::refresh_lan_pairing(bool new_code)
+{
+    if (!lan_pair_overlay_) return;
+    const auto ip = web::WebConsole::current_ip();
+    if (ip != lan_pair_ip_) lan_pair_value_.clear();
+    if (new_code && !ip.empty()) lan_pair_value_ = web::WebConsole::begin_pairing();
+    lan_pair_ip_ = ip;
+    const int seconds = web::WebConsole::pairing_seconds_left(lan_pair_value_);
+    if (lan_pair_remote_ && (!seconds || watch_intercom::overlay_visible())) {
+        close_lan_pairing();
+        return;
+    }
+    const auto address = ip.empty() ? std::string("请先连接 Wi-Fi") : "http://" + ip;
+    const auto code = seconds > 0 ? lan_pair_value_ : "------";
+    const auto hint = ip.empty() ? std::string("请将手机或电脑连到同一个 Wi-Fi") :
+                      seconds > 0 ? "一次性配对码 · " + std::to_string(seconds) + " 秒" :
+                      "配对码已失效，可点击换新码";
+    if (address != lv_label_get_text(lan_pair_address_)) lv_label_set_text(lan_pair_address_, address.c_str());
+    if (code != lv_label_get_text(lan_pair_code_)) lv_label_set_text(lan_pair_code_, code.c_str());
+    if (hint != lv_label_get_text(lan_pair_hint_)) lv_label_set_text(lan_pair_hint_, hint.c_str());
+    if (ip.empty()) lv_obj_add_state(lan_pair_refresh_, LV_STATE_DISABLED);
+    else lv_obj_remove_state(lan_pair_refresh_, LV_STATE_DISABLED);
+}
+
+void ScreenSettings::close_lan_pairing()
+{
+    if (!lan_pair_overlay_) return;
+    lan_pair_open_.store(false);
+    if (lan_pair_timer_) {
+        lv_timer_delete(lan_pair_timer_);
+        lan_pair_timer_ = nullptr;
+    }
+    lv_obj_delete(lan_pair_overlay_);
+    lan_pair_overlay_ = lan_pair_address_ = lan_pair_code_ = lan_pair_hint_ = lan_pair_refresh_ = nullptr;
+    lan_pair_ip_.clear();
+    lan_pair_value_.clear();
+    if (lan_pair_remote_) {
+        lan_pair_remote_ = false;
+        Display::get_instance().force_lvgl_overlay(false);
+    }
 }
 
 /* ======================= UI building ======================= */
@@ -623,16 +728,9 @@ void ScreenSettings::build_ui()
             self->show_page(Page::Bluetooth);
         }
     }, this, &label_bt_value_);
-    create_row(card, ICON_WIFI, "局域网管理", C_BLUE, [](lv_event_t *) {
+    create_row(card, ICON_WIFI, "局域网管理", C_BLUE, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
-        const auto ip = web::WebConsole::current_ip();
-        auto *box = lv_msgbox_create(nullptr);
-        lv_obj_set_width(box, 240);
-        lv_msgbox_add_title(box, "局域网管理");
-        const std::string message = ip.empty() ? "请先连接 Wi-Fi"
-                                    : "http://" + ip + "\n配对码 " + web::WebConsole::begin_pairing();
-        lv_msgbox_add_text(box, message.c_str());
-        lv_msgbox_add_close_button(box);
+        static_cast<ScreenSettings *>(lv_event_get_user_data(e))->show_lan_pairing();
     }, this, nullptr);
     create_group_title(list, "账号与服务");
     card = create_card(list);
@@ -1335,6 +1433,7 @@ void ScreenSettings::refresh_theme_cards()
 
 void ScreenSettings::destroy_ui()
 {
+    close_lan_pairing();
     close_unbind_confirmation();
     orbital_ring_.destroy();
     if (root_) {
@@ -1363,6 +1462,7 @@ void ScreenSettings::destroy_ui()
 
 void ScreenSettings::show_page(Page page)
 {
+    if (page != Page::Main) close_lan_pairing();
     if (page != Page::Cloud) close_unbind_confirmation();
     const Page prev_page = current_page_;
     current_page_ = page;

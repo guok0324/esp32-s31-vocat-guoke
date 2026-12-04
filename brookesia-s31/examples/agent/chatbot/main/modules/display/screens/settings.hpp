@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,9 @@ public:
      * opens directly into Bluetooth and returns straight back to caller on back. */
     void request_direct_bluetooth_page();
     void open_binding_or_update(bool binding, bool already_in_settings);
+    bool lan_pairing_open() const { return lan_pair_open_.load(); }
+    void show_lan_pairing(bool remote = false);
+    void close_lan_pairing();
 
 private:
     enum class Page {
@@ -63,6 +67,7 @@ private:
     void refresh_theme_cards();
     void show_unbind_confirmation(int32_t generation);
     void close_unbind_confirmation();
+    void refresh_lan_pairing(bool new_code = false);
     lv_obj_t *create_page(lv_obj_t *parent);
     lv_obj_t *create_group_title(lv_obj_t *parent, const char *text);
     lv_obj_t *create_card(lv_obj_t *parent);
@@ -142,6 +147,16 @@ private:
     lv_obj_t *label_cloud_status_ = nullptr;
     lv_obj_t *btn_cloud_action_ = nullptr;
     lv_obj_t *cloud_unbind_overlay_ = nullptr;
+    std::atomic<bool> lan_pair_open_{false};
+    bool lan_pair_remote_ = false;
+    lv_timer_t *lan_pair_timer_ = nullptr;
+    lv_obj_t *lan_pair_overlay_ = nullptr;
+    lv_obj_t *lan_pair_address_ = nullptr;
+    lv_obj_t *lan_pair_code_ = nullptr;
+    lv_obj_t *lan_pair_hint_ = nullptr;
+    lv_obj_t *lan_pair_refresh_ = nullptr;
+    std::string lan_pair_ip_;
+    std::string lan_pair_value_;
     int32_t cloud_unbind_generation_ = -1;
     lv_obj_t *label_cloud_btn_ = nullptr;
     lv_obj_t *ota_hero_card_ = nullptr;

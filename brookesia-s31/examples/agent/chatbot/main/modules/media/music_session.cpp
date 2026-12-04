@@ -86,6 +86,7 @@ uint32_t s_bt_elapsed_ms = 0;
 
 uint32_t s_download_req_id = 0;
 std::string s_download_track_id;
+std::mutex s_download_request_mu;
 std::string s_download_title;
 std::string s_download_url;
 
@@ -714,6 +715,7 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
 
 DownloadJobResult MusicSession::download_track(const std::string &track_id)
 {
+    std::lock_guard<std::mutex> request_lock(s_download_request_mu);
     DownloadJobResult out{};
     std::optional<TrackItem> target;
     if (!track_id.empty()) {
@@ -756,33 +758,21 @@ DownloadJobResult MusicSession::download_track(const std::string &track_id)
         return out;
     }
 
-    const auto cur = dl.status();
-    if (cur.state == DownloadState::Downloading && cur.url == target->url) {
-        std::lock_guard<std::mutex> lock(s_mu);
-        if (s_download_req_id == 0) s_download_req_id = ++s_request_seq;
-        out.ok = true;
-        out.request_id = s_download_req_id;
-        out.status = "downloading";
-        out.track_id = target->track_id;
-        out.title = target->title;
-        out.percent = cur.percent;
-        out.speed_kbps = cur.speed_kbps;
-        out.message = "正在下载中";
+    const auto next = dl.start_or_resume(target->title, target->url);
+    if (next.state == DownloadState::Idle) {
+        out.status = "busy";
+        out.message = next.message;
         return out;
     }
-
-    dl.toggle_or_start(target->title, target->url);
-    const uint32_t req = ++s_request_seq;
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        s_download_req_id = req;
+        if (s_download_req_id == 0 || s_download_url != target->url) s_download_req_id = ++s_request_seq;
+        out.request_id = s_download_req_id;
         s_download_track_id = target->track_id;
         s_download_title = target->title;
         s_download_url = target->url;
     }
-    const auto next = dl.status();
-    out.ok = (next.state != DownloadState::Error);
-    out.request_id = req;
+    out.ok = next.state == DownloadState::Downloading || next.state == DownloadState::Done;
     out.track_id = target->track_id;
     out.title = target->title;
     out.percent = next.percent;
@@ -810,7 +800,7 @@ DownloadJobResult MusicSession::job_status(uint32_t request_id)
     const auto dl = MusicDownloader::get_instance().status();
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        if (request_id != 0 && s_download_req_id != 0 && request_id != s_download_req_id) {
+        if (request_id != 0 && (request_id != s_download_req_id || dl.url != s_download_url)) {
             out.ok = false;
             out.request_id = request_id;
             out.status = "error";

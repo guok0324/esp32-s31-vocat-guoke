@@ -34,7 +34,9 @@ DownloadStatus s_st{};
 std::atomic<bool> s_pause_req{false};
 std::atomic<bool> s_cancel_req{false};
 std::atomic<bool> s_worker_running{false};
+TaskHandle_t s_worker_task = nullptr;
 bool s_stream_boost = false;
+bool s_lan_upload_boost = false;
 std::string s_resume_etag;
 
 std::string sanitize_fname(const std::string &raw)
@@ -137,15 +139,16 @@ MusicDownloader &MusicDownloader::get_instance()
 void MusicDownloader::update_wifi_ps_locked()
 {
     const bool downloading = s_st.state == DownloadState::Downloading;
-    const wifi_ps_type_t requested = (s_stream_boost || downloading) ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM;
+    const wifi_ps_type_t requested = (s_stream_boost || downloading || s_lan_upload_boost) ?
+                                     WIFI_PS_NONE : WIFI_PS_MIN_MODEM;
     wifi_ps_type_t current;
     if (esp_wifi_get_ps(&current) != ESP_OK || current == requested) {
         return;
     }
     const esp_err_t err = esp_wifi_set_ps(requested);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "Wi-Fi power save=%s (stream=%d download=%d)",
-                 requested == WIFI_PS_NONE ? "off" : "modem", s_stream_boost, downloading);
+        ESP_LOGI(TAG, "Wi-Fi power save=%s (music=%d download=%d lan_upload=%d)",
+                 requested == WIFI_PS_NONE ? "off" : "modem", s_stream_boost, downloading, s_lan_upload_boost);
     } else {
         ESP_LOGW(TAG, "Failed to set Wi-Fi power save: %s", esp_err_to_name(err));
     }
@@ -158,6 +161,13 @@ void MusicDownloader::set_stream_boost(bool enable)
         return;
     }
     s_stream_boost = enable;
+    update_wifi_ps_locked();
+}
+
+void MusicDownloader::set_lan_upload_boost(bool enable)
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_lan_upload_boost = enable;
     update_wifi_ps_locked();
 }
 
@@ -206,15 +216,6 @@ void MusicDownloader::cancel()
 void MusicDownloader::toggle_or_start(const std::string &song_name, const std::string &url)
 {
     std::lock_guard<std::mutex> lock(s_mu);
-    if (!storage::sd_ready()) {
-        s_st.state = DownloadState::Error;
-        s_st.message = "未检测到SD卡";
-        return;
-    }
-    if (song_name.empty() || url.empty()) {
-        return;
-    }
-
     const bool same_song = (s_st.song_name == song_name && s_st.url == url);
     if (same_song && s_st.state == DownloadState::Downloading) {
         s_pause_req.store(true, std::memory_order_release);
@@ -228,6 +229,34 @@ void MusicDownloader::toggle_or_start(const std::string &song_name, const std::s
         return;
     }
 
+    start_locked(song_name, url);
+}
+
+DownloadStatus MusicDownloader::start_or_resume(const std::string &song_name, const std::string &url)
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (s_worker_running.load(std::memory_order_acquire)) {
+        if (s_st.state == DownloadState::Downloading && s_st.url == url &&
+            !s_pause_req.load(std::memory_order_acquire) && !s_cancel_req.load(std::memory_order_acquire)) return s_st;
+        DownloadStatus busy;
+        busy.message = "已有音乐下载任务，请稍后再试";
+        return busy;
+    }
+    start_locked(song_name, url);
+    return s_st;
+}
+
+void MusicDownloader::start_locked(const std::string &song_name, const std::string &url)
+{
+    if (!storage::sd_ready() || song_name.empty() || url.empty()) {
+        s_st = DownloadStatus{};
+        s_st.state = DownloadState::Error;
+        s_st.song_name = song_name;
+        s_st.url = url;
+        s_st.message = !storage::sd_ready() ? "未检测到SD卡" : "歌曲下载地址无效";
+        return;
+    }
+    const bool same_song = (s_st.song_name == song_name && s_st.url == url);
     const std::string final_path = make_final_path(song_name, url);
     if (!find_downloaded_url(song_name, url).empty()) {
         s_st = DownloadStatus{};
@@ -271,21 +300,23 @@ void MusicDownloader::launch_worker_locked()
     if (s_worker_running.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
-        worker_entry, "music_dl", 8192, this, 4, nullptr, 1,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (ok != pdPASS) {
+    if (!s_worker_task && xTaskCreatePinnedToCoreWithCaps(worker_entry, "music_dl", 8192,
+            this, 4, &s_worker_task, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         s_worker_running.store(false, std::memory_order_release);
         s_st.state = DownloadState::Error;
         s_st.message = "任务创建失败";
         update_wifi_ps_locked();
+        return;
     }
+    xTaskNotifyGive(s_worker_task);
 }
 
 void MusicDownloader::worker_entry(void *arg)
 {
-    static_cast<MusicDownloader *>(arg)->worker_loop();
-    vTaskDeleteWithCaps(nullptr);
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        static_cast<MusicDownloader *>(arg)->worker_loop();
+    }
 }
 
 void MusicDownloader::worker_loop()

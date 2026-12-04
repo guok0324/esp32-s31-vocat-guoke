@@ -109,6 +109,38 @@ bool ScreenNotifications::owns_slider(int x, int y) const
     return x >= a.x1 - 16 && x <= a.x2 + 16 && y >= a.y1 - 18 && y <= a.y2 + 18;
 }
 
+lv_obj_t *ScreenNotifications::swipe_target_at(int x, int y) const
+{
+    if (!list_ || announcement_detail_ || notice_dismissing_ || owns_slider(x, y)) return nullptr;
+    const lv_point_t point{x, y};
+    lv_area_t area{};
+    lv_obj_get_coords(list_, &area);
+    if (lv_obj_has_flag(list_, LV_OBJ_FLAG_HIDDEN) || x < area.x1 || x > area.x2 || y < area.y1 || y > area.y2) {
+        return nullptr;
+    }
+    if (music_header_ && !lv_obj_has_flag(music_card_, LV_OBJ_FLAG_HIDDEN) &&
+        lv_obj_hit_test(music_header_, &point)) return music_card_;
+    for (uint32_t i = 0; dynamic_box_ && i < lv_obj_get_child_count(dynamic_box_); ++i) {
+        auto *row = lv_obj_get_child(dynamic_box_, i);
+        if (lv_obj_has_flag(row, LV_OBJ_FLAG_SCROLLABLE) && lv_obj_get_user_data(row) &&
+            lv_obj_get_scroll_x(row) == 0 && lv_obj_hit_test(row, &point)) return row;
+    }
+    return nullptr;
+}
+
+bool ScreenNotifications::owns_notice_swipe(int x, int y) const
+{
+    return swipe_target_at(x, y) != nullptr;
+}
+
+bool ScreenNotifications::dismiss_notice_at(int x, int y)
+{
+    auto *row = swipe_target_at(x, y);
+    if (!row) return false;
+    dismiss_swipe_notice(row);
+    return true;
+}
+
 void ScreenNotifications::show_frozen_emote(bool show)
 {
     if (!bg_emote_img_) return;
@@ -294,7 +326,7 @@ void ScreenNotifications::build_ui()
     lv_obj_add_flag(music_card_, LV_OBJ_FLAG_SCROLL_CHAIN);
 
     /* Top clickable header opens full Music app */
-    lv_obj_t *m_hdr = lv_obj_create(music_card_);
+    lv_obj_t *m_hdr = music_header_ = lv_obj_create(music_card_);
     lv_obj_remove_style_all(m_hdr);
     lv_obj_set_size(m_hdr, 224, 56);
     lv_obj_set_pos(m_hdr, 0, 0);
@@ -498,7 +530,7 @@ void ScreenNotifications::destroy_ui()
     }
     bg_emote_img_ = panel_ = top_pill_ = top_pill_lbl_ = bottom_grab_ = nullptr;
     empty_wrap_ = empty_box_ = empty_dot_ = empty_txt_ = list_ = nullptr;
-    music_card_ = music_disc_ = music_disc_ico_ = music_title_ = music_sub_ = nullptr;
+    music_card_ = music_header_ = music_disc_ = music_disc_ico_ = music_title_ = music_sub_ = nullptr;
     music_seek_ = music_cur_lbl_ = music_dur_lbl_ = nullptr;
     music_prev_btn_ = music_play_btn_ = music_next_btn_ = music_play_lbl_ = dynamic_box_ = countdown_label_ = nullptr;
 }
@@ -666,22 +698,34 @@ lv_obj_t *ScreenNotifications::create_swipe_notice(uint32_t id)
 void ScreenNotifications::dismiss_swipe_notice(lv_obj_t *row)
 {
     if (!row || notice_dismissing_) return;
-    const auto id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(row)));
-    watch_alarm::AlarmManager::get_instance().dismiss_notification(id);
+    if (row == music_card_) {
+        const auto music = media::MusicSession::get_instance().snapshot(false);
+        dismissed_music_key_ = music.track_id + "\n" + music.url + "\n" + music.title;
+    } else {
+        const auto id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(row)));
+        watch_alarm::AlarmManager::get_instance().dismiss_notification(id);
+    }
     notice_dismissing_ = row;
-    lv_obj_update_layout(row);
     lv_anim_t anim;
     lv_anim_init(&anim);
     lv_anim_set_var(&anim, row);
     lv_anim_set_user_data(&anim, this);
-    lv_anim_set_values(&anim, lv_obj_get_height(row), 0);
-    lv_anim_set_duration(&anim, 150);
+    lv_anim_set_values(&anim, 0, 100);
+    lv_anim_set_duration(&anim, 180);
     lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
-    lv_anim_set_exec_cb(&anim, [](void *var, int32_t height) {
-        lv_obj_set_height(static_cast<lv_obj_t *>(var), height);
+    lv_anim_set_custom_exec_cb(&anim, [](lv_anim_t *a, int32_t progress) {
+        auto *obj = static_cast<lv_obj_t *>(a->var);
+        lv_obj_set_style_translate_x(obj, progress * 2, 0);
+        lv_obj_set_style_opa(obj, (100 - progress) * LV_OPA_COVER / 100, 0);
     });
+    // The music card is reused when a different track starts.
     const auto finish = [](lv_anim_t *done) {
         auto *self = static_cast<ScreenNotifications *>(lv_anim_get_user_data(done));
+        if (done->var == self->music_card_) {
+            lv_obj_add_flag(self->music_card_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_translate_x(self->music_card_, 0, 0);
+            lv_obj_set_style_opa(self->music_card_, LV_OPA_COVER, 0);
+        }
         self->notice_dismissing_ = nullptr;
         self->notice_swiping_ = nullptr;
         self->last_dynamic_hash_ = 0;
@@ -699,8 +743,11 @@ void ScreenNotifications::refresh_content()
 
     /* 1. Music Live Control Card (persists 10 minutes after pause!) */
     const auto msnap = media::MusicSession::get_instance().snapshot(false);
-    const bool show_music = msnap.visible_in_notifications ||
-        (music_command_pending_ && music_card_ && !lv_obj_has_flag(music_card_, LV_OBJ_FLAG_HIDDEN));
+    const auto music_key = msnap.track_id + "\n" + msnap.url + "\n" + msnap.title;
+    if (!msnap.visible_in_notifications || dismissed_music_key_ != music_key) dismissed_music_key_.clear();
+    const bool show_music = (notice_dismissing_ && notice_dismissing_ == music_card_) || (dismissed_music_key_.empty() &&
+        (msnap.visible_in_notifications ||
+        (music_command_pending_ && music_card_ && !lv_obj_has_flag(music_card_, LV_OBJ_FLAG_HIDDEN))));
     if (music_card_) {
         if (show_music) {
             lv_obj_remove_flag(music_card_, LV_OBJ_FLAG_HIDDEN);
@@ -1235,7 +1282,15 @@ bool ScreenNotifications::on_exit(const std::string &to_state, const std::string
     is_active_.store(false, std::memory_order_release);
     close_announcement();
     music_eq_.stop();
-    if (notice_dismissing_) lv_anim_delete(notice_dismissing_, nullptr);
+    if (notice_dismissing_) {
+        lv_anim_delete(notice_dismissing_, nullptr);
+        if (notice_dismissing_ == music_card_) {
+            lv_obj_set_style_translate_x(music_card_, 0, 0);
+            lv_obj_set_style_opa(music_card_, LV_OPA_COVER, 0);
+            lv_obj_add_flag(music_card_, LV_OBJ_FLAG_HIDDEN);
+        }
+        last_dynamic_hash_ = 0;
+    }
     notice_dismissing_ = nullptr;
     notice_swiping_ = nullptr;
     ++music_status_request_;

@@ -111,6 +111,7 @@ public:
     };
 
     bool send_display_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
+    bool send_storage_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
     bool post_backend_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
     bool trigger_ui_action(const std::string &action);
     bool open_app(const std::string &app_id, std::string &active_app, std::string &error, bool keep_agent_awake = false);
@@ -119,6 +120,7 @@ public:
     /* True while user is touching, dragging, settling, or recently scrolled (decor anims yield). */
     bool is_interaction_busy() const;
     void force_lvgl_overlay(bool enable);
+    bool request_lan_pairing_prompt();
     bool booting() const { return boot_splash_active_.load() || boot_handoff_pending_.load() || factory_warning_pending_.load(); }
     void open_binding_or_update(bool binding);
     TimerSnapshot timer_snapshot() const;
@@ -180,7 +182,6 @@ private:
     void handle_gesture(const GestureInfo &info);
     void queue_gesture(const GestureInfo &info);
     bool send_camera_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
-    bool send_storage_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
 
     bool start_ui_state_machine();
     void start_boot_splash();

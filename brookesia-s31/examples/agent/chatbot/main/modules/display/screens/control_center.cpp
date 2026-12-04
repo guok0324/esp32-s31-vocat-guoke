@@ -24,6 +24,7 @@
 #include "modules/display/ui/ui_transition.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
 #include "modules/general_services.hpp"
+#include "modules/media/music_downloader.hpp"
 #include "modules/power/battery.hpp"
 #include "modules/weather/weather_service.hpp"
 
@@ -444,58 +445,131 @@ void ScreenControlCenter::build_ui()
     lv_obj_add_event_cb(vol_slider_, vol_cb, LV_EVENT_RELEASED, this);
     lv_obj_add_event_cb(vol_slider_, vol_cb, LV_EVENT_PRESS_LOST, this);
 
-    ota_card_ = lv_obj_create(panel_);
-    lv_obj_remove_style_all(ota_card_);
-    lv_obj_set_size(ota_card_, 154, 34);
-    lv_obj_align(ota_card_, LV_ALIGN_TOP_MID, 0, 310);
-    lv_obj_remove_flag(ota_card_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(ota_card_, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(ota_card_, LV_OBJ_FLAG_HIDDEN);
+    auto make_status_card = [&](lv_obj_t *&card, lv_obj_t *&label, lv_obj_t *&bar) {
+        card = lv_obj_create(panel_);
+        lv_obj_remove_style_all(card);
+        lv_obj_set_size(card, 148, 34);
+        lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 310);
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(card, LV_OBJ_FLAG_HIDDEN);
+        label = lv_label_create(card);
+        lv_obj_set_style_text_font(label, &font_ui_14, 0);
+        bar = lv_bar_create(card);
+        lv_obj_set_size(bar, 106, 3);
+        lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, -5);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+        lv_bar_set_range(bar, 0, 100);
+    };
+    make_status_card(ota_card_, ota_label_, ota_bar_);
+    make_status_card(download_card_, download_label_, download_bar_);
     lv_obj_add_event_cb(ota_card_, [](lv_event_t *) {
         if (!Display::get_instance().is_click_allowed()) return;
         auto &cloud = watch_cloud::CloudClient::get_instance();
         if (!cloud.snapshot().ota_requested_version.empty()) cloud.show_requested_ota();
         else Display::get_instance().open_binding_or_update(false);
     }, LV_EVENT_SHORT_CLICKED, nullptr);
-    ota_label_ = lv_label_create(ota_card_);
-    lv_obj_set_style_text_font(ota_label_, &font_ui_14, 0);
-    lv_obj_align(ota_label_, LV_ALIGN_TOP_MID, 0, 4);
-    ota_bar_ = lv_bar_create(ota_card_);
-    lv_obj_set_size(ota_bar_, 106, 3);
-    lv_obj_align(ota_bar_, LV_ALIGN_BOTTOM_MID, 0, -5);
-    lv_obj_remove_flag(ota_bar_, LV_OBJ_FLAG_CLICKABLE);
-    lv_bar_set_range(ota_bar_, 0, 100);
+    lv_obj_add_event_cb(download_card_, [](lv_event_t *) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        std::string app, error;
+        Display::get_instance().open_app("music", app, error);
+    }, LV_EVENT_SHORT_CLICKED, nullptr);
 
     apply_theme_styles();
 }
 
-void ScreenControlCenter::update_ota_status()
+lv_obj_t *ScreenControlCenter::status_card_at(int x, int y) const
 {
-    if (!ota_card_) return;
+    if (status_dismissing_ || owns_slider(x, y)) return nullptr;
+    const lv_point_t point{x, y};
+    for (auto *card : {ota_card_, download_card_}) {
+        if (card && !lv_obj_has_flag(card, LV_OBJ_FLAG_HIDDEN) && lv_obj_hit_test(card, &point)) return card;
+    }
+    return nullptr;
+}
+
+bool ScreenControlCenter::owns_status_swipe(int x, int y) const
+{
+    return status_card_at(x, y) != nullptr;
+}
+
+bool ScreenControlCenter::dismiss_status_at(int x, int y)
+{
+    auto *card = status_card_at(x, y);
+    if (!card) return false;
+    status_dismissing_ = card;
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, card);
+    lv_anim_set_user_data(&anim, this);
+    lv_anim_set_values(&anim, 0, 100);
+    lv_anim_set_duration(&anim, 180);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    lv_anim_set_custom_exec_cb(&anim, [](lv_anim_t *a, int32_t progress) {
+        auto *obj = static_cast<lv_obj_t *>(a->var);
+        lv_obj_set_style_translate_x(obj, progress * 2, 0);
+        lv_obj_set_style_opa(obj, (100 - progress) * LV_OPA_COVER / 100, 0);
+    });
+    const auto finish = [](lv_anim_t *a) {
+        auto *self = static_cast<ScreenControlCenter *>(lv_anim_get_user_data(a));
+        auto *obj = static_cast<lv_obj_t *>(a->var);
+        if (obj == self->ota_card_) self->ota_card_dismissed_ = true;
+        else self->download_card_dismissed_ = true;
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_translate_x(obj, 0, 0);
+        lv_obj_set_style_opa(obj, LV_OPA_COVER, 0);
+        self->status_dismissing_ = nullptr;
+        self->update_background_status();
+    };
+    lv_anim_set_completed_cb(&anim, finish);
+    if (!lv_anim_start(&anim)) finish(&anim);
+    return true;
+}
+
+void ScreenControlCenter::update_background_status()
+{
+    if (!ota_card_ || !download_card_ || status_dismissing_) return;
     using watch_cloud::OtaStage;
+    using media::DownloadState;
     const auto ota = watch_cloud::CloudClient::get_instance().snapshot();
-    const bool show_bar = ota.ota_stage == OtaStage::Downloading || ota.ota_stage == OtaStage::Verifying;
-    std::string caption;
-    if (ota.ota_stage == OtaStage::Downloading) caption = "更新下载 " + std::to_string(ota.ota_progress) + "%";
-    else if (ota.ota_stage == OtaStage::Verifying) caption = "下载完成 · 校验中";
-    else if (ota.ota_stage == OtaStage::Installing) caption = "即将重启安装";
-    else if (!ota.ota_requested_version.empty()) caption = "系统更新 · 待确认";
-    else if (ota.ota_ready_to_install) caption = "系统更新 · 待安装";
-    else if (ota.ota_stage == OtaStage::Installed) caption = "系统更新 · 已完成";
-    if (caption.empty()) {
-        lv_obj_add_flag(ota_card_, LV_OBJ_FLAG_HIDDEN);
-        return;
-    }
-    if (caption != lv_label_get_text(ota_label_)) lv_label_set_text(ota_label_, caption.c_str());
-    if (show_bar) {
-        lv_obj_align(ota_label_, LV_ALIGN_TOP_MID, 0, 4);
-        lv_obj_remove_flag(ota_bar_, LV_OBJ_FLAG_HIDDEN);
-        if (lv_bar_get_value(ota_bar_) != ota.ota_progress) lv_bar_set_value(ota_bar_, ota.ota_progress, LV_ANIM_OFF);
-    } else {
-        lv_obj_center(ota_label_);
-        lv_obj_add_flag(ota_bar_, LV_OBJ_FLAG_HIDDEN);
-    }
-    lv_obj_remove_flag(ota_card_, LV_OBJ_FLAG_HIDDEN);
+    const auto download = media::MusicDownloader::get_instance().status();
+    std::string update, music;
+    if (ota.ota_stage == OtaStage::Downloading) update = "更新 " + std::to_string(ota.ota_progress) + "%";
+    else if (ota.ota_stage == OtaStage::Verifying) update = "更新校验";
+    else if (ota.ota_stage == OtaStage::Installing) update = "更新重启";
+    else if (!ota.ota_requested_version.empty()) update = "确认更新";
+    else if (ota.ota_ready_to_install) update = "待安装";
+    else if (ota.ota_stage == OtaStage::Installed) update = "更新完成";
+    else if (ota.ota_notice) update = "有新版本";
+    if (download.state == DownloadState::Downloading) {
+        music = download.total_bytes > 0 ? "音乐 " + std::to_string(download.percent) + "%" : "音乐下载";
+    } else if (download.state == DownloadState::Paused) music = "音乐暂停";
+    else if (download.state == DownloadState::Done) music = "音乐已存";
+    else if (download.state == DownloadState::Error) music = "音乐失败";
+
+    if (ota_card_dismissed_) update.clear();
+    if (download_card_dismissed_) music.clear();
+    const bool both = !update.empty() && !music.empty();
+    auto update_card = [both](lv_obj_t *card, lv_obj_t *label, lv_obj_t *bar, const std::string &caption,
+                              int percent, int side) {
+        lv_obj_set_flag(card, LV_OBJ_FLAG_HIDDEN, caption.empty());
+        if (caption.empty()) return;
+        lv_obj_set_width(card, both ? 70 : 148);
+        lv_obj_align(card, LV_ALIGN_TOP_MID, both ? side * 38 : 0, 310);
+        if (caption != lv_label_get_text(label)) lv_label_set_text(label, caption.c_str());
+        lv_obj_set_flag(bar, LV_OBJ_FLAG_HIDDEN, percent < 0);
+        if (percent < 0) {
+            lv_obj_center(label);
+        } else {
+            lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 4);
+            lv_obj_set_width(bar, both ? 52 : 106);
+            if (lv_bar_get_value(bar) != percent) lv_bar_set_value(bar, percent, LV_ANIM_OFF);
+        }
+    };
+    update_card(ota_card_, ota_label_, ota_bar_, update,
+                ota.ota_stage == OtaStage::Downloading ? ota.ota_progress : -1, -1);
+    update_card(download_card_, download_label_, download_bar_, music,
+                download.state == DownloadState::Downloading && download.total_bytes > 0 ? download.percent : -1, 1);
 }
 
 void ScreenControlCenter::apply_theme_styles()
@@ -508,6 +582,12 @@ void ScreenControlCenter::apply_theme_styles()
     lv_obj_set_style_text_color(ota_label_, col(t.text), 0);
     lv_obj_set_style_bg_color(ota_bar_, col(t.track), LV_PART_MAIN);
     lv_obj_set_style_bg_color(ota_bar_, col(t.accent), LV_PART_INDICATOR);
+    lv_obj_set_style_radius(download_card_, 17, 0);
+    lv_obj_set_style_bg_color(download_card_, col(t.surface_hi), 0);
+    lv_obj_set_style_bg_opa(download_card_, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(download_label_, col(t.text), 0);
+    lv_obj_set_style_bg_color(download_bar_, col(t.track), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(download_bar_, col(t.accent), LV_PART_INDICATOR);
     watch_ui::apply_screen_bg(panel_);
     orbital_ring_.restyle();
     watch_ui::restyle_grab_bar(grab_bar_);
@@ -545,6 +625,7 @@ void ScreenControlCenter::destroy_ui()
     weather_btn_ = weather_icon_ = weather_temp_label_ = settings_btn_ = settings_icon_ = nullptr;
     bright_slider_ = bright_val_label_ = vol_slider_ = vol_icon_label_ = vol_val_label_ = nullptr;
     ota_card_ = ota_label_ = ota_bar_ = nullptr;
+    download_card_ = download_label_ = download_bar_ = nullptr;
 }
 
 void ScreenControlCenter::subscribe_services()
@@ -988,7 +1069,9 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
     watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Vertical, init_y);
 
     lv_screen_load(root_);
-    update_ota_status();
+    ota_card_dismissed_ = false;
+    download_card_dismissed_ = false;
+    update_background_status();
 
     if (!refresh_timer_) {
         refresh_timer_ = lv_timer_create([](lv_timer_t *t) {
@@ -998,7 +1081,7 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
             self->refresh_battery();
             self->update_weather_tile();
             self->update_status_banner();
-            self->update_ota_status();
+            self->update_background_status();
         }, 2000, this);
     }
     if (follow && refresh_timer_) {
@@ -1046,6 +1129,12 @@ bool ScreenControlCenter::on_exit(const std::string &to_state, const std::string
 {
     is_active_.store(false, std::memory_order_release);
     slider_dragging_.store(false, std::memory_order_release);
+    if (status_dismissing_) {
+        lv_anim_delete(status_dismissing_, nullptr);
+        lv_obj_set_style_translate_x(status_dismissing_, 0, 0);
+        lv_obj_set_style_opa(status_dismissing_, LV_OPA_COVER, 0);
+        status_dismissing_ = nullptr;
+    }
     Display::get_instance().follow_settling_ = false;
     if (refresh_timer_) {
         lv_timer_delete(refresh_timer_);

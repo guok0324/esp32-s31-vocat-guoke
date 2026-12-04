@@ -44,8 +44,40 @@ extern lv_font_t font_icons_28;
 extern lv_font_t font_ui_20;
 
 #ifdef VOCAT_INTERCOM_WEBSOCKET_PSRAM
-extern "C" {
-TaskHandle_t vocat_intercom_websocket_task = nullptr;
+namespace {
+std::atomic<TaskHandle_t> websocket_worker{nullptr};
+TaskFunction_t websocket_entry = nullptr;
+void *websocket_arg = nullptr;
+
+void run_websocket_worker(void *)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        websocket_entry(websocket_arg);
+    }
+}
+} // namespace
+
+extern "C" BaseType_t vocat_is_intercom_websocket_task()
+{
+    return xTaskGetCurrentTaskHandle() == websocket_worker.load();
+}
+
+extern "C" BaseType_t vocat_start_intercom_websocket(TaskFunction_t entry, configSTACK_DEPTH_TYPE depth,
+        void *arg, UBaseType_t priority, TaskHandle_t *task, BaseType_t core)
+{
+    // The intercom has one session owner and the component signals STOPPED before it returns.
+    auto worker = websocket_worker.load();
+    if (!worker) {
+        if (xTaskCreatePinnedToCoreWithCaps(run_websocket_worker, "vocat_call_ws", depth,
+                nullptr, priority, &worker, core, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) return pdFAIL;
+        websocket_worker.store(worker);
+    }
+    *task = worker;
+    websocket_entry = entry;
+    websocket_arg = arg;
+    xTaskNotifyGive(worker);
+    return pdPASS;
 }
 #endif
 
@@ -121,6 +153,7 @@ struct Call {
     DeclineCallback decline;
     std::shared_ptr<VideoSurface> video{};
     QueueHandle_t incoming = nullptr;
+    hal::audio::CodecPlayerIface *player = nullptr;
     std::atomic_bool worker_stop{false};
     std::atomic_bool playback_done{false};
     std::atomic_bool video_done{false};
@@ -414,7 +447,7 @@ void video_worker(void *arg)
 void playback_worker(void *arg)
 {
     auto &call = *static_cast<Call *>(arg);
-    auto player = hal::acquire_first_interface<hal::audio::CodecPlayerIface>();
+    auto *player = call.player;
     auto *out = static_cast<int32_t *>(heap_caps_malloc(kSamples * 6 * sizeof(int32_t), MALLOC_CAP_SPIRAM));
     Frame frame{};
     int32_t last = 0;
@@ -543,6 +576,7 @@ const char *run_media(Call &call)
     };
     if (audio_ready && !monitor) audio_ready = suspend_agent();
     const bool player_open = audio_ready && player->open({32, 2, 48000});
+    call.player = player.operator->();
     const char *failure = player_open ? "watch_media_connect" : "watch_audio_unavailable";
     bool recorder_ready = !monitor && audio_ready;
     bool speaking_before = false;
@@ -553,7 +587,7 @@ const char *run_media(Call &call)
         const bool playback_started = call.incoming && xTaskCreatePinnedToCoreWithCaps(
             playback_worker, "call_out", 5120, &call, 6, &playback_task, 0, MALLOC_CAP_SPIRAM) == pdPASS;
         const bool video_started = call.video && xTaskCreatePinnedToCoreWithCaps(
-            video_worker, "call_video", 6144, &call, 4, &video_task, 1, MALLOC_CAP_SPIRAM) == pdPASS;
+            video_worker, "call_video", 8192, &call, 4, &video_task, 1, MALLOC_CAP_SPIRAM) == pdPASS;
         std::string path = "/ws/intercom/device/" + watch_config::permanent_device_id();
         esp_websocket_client_config_t config{};
         config.host = watch_cloud::kCloudHost;
@@ -564,7 +598,11 @@ const char *run_media(Call &call)
         config.disable_auto_reconnect = true;
         config.network_timeout_ms = 2000;
         config.task_name = "vocat_call_ws";
+#ifdef VOCAT_INTERCOM_WEBSOCKET_PSRAM
+        config.task_stack = 8 * 1024;
+#else
         config.task_stack = 5 * 1024;
+#endif
         config.task_prio = 6;
         config.buffer_size = 1024;
         auto socket = playback_started && (!call.video || video_started) ? esp_websocket_client_init(&config) : nullptr;
@@ -644,12 +682,6 @@ const char *run_media(Call &call)
                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
             }
             esp_websocket_client_destroy(socket);
-#ifdef VOCAT_INTERCOM_WEBSOCKET_PSRAM
-            if (vocat_intercom_websocket_task) {
-                vTaskDeleteWithCaps(vocat_intercom_websocket_task);
-                vocat_intercom_websocket_task = nullptr;
-            }
-#endif
         }
         call.worker_stop.store(true);
         while ((playback_started && !call.playback_done.load()) || (video_started && !call.video_done.load())) vTaskDelay(1);

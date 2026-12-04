@@ -39,11 +39,14 @@ public:
        - Same song & Paused -> Resume from saved .part offset
        - New song / Idle / Done / Error -> Start fresh download */
     void toggle_or_start(const std::string &song_name, const std::string &url);
+    /* Remote requests are idempotent and leave another song's download alone. */
+    DownloadStatus start_or_resume(const std::string &song_name, const std::string &url);
     void pause();
     void cancel();
 
     /* Temporarily disable Wi-Fi modem sleep during online music streaming. */
     void set_stream_boost(bool enable);
+    void set_lan_upload_boost(bool enable);
 
     /* Returns local file://sdcard/music/... URL if song is already downloaded, else empty. */
     std::string find_downloaded_url(const std::string &song_name, const std::string &url) const;
@@ -52,6 +55,7 @@ public:
 
 private:
     MusicDownloader() = default;
+    void start_locked(const std::string &song_name, const std::string &url);
     void launch_worker_locked();
     void update_wifi_ps_locked();
     static void worker_entry(void *arg);

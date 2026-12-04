@@ -27,6 +27,8 @@ public:
     void settle_drag(bool commit, bool dismissing = false);
     bool is_at_bottom() const;
     bool owns_slider(int x, int y) const;
+    bool owns_notice_swipe(int x, int y) const;
+    bool dismiss_notice_at(int x, int y);
     void on_incoming_cloud_alert();
 
 private:
@@ -36,6 +38,7 @@ private:
     void show_frozen_emote(bool show);
     void refresh_content();
     lv_obj_t *create_swipe_notice(uint32_t id);
+    lv_obj_t *swipe_target_at(int x, int y) const;
     void dismiss_swipe_notice(lv_obj_t *row);
     void show_announcement(uint32_t id);
     void close_announcement();
@@ -63,6 +66,7 @@ private:
     /* Flagship Now-Playing Card with live 3-bar KineticEq + seekable progress slider */
     watch_ui::KineticEq music_eq_{};
     lv_obj_t *music_card_ = nullptr;
+    lv_obj_t *music_header_ = nullptr;
     lv_obj_t *music_disc_ = nullptr;
     lv_obj_t *music_disc_ico_ = nullptr;
     lv_obj_t *music_title_ = nullptr;
@@ -79,6 +83,7 @@ private:
     uint32_t music_duration_ms_ = 0;
     std::string duration_url_;
     std::string drag_url_;
+    std::string dismissed_music_key_;
     struct AgeLabel { lv_obj_t *label; int64_t created_us; std::string prefix; };
     std::vector<AgeLabel> age_labels_;
     bool duration_req_pending_ = false;

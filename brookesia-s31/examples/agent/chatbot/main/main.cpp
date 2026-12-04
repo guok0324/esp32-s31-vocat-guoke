@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <atomic>
 #include <cstdint>
 #include <utility>
 
@@ -36,6 +37,144 @@
 #include "modules/power/battery.hpp"
 #include "modules/storage/storage_manager.hpp"
 #include "modules/storage/sd_card.hpp"
+
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+#include "driver/gpio.h"
+#include "driver/touch_sens.h"
+#include "esp_timer.h"
+#include "brookesia/expression_emote/emote.hpp"
+#include "brookesia/service_helper.hpp"
+#include "modules/cloud/intercom.hpp"
+
+bool ai_agents_conversation_active();
+bool ai_agents_is_any_music_playing();
+
+namespace {
+touch_channel_handle_t s_shell_electrode = nullptr;
+std::atomic<int64_t> s_shell_reaction_started_us{0};
+const char *s_shell_previous_face = "neutral";
+// The installed "loving" asset is Happy.eaf, 43 frames at 20 FPS.
+constexpr int64_t kLovingCycleUs = 43 * 50000LL;
+
+constexpr int64_t shell_reaction_end(int64_t started, int64_t released)
+{
+    return started + (std::max<int64_t>(0, released - started - 1) / kLovingCycleUs + 1) * kLovingCycleUs;
+}
+
+static_assert(shell_reaction_end(100, 100) == 100 + kLovingCycleUs);
+static_assert(shell_reaction_end(100, 101 + kLovingCycleUs) == 100 + 2 * kLovingCycleUs);
+
+bool can_show_shell_reaction()
+{
+    auto &display = Display::get_instance();
+    return !display.booting() && display.current_screen_name() == "Emote" &&
+           !watch_intercom::busy() && !watch_intercom::overlay_visible() &&
+           !WifiProvisioning::get_instance().setup_open() &&
+           !ai_agents_conversation_active() && !ai_agents_is_any_music_playing();
+}
+
+void poll_shell_touch(void *)
+{
+    using Emote = esp_brookesia::service::helper::ExpressionEmote;
+    static int samples = 0;
+    static bool touched = false;
+    static uint32_t held_baseline = 0;
+    static bool accepted_hold = false;
+    static int64_t released_us = 0;
+    const auto now = esp_timer_get_time();
+    uint32_t baseline[TOUCH_SAMPLE_CFG_NUM]{};
+    uint32_t smooth[TOUCH_SAMPLE_CFG_NUM]{};
+    if (touch_channel_read_data(s_shell_electrode, TOUCH_CHAN_DATA_TYPE_BENCHMARK, baseline) != ESP_OK ||
+        touch_channel_read_data(s_shell_electrode, TOUCH_CHAN_DATA_TYPE_SMOOTH, smooth) != ESP_OK ||
+        !baseline[0]) return;
+
+    // Adapt the threshold to the electrode baseline, with hysteresis on release.
+    // Hold the reference level steady while a hand rests on the pad.
+    const auto reference = touched ? held_baseline : baseline[0];
+    const bool active = smooth[0] > reference + reference / (touched ? 100 : 50);
+    samples = active == touched ? 0 : samples + 1;
+    if (samples >= 2) {
+        samples = 0;
+        touched = active;
+        if (touched) held_baseline = baseline[0];
+        int64_t idle = 0;
+        if (touched && s_shell_reaction_started_us.compare_exchange_strong(idle, -1)) {
+            accepted_hold = true;
+            if (!Display::get_instance().send_display_task([] {
+                if (!can_show_shell_reaction() || !Emote::is_running()) {
+                    s_shell_reaction_started_us.store(0);
+                    return;
+                }
+                using NativeEmote = esp_brookesia::expression::Emote;
+                const auto face = NativeEmote::get_instance().boot_face();
+                s_shell_previous_face = face == NativeEmote::BootFace::Sleepy ? "sleepy" :
+                                        face == NativeEmote::BootFace::Idle ? "idle" : "neutral";
+                const auto on_playing = [](esp_brookesia::service::FunctionResult &&result) {
+                        s_shell_reaction_started_us.store(result.success ? esp_timer_get_time() : 0);
+                        if (result.success) ESP_LOGI("VoCatIO", "Shell petting reaction");
+                };
+                if (!Emote::call_function_async(Emote::FunctionId::SetEmoji, "loving", on_playing)) {
+                    s_shell_reaction_started_us.store(0);
+                }
+            })) s_shell_reaction_started_us.store(0);
+        } else if (!touched && accepted_hold) {
+            accepted_hold = false;
+            released_us = now;
+        }
+    }
+    const auto started = s_shell_reaction_started_us.load();
+    if (started > 0 && !accepted_hold && now >= shell_reaction_end(started, released_us)) {
+        if (Display::get_instance().send_display_task([] {
+                if (can_show_shell_reaction()) {
+                    Emote::call_function_async(Emote::FunctionId::SetEmoji, s_shell_previous_face);
+                }
+                s_shell_reaction_started_us.store(0);
+            })) {
+            int64_t running = started;
+            s_shell_reaction_started_us.compare_exchange_strong(running, -1);
+        }
+    }
+}
+
+esp_err_t start_shell_touch()
+{
+    // PAD1 and PAD2 may be wired to the same copper foil. Keep PAD2 high impedance.
+    gpio_config_t unused{};
+    unused.pin_bit_mask = 1ULL << GPIO_NUM_7;
+    unused.mode = GPIO_MODE_DISABLE;
+    auto err = gpio_config(&unused);
+    if (err != ESP_OK) return err;
+
+    touch_sensor_sample_config_t sample[] = {TOUCH_SENSOR_V3_DEFAULT_SAMPLE_CONFIG2(3, 29, 8, 3)};
+    const touch_sensor_config_t config = TOUCH_SENSOR_DEFAULT_BASIC_CONFIG(1, sample);
+    touch_sensor_handle_t controller = nullptr;
+    err = touch_sensor_new_controller(&config, &controller);
+    if (err != ESP_OK) return err;
+    touch_channel_config_t channel{};
+    channel.active_thresh[0] = 1000;
+    const touch_sensor_filter_config_t filter = TOUCH_SENSOR_DEFAULT_FILTER_CONFIG();
+    esp_timer_create_args_t timer_args{};
+    timer_args.callback = poll_shell_touch;
+    timer_args.name = "shell_touch";
+    esp_timer_handle_t timer = nullptr;
+    if ((err = touch_sensor_new_channel(controller, 0, &channel, &s_shell_electrode)) == ESP_OK &&
+        (err = touch_sensor_config_filter(controller, &filter)) == ESP_OK &&
+        (err = touch_sensor_enable(controller)) == ESP_OK) {
+        if ((err = touch_sensor_start_continuous_scanning(controller)) == ESP_OK) {
+            if ((err = esp_timer_create(&timer_args, &timer)) == ESP_OK &&
+                (err = esp_timer_start_periodic(timer, 50000)) == ESP_OK) return ESP_OK;
+            touch_sensor_stop_continuous_scanning(controller);
+        }
+        touch_sensor_disable(controller);
+    }
+    if (timer) esp_timer_delete(timer);
+    if (s_shell_electrode) touch_sensor_del_channel(s_shell_electrode);
+    touch_sensor_del_controller(controller);
+    s_shell_electrode = nullptr;
+    return err;
+}
+} // namespace
+#endif
 
 static void log_psram(const char *stage)
 {
@@ -118,6 +257,12 @@ static bool factory_components_present()
 extern "C" void app_main(void)
 {
     reset_residual_dma_peripherals_if_soft_boot();
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+    gpio_set_level(GPIO_NUM_11, 1);
+    const auto led_result = gpio_set_direction(GPIO_NUM_11, GPIO_MODE_INPUT_OUTPUT);
+    ESP_LOGI("VoCatIO", "Mic LED GPIO11 inactive: %s",
+             led_result == ESP_OK && gpio_get_level(GPIO_NUM_11) == 1 ? "high" : "unconfirmed");
+#endif
 #if CONFIG_EXAMPLE_VOCAT_BMI270_BOOT_DIAGNOSTICS
     diag::check_bmi270_before_board_init();
 #endif
@@ -214,6 +359,12 @@ extern "C" void app_main(void)
             .task_scheduler = backend_scheduler,
             .factory_components_present = factory_ready,
         });
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+        if (factory_ready) {
+            const auto touch_result = start_shell_touch();
+            ESP_LOGI("VoCatIO", "Shell PAD1/GPIO6: %s", esp_err_to_name(touch_result));
+        }
+#endif
 
         /* Start WiFi provisioning module */
         log_psram("after display");
