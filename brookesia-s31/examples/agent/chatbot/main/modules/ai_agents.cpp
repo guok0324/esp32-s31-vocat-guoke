@@ -26,6 +26,7 @@
 #include "brookesia/service_helper.hpp"
 #include "brookesia/mcp_utils/mcp_utils.hpp"
 #include "brookesia/hal_interface.hpp"
+#include "brookesia/expression_emote.hpp"
 #include "brookesia/service_helper/media/bt_speaker.hpp"
 #include "private/utils.hpp"
 #include "modules/display/display.hpp"
@@ -628,6 +629,7 @@ std::mutex s_bt_music_mu;
 std::string s_bt_music_title;
 
 std::atomic<bool> s_local_music_playing{false};
+std::atomic<bool> s_local_music_output{false};
 std::string s_local_music_title;
 enum class EmoteBanner { None, Activity, XiaoZhiBinding };
 std::atomic<EmoteBanner> s_emote_banner{EmoteBanner::None};
@@ -662,14 +664,21 @@ void ai_agents_refresh_bt_emote_banner()
     if (!EmoteHelper::is_available()) {
         return;
     }
-    if (watch_cloud::CloudClient::get_instance().viewing()) {
+    const bool viewing = watch_cloud::CloudClient::get_instance().viewing();
+    const bool awake = s_agent_awake.load(std::memory_order_acquire);
+    const bool bt_on = s_bt_music_playing.load(std::memory_order_acquire);
+    const bool local_on = s_local_music_playing.load(std::memory_order_acquire) &&
+                          s_local_music_output.load(std::memory_order_acquire);
+    expression::Emote::get_instance().set_music_active((bt_on || local_on) &&
+        !viewing && !awake && !watch_intercom::foreground_call());
+    if (viewing) {
         s_emote_banner.store(EmoteBanner::Activity);
         EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEventMessage,
             BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Music), std::string("远程查看中～"));
         return;
     }
     /* Do not overwrite or clear active XiaoZhi wake/listening/speaking prompts when music pauses on wake-up. */
-    if (s_agent_awake.load(std::memory_order_acquire)) {
+    if (awake) {
         return;
     }
     if (watch_cloud::CloudClient::get_instance().snapshot().xiaozhi_state.starts_with("pending")) {
@@ -678,8 +687,6 @@ void ai_agents_refresh_bt_emote_banner()
             BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Music), std::string("未绑定小智"));
         return;
     }
-    const bool bt_on = s_bt_music_playing.load(std::memory_order_acquire);
-    const bool local_on = s_local_music_playing.load(std::memory_order_acquire);
     if (!bt_on && !local_on) {
         if (s_emote_banner.exchange(EmoteBanner::None) != EmoteBanner::None) {
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEventMessage,
@@ -712,6 +719,25 @@ void ai_agents_refresh_bt_emote_banner()
         BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Music),
         msg
     );
+}
+
+static void refresh_local_music_output()
+{
+    if (!AudioPlaybackHelper::is_available()) return;
+    AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::GetPlaybackStatus,
+        [](service::FunctionResult &&result) {
+            if (!result.success) return;
+            const auto &status = result.get_data<boost::json::object>();
+            const auto *url = status.if_contains("url");
+            const auto *state = status.if_contains("state");
+            bool playing = false;
+            if (url && state && url->is_string() && state->is_string() && state->as_string() == "Playing") {
+                std::lock_guard lock(s_bt_music_mu);
+                playing = !s_local_music_url.empty() &&
+                    std::string_view(url->as_string()) == s_local_music_url;
+            }
+            if (s_local_music_output.exchange(playing) != playing) ai_agents_refresh_bt_emote_banner();
+        });
 }
 
 void ai_agents_invalidate_music_resume()
@@ -751,10 +777,16 @@ void ai_agents_set_local_music_status(bool playing, bool paused, const std::stri
     if (playing != prev || (playing && title_changed)) {
         ai_agents_refresh_bt_emote_banner();
     }
+    if (playing) refresh_local_music_output();
 }
 
 void AI_Agents::process_bt_speaker_events()
 {
+    if (AudioPlaybackHelper::is_available()) {
+        auto playback = AudioPlaybackHelper::subscribe_event(AudioPlaybackHelper::EventId::PlayStateChanged,
+            [](const std::string &, const std::string &) { refresh_local_music_output(); });
+        if (playback.connected()) service_connections_.push_back(std::move(playback));
+    }
     auto slot = [this](const std::string &, const std::string & general_event, bool) {
         AgentHelper::GeneralEvent event;
         if (!BROOKESIA_DESCRIBE_STR_TO_ENUM(general_event, event)) {
@@ -1052,6 +1084,7 @@ void AI_Agents::process_emote_when_general_action_triggered()
             }
             s_hold_emoji_after_navigation.store(false);
             s_agent_awake.store(true, std::memory_order_release);
+            expression::Emote::get_instance().set_music_active(false);
             s_has_agent_speech_text.store(false, std::memory_order_release);
             s_emote_banner.store(EmoteBanner::None);
             is_sleeping_ = false;
@@ -1130,7 +1163,8 @@ void AI_Agents::process_emote_when_general_event_happened()
         }
         case AgentHelper::GeneralEvent::Started: {
             s_agent_activated_once.store(true, std::memory_order_release);
-            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji,
+                Display::get_instance().booting() ? "idle" : "neutral");
             EmoteHelper::call_function_async(
                 EmoteHelper::FunctionId::SetEventMessage,
                 BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "小智已就绪"
@@ -1142,6 +1176,7 @@ void AI_Agents::process_emote_when_general_event_happened()
             is_listening_ = true;
             is_speaking_ = false;
             s_agent_awake.store(true, std::memory_order_release);
+            expression::Emote::get_instance().set_music_active(false);
             s_has_agent_speech_text.store(false, std::memory_order_release);
             s_emote_banner.store(EmoteBanner::None);
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");

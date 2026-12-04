@@ -1,0 +1,138 @@
+"""Export the VoCat Canvas preview as independently seekable RGB565 firmware frames."""
+import argparse
+import base64
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+import zlib
+
+FRAME_EXPORT = """
+const pen = document.querySelector('canvas').getContext('2d', {willReadFrequently:true});
+const timeline = {}, timeLabel = {}, expression = {value:'neutral'};
+"""
+CAPTURE = """
+async function pack(draw, time, y, height) {
+  draw(time);
+  const rgba = pen.getImageData(0, y, 360, height).data;
+  const pixels = new Uint16Array(rgba.length / 4);
+  for (let i = 0; i < pixels.length; ++i) {
+    pixels[i] = (rgba[i*4] >> 3) << 11 | (rgba[i*4+1] >> 2) << 5 | (rgba[i*4+2] >> 3);
+  }
+  const stream = new Blob([pixels]).stream().pipeThrough(new CompressionStream('deflate'));
+  const out = new Uint8Array(await new Response(stream).arrayBuffer());
+  return btoa(String.fromCharCode(...out));
+}
+atlas.onload = async () => {
+  const boot = [], music = [];
+  for (let i = 0; i < 48; ++i) boot.push(await pack(renderBoot, i * 50, 0, 360));
+  for (const face of ['neutral', 'idle', 'sleepy']) {
+    expression.value = face;
+    for (let i = 48; i < 56; ++i) boot.push(await pack(renderBoot, i * 50, 0, 360));
+  }
+  for (let i = 0; i < 44; ++i) music.push(await pack(renderMusic, i * beatDuration * 4 / 44, 110, 160));
+  document.querySelector('#result').textContent = JSON.stringify({boot, music});
+};
+atlas.src = 'data:image/png;base64,' + document.querySelector('#atlas').textContent.trim();
+"""
+
+
+def export_frames(preview, browser):
+    source = preview.read_text(encoding="utf-8")
+    atlas = re.search(r'<script type="application/octet-stream" id="emote-atlas">([\sA-Za-z0-9+/=]+)</script>', source)
+    if not atlas:
+        raise ValueError("Missing embedded sprite atlas")
+    art = source[source.index("    const handoff ="):source.index("    function stopAnimation()")]
+    art = art.replace("      drawMusicCaption(time);", "")
+    with tempfile.TemporaryDirectory() as tmp:
+        document = Path(tmp) / "frames.html"
+        document.write_text(
+            "<!doctype html><meta charset=utf-8><meta http-equiv=Content-Security-Policy "
+            """content="default-src 'none'; script-src 'unsafe-inline'; img-src data:">"""
+            '<canvas width="360" height="360"></canvas><pre id="result"></pre>'
+            '<script type="application/octet-stream" id="atlas">' + "".join(atlas[1].split()) + "</script>"
+            "<script>" + FRAME_EXPORT + art + CAPTURE + "</script>",
+            encoding="utf-8",
+        )
+        out = subprocess.check_output(
+            [str(browser), "--headless", "--no-first-run", "--disable-gpu", "--disable-background-networking",
+             "--user-data-dir=" + str(Path(tmp) / "profile"), "--virtual-time-budget=20000",
+             "--dump-dom", document.as_uri()],
+            stderr=subprocess.DEVNULL, timeout=60, text=True, encoding="utf-8",
+        )
+        result = re.search(r'<pre id="result">(.+?)</pre>', out)
+        if not result:
+            raise RuntimeError("Canvas exported no frames")
+        return {clip: [zlib.decompress(base64.b64decode(frame)) for frame in seq]
+                for clip, seq in json.loads(result[1]).items()}
+
+
+def palette_for(frames):
+    # One palette for the entire splash prevents temporal color jumps.
+    colors = Counter(rgb for frame in frames for rgb, in struct.iter_unpack("<H", frame))
+    colors.pop(0, None)
+    data = [(rgb, ((rgb >> 11) * 2, (rgb >> 5) & 63, (rgb & 31) * 2), weight)
+            for rgb, weight in colors.items()]
+    boxes = [data]
+    while len(boxes) < 255:
+        candidates = []
+        for index, box in enumerate(boxes):
+            if len(box) < 2:
+                continue
+            scale = [max(p[1][c] for p in box) - min(p[1][c] for p in box) for c in range(3)]
+            axis = max(range(3), key=scale.__getitem__)
+            candidates.append((scale[axis] * sum(p[2] for p in box), index, axis))
+        if not candidates:
+            break
+        _, index, axis = max(candidates)
+        box = sorted(boxes[index], key=lambda p: p[1][axis])
+        halfway = sum(p[2] for p in box) / 2
+        total = 0
+        for split, point in enumerate(box[:-1], 1):
+            total += point[2]
+            if total >= halfway:
+                break
+        boxes[index:index + 1] = [box[:split], box[split:]]
+    palette = [0]
+    mapping = bytearray(65536)
+    for index, box in enumerate(boxes, 1):
+        count = sum(p[2] for p in box)
+        average = [sum(p[1][c] * p[2] for p in box) / count for c in range(3)]
+        palette.append(round(average[0] / 2) << 11 | round(average[1]) << 5 | round(average[2] / 2))
+        for rgb, _, _ in box:
+            mapping[rgb] = index
+    return palette + [0] * (256 - len(palette)), mapping
+
+
+def write_clip(path, frames, height, exact_frames=()):
+    assert frames and all(len(frame) == 360 * height * 2 for frame in frames)
+    palette_data = b""
+    if exact_frames:
+        palette, mapping = palette_for(frame for i, frame in enumerate(frames) if i not in exact_frames)
+        palette_data = struct.pack("<256H", *palette)
+        frames = [frame if i in exact_frames else bytes(mapping[rgb] for rgb, in struct.iter_unpack("<H", frame))
+                  for i, frame in enumerate(frames)]
+    compressed = [zlib.compress(frame, 9) for frame in frames]
+    offsets = [0]
+    for frame in compressed:
+        offsets.append(offsets[-1] + len(frame))
+    for i in exact_frames:
+        offsets[i] |= 1 << 31
+    path.write_bytes(struct.pack("<4H", 360, height, len(frames), bool(exact_frames))
+                     + struct.pack(f"<{len(offsets)}I", *offsets) + palette_data + b"".join(compressed))
+    print(f"{path.name}: {len(frames)} frames, {path.stat().st_size:,} bytes")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("preview", type=Path)
+    parser.add_argument("--browser", required=True, type=Path, help="Path to an Edge or Chromium executable")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    frames = export_frames(args.preview, args.browser)
+    args.output.mkdir(parents=True, exist_ok=True)
+    write_clip(args.output / "vocat_boot_frames.bin", frames["boot"], 360, exact_frames=(55, 63, 71))
+    write_clip(args.output / "vocat_music_frames.bin", frames["music"], 160)

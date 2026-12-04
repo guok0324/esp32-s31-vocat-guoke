@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <memory>
+#include <span>
 #include <string_view>
 #include "esp_err.h"
 #include "brookesia/service_helper/expression/emote.hpp"
@@ -62,6 +63,10 @@ public:
      * @return `true` on success, or `false` otherwise.
      */
     bool native_notify_flush_finished();
+    bool set_music_clip(std::span<const uint8_t> clip);
+    void set_music_active(bool active);
+    enum class BootFace : uint8_t { Neutral, Idle, Sleepy };
+    BootFace boot_face() const { return boot_face_.load(); }
 
     /**
      * @brief Get the process-wide singleton instance.
@@ -201,6 +206,7 @@ private:
     }
 
     bool set_obj_visible(GFX_ObjectType type, bool visible);
+    std::atomic<BootFace> boot_face_{BootFace::Neutral};
     bool setup_display_source();
     void clear_display_source();
     esp_err_t submit_display_frame(int x_start, int y_start, int x_end, int y_end, const void *data);

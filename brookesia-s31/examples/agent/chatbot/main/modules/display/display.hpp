@@ -118,7 +118,7 @@ public:
     /* True while user is touching, dragging, settling, or recently scrolled (decor anims yield). */
     bool is_interaction_busy() const;
     void force_lvgl_overlay(bool enable);
-    bool booting() const { return boot_splash_active_.load() || factory_warning_pending_.load(); }
+    bool booting() const { return boot_splash_active_.load() || boot_handoff_pending_.load() || factory_warning_pending_.load(); }
     void open_binding_or_update(bool binding);
     TimerSnapshot timer_snapshot() const;
     std::string current_screen_name() const;
@@ -183,6 +183,9 @@ private:
 
     bool start_ui_state_machine();
     void start_boot_splash();
+    bool start_canvas_boot_splash();
+    void update_canvas_boot_splash();
+    void remove_boot_splash();
     void finish_boot_splash();
     void show_factory_warning();
     DisplayAction get_ui_action_from_gesture(const GestureInfo &info) const;
@@ -214,12 +217,15 @@ private:
     std::atomic<int64_t> pending_touch_frame_us_{0};
     std::atomic<uint32_t> source_request_{0};
     std::atomic<bool> boot_splash_active_{false};
+    std::atomic<bool> boot_handoff_pending_{false};
     std::atomic<bool> factory_warning_pending_{false};
     bool expression_assets_ready_ = true;
     std::atomic<bool> boot_backlight_on_{false};
     std::atomic<uint8_t> deferred_post_boot_source_{static_cast<uint8_t>(DrawSource::Emote)};
     lv_obj_t *boot_overlay_ = nullptr;
     lv_obj_t *boot_stage_ = nullptr;
+    struct BootFrames;
+    BootFrames *boot_frames_ = nullptr;
 
     /* Post-transition touch suppression (LVGL pointer indev + gesture service). */
     lv_indev_t *pointer_indev_ = nullptr;

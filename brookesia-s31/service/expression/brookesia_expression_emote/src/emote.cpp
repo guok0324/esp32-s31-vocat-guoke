@@ -27,6 +27,10 @@
 #include "brookesia/lib_utils/function_guard.hpp"
 #include "brookesia/lib_utils/plugin.hpp"
 #include "brookesia/expression_emote/emote.hpp"
+#include "brookesia/expression_emote/packed_animation.hpp"
+#include "core/gfx_timer.h"
+#include "widget/gfx_img.h"
+#include "esp_timer.h"
 #include "brookesia/service_manager/dataflow/registry.hpp"
 #include "brookesia/service_manager/service/manager.hpp"
 
@@ -43,6 +47,86 @@ static std::vector<gfx_obj_t *> get_native_objs(void *handle, Emote::GFX_ObjectT
 static size_t get_pixel_format_bytes(service::dataflow::VisualPixelFormat pixel_format);
 
 namespace {
+struct MusicOverlay {
+    static constexpr unsigned Width = 360;
+    static constexpr unsigned Height = 160;
+    static constexpr size_t Pixels = Width * Height;
+    static constexpr int64_t LoopUs = 2222222; // Four beats at 108 BPM.
+    static constexpr int64_t FadeUs = 200000;
+
+    PackedAnimation clip;
+    emote_handle_t native = nullptr;
+    gfx_timer_handle_t timer = nullptr;
+    gfx_obj_t *image = nullptr;
+    uint16_t *pixels = nullptr;
+    gfx_image_dsc_t descriptor{};
+    std::atomic<bool> requested{false};
+    int64_t phase_us = 0;
+    int64_t last_tick_us = 0;
+    int64_t blend_us = 0;
+    unsigned displayed_frame = UINT32_MAX;
+    uint8_t displayed_opa = 0;
+
+    void clear_frame()
+    {
+        if (image) gfx_obj_delete(image);
+        image = nullptr;
+        heap_caps_free(pixels);
+        pixels = nullptr;
+        clip.release_workspace();
+        displayed_frame = UINT32_MAX;
+        blend_us = 0;
+    }
+
+    void update()
+    {
+        const auto now = esp_timer_get_time();
+        const auto elapsed = last_tick_us ? std::clamp<int64_t>(now - last_tick_us, 0, FadeUs) : 50000;
+        last_tick_us = now;
+        const bool playing = requested.load();
+        blend_us = std::clamp<int64_t>(blend_us + (playing ? elapsed : -elapsed), 0, FadeUs);
+        if (!blend_us) {
+            clear_frame();
+            gfx_timer_pause(timer);
+            return;
+        }
+        if (playing && image) phase_us = (phase_us + elapsed) % LoopUs;
+        const auto frame = static_cast<unsigned>(phase_us * clip.frame_count() / LoopUs);
+        const auto opa = static_cast<uint8_t>(blend_us * 255 / FadeUs);
+        if (!image) {
+            pixels = static_cast<uint16_t *>(heap_caps_malloc(Pixels * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (pixels) image = gfx_img_create(native->gfx_disp);
+            if (!image) {
+                clear_frame();
+                gfx_timer_pause(timer);
+                return;
+            }
+            descriptor.header.magic = C_ARRAY_HEADER_MAGIC;
+            descriptor.header.cf = GFX_COLOR_FORMAT_RGB565A8;
+            descriptor.header.w = Width;
+            descriptor.header.h = Height;
+            descriptor.header.stride = Width * sizeof(uint16_t);
+            descriptor.data_size = Pixels * 3;
+            descriptor.data = reinterpret_cast<const uint8_t *>(pixels);
+            gfx_obj_set_pos(image, 0, 110);
+        }
+        const bool new_frame = frame != displayed_frame;
+        if (new_frame && !clip.decode(frame, {pixels, Pixels})) {
+            clear_frame();
+            gfx_timer_pause(timer);
+            return;
+        }
+        if (new_frame || opa != displayed_opa) {
+            if (displayed_frame == UINT32_MAX || opa != displayed_opa) {
+                std::memset(reinterpret_cast<uint8_t *>(pixels + Pixels), opa, Pixels);
+            }
+            gfx_img_set_src(image, &descriptor);
+            displayed_frame = frame;
+            displayed_opa = opa;
+        }
+    }
+} s_music;
+
 uint16_t *s_emote_frozen_buf = nullptr;
 uint32_t s_emote_frozen_w = 0;
 uint32_t s_emote_frozen_h = 0;
@@ -99,6 +183,38 @@ extern "C" bool brookesia_emote_get_frozen_frame(const uint8_t **data, uint32_t 
 inline static emote_handle_t get_native_handle(void *handle)
 {
     return static_cast<emote_handle_t>(handle);
+}
+
+bool Emote::set_music_clip(std::span<const uint8_t> clip)
+{
+    if (!native_handle_) return false;
+    auto *native = get_native_handle(native_handle_);
+    if (gfx_emote_lock(native->gfx_handle) != ESP_OK) return false;
+    lib_utils::FunctionGuard unlock([native]() { gfx_emote_unlock(native->gfx_handle); });
+    if (s_music.timer) return true;
+    if (!s_music.clip.set_source(clip) || s_music.clip.width() != MusicOverlay::Width ||
+            s_music.clip.height() != MusicOverlay::Height) return false;
+    s_music.native = native;
+    s_music.timer = gfx_timer_create(native->gfx_handle,
+        [](void *overlay) { static_cast<MusicOverlay *>(overlay)->update(); }, 50, &s_music);
+    if (!s_music.timer) return false;
+    gfx_timer_pause(s_music.timer);
+    return true;
+}
+
+void Emote::set_music_active(bool active)
+{
+    if (s_music.requested.exchange(active) == active || !native_handle_) return;
+    auto *native = get_native_handle(native_handle_);
+    if (gfx_emote_lock(native->gfx_handle) != ESP_OK) return;
+    if (s_music.timer && display_source_active_.load() && (active || s_music.image)) {
+        s_music.last_tick_us = 0;
+        gfx_timer_resume(s_music.timer);
+    } else if (s_music.timer && !active && s_music.image) {
+        gfx_timer_pause(s_music.timer);
+        s_music.clear_frame();
+    }
+    gfx_emote_unlock(native->gfx_handle);
 }
 
 bool Emote::native_notify_flush_finished()
@@ -273,6 +389,14 @@ void Emote::on_stop()
     clear_display_source();
 
     if (native_handle_) {
+        auto *native = get_native_handle(native_handle_);
+        if (s_music.timer && gfx_emote_lock(native->gfx_handle) == ESP_OK) {
+            gfx_timer_delete(native->gfx_handle, s_music.timer);
+            s_music.timer = nullptr;
+            s_music.clear_frame();
+            s_music.requested.store(false);
+            gfx_emote_unlock(native->gfx_handle);
+        }
         auto result = emote_deinit(get_native_handle(native_handle_));
         BROOKESIA_CHECK_ESP_ERR_EXECUTE(result, {}, {
             BROOKESIA_LOGE("Failed to deinitialize native emote");
@@ -345,6 +469,8 @@ std::expected<void, std::string> Emote::function_set_emoji(const std::string &em
     if (!set_obj_visible(GFX_ObjectType::Emoji, true)) {
         return std::unexpected("Failed to show emoji: " + BROOKESIA_DESCRIBE_TO_STR(emoji));
     }
+    boot_face_.store(emoji == "sleepy" ? BootFace::Sleepy :
+                     emoji == "idle" ? BootFace::Idle : BootFace::Neutral);
     if (display_operation_ && !display_source_active_.load(std::memory_order_acquire)) {
         set_animations_paused(true);
     }
@@ -592,6 +718,14 @@ void Emote::set_animations_paused(bool paused)
         native->def_objects[EMOTE_DEF_OBJ_ANIM_EMERG_DLG].obj,
     };
     brookesia_gfx_set_animation_timers_paused(native->gfx_handle, animations, std::size(animations), paused);
+    if (s_music.timer) {
+        if (paused) {
+            gfx_timer_pause(s_music.timer);
+        } else if (s_music.requested.load() || s_music.image) {
+            s_music.last_tick_us = 0;
+            gfx_timer_resume(s_music.timer);
+        }
+    }
 }
 
 std::expected<void, std::string> Emote::function_set_animation(const std::string &animation)

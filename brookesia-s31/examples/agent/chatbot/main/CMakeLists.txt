@@ -15,6 +15,13 @@ idf_component_register(
     EMBED_TXTFILES ${EMBEDDED_FILES}
 )
 
+if(CONFIG_BROOKESIA_HAL_ADAPTOR_DISPLAY_LCD_PANEL_H_RES EQUAL 360 AND
+        CONFIG_BROOKESIA_HAL_ADAPTOR_DISPLAY_LCD_PANEL_V_RES EQUAL 360)
+    target_add_binary_data(${COMPONENT_LIB} "animation_assets/vocat_boot_frames.bin" BINARY)
+    target_add_binary_data(${COMPONENT_LIB} "animation_assets/vocat_music_frames.bin" BINARY)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE VOCAT_CANVAS_ANIMATIONS=1)
+endif()
+
 littlefs_create_partition_image(littlefs_data ../littlefs FLASH_IN_PROJECT)
 
 set(ASSETS_PARTITION_NAME "anim_icon")

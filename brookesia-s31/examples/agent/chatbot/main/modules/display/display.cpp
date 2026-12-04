@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <new>
 #include <string>
 #include <vector>
 #include "boost/json/array.hpp"
 #include "boost/json/object.hpp"
 #include "boost/json/value.hpp"
 #include "esp_lv_adapter.h"
+#include "src/misc/cache/instance/lv_image_cache.h"
 #include "esp_timer.h"
 #include "modules/alarm/alarm_manager.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
@@ -20,6 +22,7 @@
 #include "brookesia/service_helper.hpp"
 #include "brookesia/service_display/service_display.hpp"
 #include "brookesia/expression_emote.hpp"
+#include "brookesia/expression_emote/packed_animation.hpp"
 #include "brookesia/gui_lvgl.hpp"
 #include "screens/settings.hpp"
 #include "screens/control_center.hpp"
@@ -57,6 +60,36 @@ using DisplayHelper = service::helper::Display;
 using VideoHelper = service::helper::Video;
 using AgentHelper = service::helper::AgentManager;
 using LvglDisplaySource = gui::lvgl::DisplaySource;
+
+#if VOCAT_CANVAS_ANIMATIONS
+extern const uint8_t vocat_boot_start[] asm("_binary_vocat_boot_frames_bin_start");
+extern const uint8_t vocat_boot_end[] asm("_binary_vocat_boot_frames_bin_end");
+extern const uint8_t vocat_music_start[] asm("_binary_vocat_music_frames_bin_start");
+extern const uint8_t vocat_music_end[] asm("_binary_vocat_music_frames_bin_end");
+#endif
+
+struct Display::BootFrames {
+    static constexpr unsigned SharedFrames = 48;
+    static constexpr unsigned TailFrames = 8;
+    static constexpr unsigned TimelineFrames = SharedFrames + TailFrames;
+    static constexpr std::array<const char *, 3> Faces{"neutral", "idle", "sleepy"};
+    expression::PackedAnimation clip;
+    uint16_t *pixels = nullptr;
+    lv_image_dsc_t descriptor{};
+    lv_obj_t *image = nullptr;
+    lv_timer_t *timer = nullptr;
+    int64_t visible_us = 0;
+    int64_t last_frame_visible_us = 0;
+    unsigned frame = 0;
+    unsigned presented = 1;
+    expression::Emote::BootFace face = expression::Emote::BootFace::Neutral;
+
+    ~BootFrames()
+    {
+        if (timer) lv_timer_delete(timer);
+        heap_caps_free(pixels);
+    }
+};
 
 #define UI_DEBUG_SHOT 0
 
@@ -186,6 +219,7 @@ void Display::start_boot_splash()
     if (boot_overlay_ != nullptr) {
         return;
     }
+    if (start_canvas_boot_splash()) return;
     lv_obj_t *top = lv_layer_top();
     if (top == nullptr) {
         finish_boot_splash();
@@ -535,16 +569,115 @@ void Display::start_boot_splash()
     }
 }
 
-void Display::finish_boot_splash()
+bool Display::start_canvas_boot_splash()
 {
-    if (!boot_splash_active_.exchange(false, std::memory_order_acq_rel) && boot_overlay_ == nullptr) {
+#if VOCAT_CANVAS_ANIMATIONS
+    auto frames = std::unique_ptr<BootFrames>(new (std::nothrow) BootFrames);
+    if (!frames || !frames->clip.set_source({vocat_boot_start, vocat_boot_end}) ||
+            frames->clip.width() != 360 || frames->clip.height() != 360 ||
+            frames->clip.frame_count() != BootFrames::SharedFrames + BootFrames::Faces.size() * BootFrames::TailFrames) return false;
+    constexpr size_t Pixels = 360 * 360;
+    frames->pixels = static_cast<uint16_t *>(heap_caps_aligned_alloc(64, Pixels * sizeof(uint16_t),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!frames->pixels || !frames->clip.decode(0, {frames->pixels, Pixels})) return false;
+
+    boot_overlay_ = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(boot_overlay_);
+    lv_obj_set_size(boot_overlay_, 360, 360);
+    lv_obj_add_flag(boot_overlay_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(boot_overlay_, LV_OBJ_FLAG_SCROLLABLE);
+    frames->descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
+    frames->descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
+    frames->descriptor.header.w = 360;
+    frames->descriptor.header.h = 360;
+    frames->descriptor.header.stride = 360 * sizeof(uint16_t);
+    frames->descriptor.data_size = Pixels * sizeof(uint16_t);
+    frames->descriptor.data = reinterpret_cast<const uint8_t *>(frames->pixels);
+    frames->image = lv_image_create(boot_overlay_);
+    lv_image_set_src(frames->image, &frames->descriptor);
+    lv_obj_center(frames->image);
+    frames->timer = lv_timer_create([](lv_timer_t *timer) {
+        static_cast<Display *>(lv_timer_get_user_data(timer))->update_canvas_boot_splash();
+    }, 25, this);
+    if (!frames->timer) {
+        lv_obj_delete(boot_overlay_);
+        boot_overlay_ = nullptr;
+        return false;
+    }
+    boot_frames_ = frames.release();
+    lv_refr_now(nullptr);
+    if (!boot_backlight_on_.load()) {
+        const auto backlight = DisplayHelper::call_function_sync(
+            DisplayHelper::FunctionId::SetBacklightOnOff, display_output_id_, true, service::helper::Timeout(500));
+        if (!backlight) {
+            remove_boot_splash();
+            return false;
+        }
+        boot_backlight_on_.store(true);
+    }
+    boot_frames_->visible_us = esp_timer_get_time();
+    constexpr auto InternalHeap = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    ESP_LOGI("Display", "VoCat opening started, internal heap free=%u total=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(InternalHeap), (unsigned)heap_caps_get_total_size(InternalHeap),
+             (unsigned)heap_caps_get_largest_free_block(InternalHeap));
+    return true;
+#else
+    return false;
+#endif
+}
+
+void Display::update_canvas_boot_splash()
+{
+    auto &frames = *boot_frames_;
+    const auto now = esp_timer_get_time();
+    constexpr int64_t FrameUs = 50000;
+    if (frames.last_frame_visible_us && now - frames.last_frame_visible_us >= FrameUs) {
+        ESP_LOGI("Display", "VoCat opening displayed %u/%u frames, %s held before handoff",
+                 frames.presented, BootFrames::TimelineFrames, BootFrames::Faces[static_cast<unsigned>(frames.face)]);
+        finish_boot_splash();
         return;
     }
-    if (boot_overlay_ != nullptr) {
+    const unsigned last = BootFrames::TimelineFrames - 1;
+    const auto index = static_cast<unsigned>(std::min<int64_t>((now - frames.visible_us) / FrameUs, last));
+    if (index == frames.frame) return;
+    if (frames.frame < BootFrames::SharedFrames && index >= BootFrames::SharedFrames) {
+        frames.face = expression::Emote::get_instance().boot_face();
+    }
+    const unsigned asset_index = index < BootFrames::SharedFrames ? index :
+        index + static_cast<unsigned>(frames.face) * BootFrames::TailFrames;
+    if (!frames.clip.decode(asset_index, {frames.pixels, 360 * 360})) {
+        ESP_LOGW("Display", "VoCat opening frame decode failed");
+        finish_boot_splash();
+        return;
+    }
+    frames.frame = index;
+    ++frames.presented;
+    lv_obj_invalidate(frames.image);
+    if (index == last) {
+        lv_refr_now(nullptr);
+        frames.last_frame_visible_us = esp_timer_get_time();
+    }
+}
+
+void Display::remove_boot_splash()
+{
+    if (boot_overlay_) {
         lv_obj_delete(boot_overlay_);
         boot_overlay_ = nullptr;
         boot_stage_ = nullptr;
     }
+    if (boot_frames_) lv_image_cache_drop(&boot_frames_->descriptor);
+    delete boot_frames_;
+    boot_frames_ = nullptr;
+}
+
+void Display::finish_boot_splash()
+{
+    if (!boot_splash_active_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    const bool canvas = boot_frames_ != nullptr;
+    if (canvas) lv_timer_pause(boot_frames_->timer);
     if (!boot_backlight_on_.exchange(true, std::memory_order_acq_rel)) {
         DisplayHelper::call_function_async(
             DisplayHelper::FunctionId::SetBacklightOnOff,
@@ -553,12 +686,40 @@ void Display::finish_boot_splash()
         );
     }
     if (factory_warning_pending_.load()) {
+        remove_boot_splash();
         force_lvgl_overlay(true);
         show_factory_warning();
         return;
     }
     const auto target = static_cast<DrawSource>(deferred_post_boot_source_.load(std::memory_order_acquire));
     ESP_LOGI("Display", "Boot splash finished -> activating source=%d", static_cast<int>(target));
+    if (canvas && target == DrawSource::Emote && EmoteHelper::is_available()) {
+        const auto shown_face = boot_frames_->face;
+        const auto requested_face = expression::Emote::get_instance().boot_face();
+        (void)EmoteHelper::call_function_sync(EmoteHelper::FunctionId::SetEmoji,
+            BootFrames::Faces[static_cast<unsigned>(shown_face)], service::helper::Timeout(350));
+        boot_handoff_pending_.store(true);
+        auto complete = [this, shown_face, requested_face]() {
+            if (!boot_handoff_pending_.exchange(false)) return;
+            remove_boot_splash();
+            WifiProvisioning::get_instance().show_first_setup_if_needed();
+            if (requested_face != shown_face) {
+                task_scheduler_->post_delayed([this, shown_face, requested_face]() {
+                    if (current_screen_name() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote) &&
+                            expression::Emote::get_instance().boot_face() == shown_face) {
+                        EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji,
+                            BootFrames::Faces[static_cast<unsigned>(requested_face)]);
+                    }
+                }, 200);
+            }
+        };
+        if (set_active_source_role(target, complete)) {
+            task_scheduler_->post_delayed([this, complete]() { send_display_task(complete); }, 500);
+            return;
+        }
+        boot_handoff_pending_.store(false);
+    }
+    remove_boot_splash();
     set_active_source_role(target);
     if (target == DrawSource::Emote && EmoteHelper::is_available()) {
         EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
@@ -1058,7 +1219,7 @@ bool Display::set_active_source_role(DrawSource source, std::function<void()> on
         if (!result.success) {
             BROOKESIA_LOGE("Failed to set active display source role: %1%", result.error_message);
         }
-        if (source == DrawSource::Lvgl && on_ready) {
+        if (on_ready) {
             send_display_task([this, request, on_ready, success = result.success]() {
                 if (request != source_request_.load(std::memory_order_relaxed)) {
                     return;
@@ -1144,6 +1305,11 @@ bool Display::start_expression_emote_assets()
     }
     /* Render the default neutral eyes immediately at boot, before Wi-Fi/Agent connect. */
     (void)EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+#if VOCAT_CANVAS_ANIMATIONS
+    if (!expression::Emote::get_instance().set_music_clip({vocat_music_start, vocat_music_end})) {
+        ESP_LOGW("Display", "VoCat music animation unavailable");
+    }
+#endif
 
     return true;
 }
