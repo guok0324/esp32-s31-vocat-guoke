@@ -893,12 +893,19 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             }
             base_revision = static_cast<uint32_t>(rev->valuedouble);
         }
+        const bool reset_service_keys = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(params, "service_keys_reset"));
         const auto result = watch_config::update_and_save_at_revision([&](watch_config::Config &c) {
             if (!params) return;
             if (auto *v = cJSON_GetObjectItemCaseSensitive(params, "monitor_auto_open"); cJSON_IsBool(v)) c.monitor_auto_open = cJSON_IsTrue(v);
             if (cJSON *jt = cJSON_GetObjectItemCaseSensitive(params, "ui_theme"); cJSON_IsNumber(jt)) {
                 c.ui_theme = std::clamp(jt->valueint, 0, 2);
                 new_theme = c.ui_theme;
+            }
+            if (reset_service_keys) {
+                c.caiyun_api_token.clear();
+                c.music_api_key.clear();
+                c.music_api_url.clear();
+                cy_changed = true;
             }
             if (cJSON *jc = cJSON_GetObjectItemCaseSensitive(params, "caiyun_token"); cJSON_IsString(jc) && jc->valuestring) {
                 c.caiyun_api_token = jc->valuestring;
@@ -935,7 +942,9 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         if (saved && cy_changed) {
             watch_weather::WeatherService::get_instance().request_refresh(true);
         }
-        send_rpc_reply(req_id, saved, build_telemetry_json(false), saved ? "" : "NVS 保存失败",
+        auto *reply = build_telemetry_json(false);
+        if (saved && reset_service_keys) cJSON_AddBoolToObject(reply, "service_keys_reset", true);
+        send_rpc_reply(req_id, saved, reply, saved ? "" : "NVS 保存失败",
                        saved ? nullptr : "persist_failed");
         return;
     }
@@ -2495,6 +2504,7 @@ CloudSnapshot CloudClient::snapshot() const
     std::lock_guard<std::mutex> lock(s_mu);
     auto result = s_snap;
     result.unbind_pending = s_pending_unbind.load() >= 0;
+    result.binding_generation = s_binding_generation.load();
     const int64_t ttl = (s_xiaozhi_expires_us - esp_timer_get_time()) / 1000000;
     if (ttl <= 0) result.xiaozhi_code.clear();
     result.xiaozhi_ttl = ttl > 0 ? static_cast<int>(ttl) : 0;
@@ -2589,12 +2599,16 @@ void CloudClient::refresh_xiaozhi_binding(bool immediate)
     }
 }
 
-void CloudClient::request_local_unbind()
+void CloudClient::request_local_unbind(int32_t expected_generation)
 {
     {
         std::lock_guard lock(s_unbind_mu);
         const auto gen = s_binding_generation.load();
         if (s_pending_unbind.load() >= 0) return;
+        if (gen != expected_generation) {
+            watch_alarm::AlarmManager::get_instance().push_notification("绑定状态已更新", "请重新确认是否解绑", "云端");
+            return;
+        }
         if (gen < 0 || !watch_config::update_and_save([gen](watch_config::Config &cfg) {
             cfg.pending_unbind_generation = gen;
         })) {

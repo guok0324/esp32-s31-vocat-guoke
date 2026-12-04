@@ -61,6 +61,8 @@ private:
     void destroy_ui();
     void apply_theme_styles();
     void refresh_theme_cards();
+    void show_unbind_confirmation(int32_t generation);
+    void close_unbind_confirmation();
     lv_obj_t *create_page(lv_obj_t *parent);
     lv_obj_t *create_group_title(lv_obj_t *parent, const char *text);
     lv_obj_t *create_card(lv_obj_t *parent);
@@ -139,6 +141,8 @@ private:
     lv_obj_t *label_cloud_cid_val_ = nullptr;
     lv_obj_t *label_cloud_status_ = nullptr;
     lv_obj_t *btn_cloud_action_ = nullptr;
+    lv_obj_t *cloud_unbind_overlay_ = nullptr;
+    int32_t cloud_unbind_generation_ = -1;
     lv_obj_t *label_cloud_btn_ = nullptr;
     lv_obj_t *ota_hero_card_ = nullptr;
     lv_obj_t *label_ota_badge_ = nullptr;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace watch_cloud {
@@ -25,6 +26,7 @@ struct CloudSnapshot {
     bool connected = false;
     bool bound = false;
     bool unbind_pending = false;
+    int32_t binding_generation = -1;
     std::string owner;
     std::string ota_channel = "stable";
     std::string last_error;
@@ -67,7 +69,7 @@ public:
     CloudSnapshot snapshot() const;
 
     /** Trigger physical-watch local unbind (sends local_unbind to cloud & clears bound state). */
-    void request_local_unbind();
+    void request_local_unbind(int32_t expected_generation);
 
     /** Check latest firmware on https://vocat.yqreal.top/api/ota/latest asynchronously. */
     void check_ota_async(bool download = false);

@@ -772,6 +772,7 @@ void refresh_view(lv_timer_t *)
         return;
     }
     const bool audio_connected = mode.load() == Mode::Monitor && connected();
+    const bool show_secondary_action = confirming || audio_connected;
     const bool live = watch_cloud::CloudClient::get_instance().viewing_live();
     const char *phase = live ? "实时" : "连接中";
     if (std::strcmp(lv_label_get_text(view_live), phase)) lv_label_set_text(view_live, phase);
@@ -785,7 +786,11 @@ void refresh_view(lv_timer_t *)
     auto *mic_label = lv_obj_get_child(view_mic, 0);
     const char *mic = confirming ? "继续查看" : monitor_mic_on() ? "关闭收音" : "开启收音";
     if (std::strcmp(lv_label_get_text(mic_label), mic)) lv_label_set_text(mic_label, mic);
-    lv_obj_set_flag(view_mic, LV_OBJ_FLAG_HIDDEN, !confirming && !connected());
+    lv_obj_set_flag(view_mic, LV_OBJ_FLAG_HIDDEN, !show_secondary_action);
+    const int16_t end_offset = show_secondary_action ? 57 : 0;
+    if (lv_obj_get_style_x(view_stop, LV_PART_MAIN) != end_offset) {
+        lv_obj_align(view_stop, LV_ALIGN_CENTER, end_offset, 78);
+    }
     auto *label = lv_obj_get_child(view_stop, 0);
     const char *end = confirming ? "确认结束" : "结束查看";
     if (std::strcmp(lv_label_get_text(label), end)) lv_label_set_text(label, end);

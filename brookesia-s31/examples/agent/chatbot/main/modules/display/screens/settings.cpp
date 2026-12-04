@@ -286,6 +286,10 @@ bool ScreenSettings::is_subpage_open() const
 
 bool ScreenSettings::handle_back()
 {
+    if (cloud_unbind_overlay_) {
+        close_unbind_confirmation();
+        return true;
+    }
     if (direct_return_mode_) {
         return false;
     }
@@ -295,6 +299,62 @@ bool ScreenSettings::handle_back()
         return true;
     }
     return false;
+}
+
+void ScreenSettings::close_unbind_confirmation()
+{
+    if (!cloud_unbind_overlay_) return;
+    lv_obj_delete(cloud_unbind_overlay_);
+    cloud_unbind_overlay_ = nullptr;
+}
+
+void ScreenSettings::show_unbind_confirmation(int32_t generation)
+{
+    if (cloud_unbind_overlay_) return;
+    cloud_unbind_generation_ = generation;
+    const auto &theme = watch_ui::theme();
+    auto *overlay = cloud_unbind_overlay_ = lv_obj_create(page_cloud_);
+    style_reset(overlay);
+    lv_obj_set_size(overlay, SCR_W, SCR_H);
+    lv_obj_center(overlay);
+    lv_obj_set_style_bg_color(overlay, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_70, 0);
+    lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+
+    auto *card = lv_obj_create(overlay);
+    style_reset(card);
+    lv_obj_set_size(card, 244, 165);
+    watch_ui::apply_solid_accent_card(card, false, 22);
+    lv_obj_set_style_bg_color(card, col(theme.surface), 0);
+    lv_obj_center(card);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    auto *title = lv_label_create(card);
+    lv_label_set_text(title, "解除云端绑定？");
+    lv_obj_set_style_text_font(title, &font_ui_20, 0);
+    lv_obj_set_style_text_color(title, col(theme.text), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 18);
+    auto *detail = lv_label_create(card);
+    lv_label_set_text(detail, "确认后，当前账号将无法\n远程管理这台设备");
+    lv_obj_set_style_text_font(detail, &font_ui_14, 0);
+    lv_obj_set_style_text_color(detail, col(theme.text_sub), 0);
+    lv_obj_set_style_text_align(detail, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(detail, LV_ALIGN_TOP_MID, 0, 56);
+
+    auto *cancel = watch_ui::create_solid_pill(card, "取消", theme.surface_hi, theme.text, 96, 43);
+    lv_obj_align(cancel, LV_ALIGN_BOTTOM_MID, -51, -11);
+    lv_obj_add_event_cb(cancel, [](lv_event_t *e) {
+        static_cast<ScreenSettings *>(lv_event_get_user_data(e))->close_unbind_confirmation();
+    }, LV_EVENT_CLICKED, this);
+    auto *confirm = watch_ui::create_solid_pill(card, "确认解绑", theme.danger, 0xffffff, 96, 43);
+    lv_obj_align(confirm, LV_ALIGN_BOTTOM_MID, 51, -11);
+    lv_obj_add_event_cb(confirm, [](lv_event_t *e) {
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(e));
+        self->close_unbind_confirmation();
+        watch_cloud::CloudClient::get_instance().request_local_unbind(self->cloud_unbind_generation_);
+        self->refresh_cloud_and_about();
+    }, LV_EVENT_CLICKED, this);
 }
 
 /* ======================= UI building ======================= */
@@ -965,7 +1025,7 @@ void ScreenSettings::build_ui()
         if (!self) return;
         const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
         if (cs.bound) {
-            watch_cloud::CloudClient::get_instance().request_local_unbind();
+            if (!cs.unbind_pending) self->show_unbind_confirmation(cs.binding_generation);
         } else {
             watch_cloud::CloudClient::get_instance().reconnect_now();
         }
@@ -1270,6 +1330,7 @@ void ScreenSettings::refresh_theme_cards()
 
 void ScreenSettings::destroy_ui()
 {
+    close_unbind_confirmation();
     orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
@@ -1297,6 +1358,7 @@ void ScreenSettings::destroy_ui()
 
 void ScreenSettings::show_page(Page page)
 {
+    if (page != Page::Cloud) close_unbind_confirmation();
     const Page prev_page = current_page_;
     current_page_ = page;
 
@@ -1398,7 +1460,8 @@ void ScreenSettings::refresh_cloud_and_about()
         std::string st;
         bool warn_status = false;
         if (cs.bound) {
-            st = (cs.connected ? "云端在线 · 已绑定账号\n" : "云端离线 · 已绑定账号\n") +
+            st = cs.unbind_pending ? "解绑已提交\n联网后将自动确认" :
+                (cs.connected ? "云端在线 · 已绑定账号\n" : "云端离线 · 已绑定账号\n") +
                  (cs.owner.empty() ? std::string("当前用户") : cs.owner);
             lv_obj_set_style_bg_color(btn_cloud_action_, col(t.danger), 0);
             lv_obj_set_style_text_color(label_cloud_btn_, col(0xFFFFFF), 0);
@@ -1411,6 +1474,8 @@ void ScreenSettings::refresh_cloud_and_about()
             lv_obj_set_style_text_color(label_cloud_btn_, col(t.accent_fg), 0);
             lv_label_set_text(label_cloud_btn_, "重新连接云端");
         }
+        if (cs.unbind_pending) lv_obj_add_state(btn_cloud_action_, LV_STATE_DISABLED);
+        else lv_obj_remove_state(btn_cloud_action_, LV_STATE_DISABLED);
         lv_obj_set_style_text_color(label_cloud_status_, warn_status ? col(0xFBBF24) : col(t.text_sub), 0);
         lv_label_set_text(label_cloud_status_, st.c_str());
     }
