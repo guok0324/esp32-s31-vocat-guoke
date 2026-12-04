@@ -18,6 +18,7 @@
 #include "private/utils.hpp"
 #include "brookesia/service_helper.hpp"
 #include "brookesia/service_helper/media/bt_speaker.hpp"
+#include "modules/cloud/cloud_client.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_transition.hpp"
@@ -443,13 +444,70 @@ void ScreenControlCenter::build_ui()
     lv_obj_add_event_cb(vol_slider_, vol_cb, LV_EVENT_RELEASED, this);
     lv_obj_add_event_cb(vol_slider_, vol_cb, LV_EVENT_PRESS_LOST, this);
 
+    ota_card_ = lv_obj_create(panel_);
+    lv_obj_remove_style_all(ota_card_);
+    lv_obj_set_size(ota_card_, 154, 34);
+    lv_obj_align(ota_card_, LV_ALIGN_TOP_MID, 0, 310);
+    lv_obj_remove_flag(ota_card_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ota_card_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(ota_card_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(ota_card_, [](lv_event_t *) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto &cloud = watch_cloud::CloudClient::get_instance();
+        if (!cloud.snapshot().ota_requested_version.empty()) cloud.show_requested_ota();
+        else Display::get_instance().open_binding_or_update(false);
+    }, LV_EVENT_SHORT_CLICKED, nullptr);
+    ota_label_ = lv_label_create(ota_card_);
+    lv_obj_set_style_text_font(ota_label_, &font_ui_14, 0);
+    lv_obj_align(ota_label_, LV_ALIGN_TOP_MID, 0, 4);
+    ota_bar_ = lv_bar_create(ota_card_);
+    lv_obj_set_size(ota_bar_, 106, 3);
+    lv_obj_align(ota_bar_, LV_ALIGN_BOTTOM_MID, 0, -5);
+    lv_obj_remove_flag(ota_bar_, LV_OBJ_FLAG_CLICKABLE);
+    lv_bar_set_range(ota_bar_, 0, 100);
+
     apply_theme_styles();
+}
+
+void ScreenControlCenter::update_ota_status()
+{
+    if (!ota_card_) return;
+    using watch_cloud::OtaStage;
+    const auto ota = watch_cloud::CloudClient::get_instance().snapshot();
+    const bool show_bar = ota.ota_stage == OtaStage::Downloading || ota.ota_stage == OtaStage::Verifying;
+    std::string caption;
+    if (ota.ota_stage == OtaStage::Downloading) caption = "更新下载 " + std::to_string(ota.ota_progress) + "%";
+    else if (ota.ota_stage == OtaStage::Verifying) caption = "下载完成 · 校验中";
+    else if (ota.ota_stage == OtaStage::Installing) caption = "即将重启安装";
+    else if (!ota.ota_requested_version.empty()) caption = "系统更新 · 待确认";
+    else if (ota.ota_ready_to_install) caption = "系统更新 · 待安装";
+    else if (ota.ota_stage == OtaStage::Installed) caption = "系统更新 · 已完成";
+    if (caption.empty()) {
+        lv_obj_add_flag(ota_card_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    if (caption != lv_label_get_text(ota_label_)) lv_label_set_text(ota_label_, caption.c_str());
+    if (show_bar) {
+        lv_obj_align(ota_label_, LV_ALIGN_TOP_MID, 0, 4);
+        lv_obj_remove_flag(ota_bar_, LV_OBJ_FLAG_HIDDEN);
+        if (lv_bar_get_value(ota_bar_) != ota.ota_progress) lv_bar_set_value(ota_bar_, ota.ota_progress, LV_ANIM_OFF);
+    } else {
+        lv_obj_center(ota_label_);
+        lv_obj_add_flag(ota_bar_, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_remove_flag(ota_card_, LV_OBJ_FLAG_HIDDEN);
 }
 
 void ScreenControlCenter::apply_theme_styles()
 {
     if (!panel_) return;
     const auto &t = watch_ui::theme();
+    lv_obj_set_style_radius(ota_card_, 17, 0);
+    lv_obj_set_style_bg_color(ota_card_, col(t.surface_hi), 0);
+    lv_obj_set_style_bg_opa(ota_card_, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(ota_label_, col(t.text), 0);
+    lv_obj_set_style_bg_color(ota_bar_, col(t.track), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(ota_bar_, col(t.accent), LV_PART_INDICATOR);
     watch_ui::apply_screen_bg(panel_);
     orbital_ring_.restyle();
     watch_ui::restyle_grab_bar(grab_bar_);
@@ -486,6 +544,7 @@ void ScreenControlCenter::destroy_ui()
     bt_btn_ = bt_icon_ = mute_btn_ = mute_icon_ = nullptr;
     weather_btn_ = weather_icon_ = weather_temp_label_ = settings_btn_ = settings_icon_ = nullptr;
     bright_slider_ = bright_val_label_ = vol_slider_ = vol_icon_label_ = vol_val_label_ = nullptr;
+    ota_card_ = ota_label_ = ota_bar_ = nullptr;
 }
 
 void ScreenControlCenter::subscribe_services()
@@ -929,6 +988,7 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
     watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Vertical, init_y);
 
     lv_screen_load(root_);
+    update_ota_status();
 
     if (!refresh_timer_) {
         refresh_timer_ = lv_timer_create([](lv_timer_t *t) {
@@ -938,6 +998,7 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
             self->refresh_battery();
             self->update_weather_tile();
             self->update_status_banner();
+            self->update_ota_status();
         }, 2000, this);
     }
     if (follow && refresh_timer_) {

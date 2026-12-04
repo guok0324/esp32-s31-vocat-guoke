@@ -1178,6 +1178,11 @@ void ScreenSettings::build_ui()
         auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
         if (!self) return;
         const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
+        if (cs.ota_stage == watch_cloud::OtaStage::Installing) return;
+        if (!cs.ota_requested_version.empty()) {
+            watch_cloud::CloudClient::get_instance().show_requested_ota();
+            return;
+        }
         if (cs.ota_ready_to_install || cs.ota_stage == watch_cloud::OtaStage::ReadyReboot) {
             watch_cloud::CloudClient::get_instance().confirm_and_install_ota();
             self->refresh_cloud_and_about();
@@ -1538,14 +1543,29 @@ void ScreenSettings::refresh_cloud_and_about()
             }
         }
 
-        if (!sd_ok && cs.ota_stage == watch_cloud::OtaStage::Available && !is_ready) {
+        if (cs.ota_stage == watch_cloud::OtaStage::Installing) {
+            lv_label_set_text(label_about_ota_, "即将熄屏安装，请保持供电");
+            lv_label_set_text(label_about_ota_btn_, "正在重启");
+            lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
+            lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
+        } else if (!cs.ota_requested_version.empty() && !is_downloading) {
+            lv_label_set_text(label_about_ota_, ("云端请求下载 v" + cs.ota_requested_version).c_str());
+            lv_label_set_text(label_about_ota_btn_, "查看请求");
+            lv_obj_set_style_bg_color(btn_about_ota_, col(t.accent), 0);
+            lv_obj_set_style_text_color(label_about_ota_btn_, col(t.accent_fg), 0);
+        } else if (cs.ota_stage == watch_cloud::OtaStage::Installed) {
+            lv_label_set_text(label_about_ota_, "新版本已启动，升级成功");
+            lv_label_set_text(label_about_ota_btn_, "检查更新");
+            lv_obj_set_style_bg_color(btn_about_ota_, col(t.accent), 0);
+            lv_obj_set_style_text_color(label_about_ota_btn_, col(t.accent_fg), 0);
+        } else if (!sd_ok && cs.ota_stage == watch_cloud::OtaStage::Available && !is_ready) {
             lv_obj_set_style_text_color(label_about_ota_, col(t.warn), 0);
             lv_label_set_text(label_about_ota_,
                               ("发现新版本 v" + cs.latest_version + "\n请插入 SD 卡或使用网页刷机").c_str());
             lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
             lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
             lv_label_set_text(label_about_ota_btn_, "检测 SD 卡");
-        } else if (is_ready) {
+        } else if (is_ready && !is_downloading) {
             lv_obj_set_style_text_color(label_about_ota_, col(t.success), 0);
             lv_label_set_text(label_about_ota_, "新固件已下载校验通过\n点击立即重启安装 (保留配置)");
             lv_obj_set_style_bg_color(btn_about_ota_, col(t.success), 0);
@@ -1558,7 +1578,8 @@ void ScreenSettings::refresh_cloud_and_about()
             lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
             char ptxt[24];
             snprintf(ptxt, sizeof(ptxt), "下载中 %d%%", cs.ota_progress);
-            lv_label_set_text(label_about_ota_btn_, ptxt);
+            lv_label_set_text(label_about_ota_btn_,
+                cs.ota_stage == watch_cloud::OtaStage::Verifying ? "正在校验" : ptxt);
         } else if (cs.ota_stage == watch_cloud::OtaStage::Checking) {
             lv_obj_set_style_text_color(label_about_ota_, col(t.text_sub), 0);
             lv_label_set_text(label_about_ota_, "正在连接云端检测新版本…");

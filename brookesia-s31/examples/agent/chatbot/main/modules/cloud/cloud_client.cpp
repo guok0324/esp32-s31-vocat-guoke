@@ -23,6 +23,7 @@
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_app_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -76,6 +77,17 @@ CloudSnapshot s_snap;
 std::string s_ota_url;
 std::string s_ota_sha256;
 size_t s_ota_size = 0;
+struct OtaJobArgs {
+    std::string version;
+    std::string url;
+    std::string sha256;
+    size_t size = 0;
+    bool auto_reboot = false;
+};
+OtaJobArgs s_requested_ota;
+int64_t s_requested_ota_expires_us = 0;
+std::atomic<int64_t> s_ota_completed_us{0};
+std::atomic<bool> s_ota_installing{false};
 
 std::deque<std::string> s_tx_queue;
 std::atomic<bool> s_running{false};
@@ -303,8 +315,20 @@ void cleanup_stale_ota_files()
             const bool matching_digest = read == 64 && fgets(line, sizeof(line), flag) &&
                                          std::string(line) == "sha256=" + std::string(digest) + "\n";
             fclose(flag);
-            if (correct_version && matching_digest) {
+            esp_app_desc_t staged_app{};
+            FILE *package = fopen(kOtaBinPath, "rb");
+            const bool matching_build = package &&
+                fseek(package, sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t), SEEK_SET) == 0 &&
+                fread(&staged_app, sizeof(staged_app), 1, package) == 1 &&
+                staged_app.magic_word == ESP_APP_DESC_MAGIC_WORD &&
+                std::memcmp(staged_app.app_elf_sha256, esp_app_get_description()->app_elf_sha256,
+                            sizeof(staged_app.app_elf_sha256)) == 0;
+            if (package) fclose(package);
+            if (correct_version && matching_digest && matching_build) {
                 s_ota_boot_confirmed.store(true);
+                s_ota_completed_us.store(esp_timer_get_time());
+                watch_alarm::AlarmManager::get_instance().push_notification("升级成功",
+                    "VoCat OS v" + watch_config::firmware_version(), "系统更新");
                 remove(kOtaFlagPath);
                 remove(kOtaAppliedPath);
             }
@@ -476,9 +500,11 @@ void hide_bind_overlay_on_ui()
     }
 }
 
-void show_ota_ready_modal(const std::string &ver, size_t bytes)
+void show_ota_ready_modal(const std::string &ver, size_t bytes, bool request = false)
 {
-    Display::get_instance().send_display_task([ver, bytes]() {
+    Display::get_instance().send_display_task([ver, bytes, request]() {
+        if (watch_intercom::foreground_call() ||
+            (request && CloudClient::get_instance().snapshot().ota_requested_version != ver)) return;
         hide_guide_overlay_on_ui();
         hide_ota_ready_overlay_on_ui();
         if (s_bind_overlay) return; /* Do not clobber active bind modal */
@@ -514,12 +540,14 @@ void show_ota_ready_modal(const std::string &ver, size_t bytes)
         lv_obj_t *pl = lv_label_create(pill);
         lv_obj_set_style_text_font(pl, &font_ui_14, 0);
         lv_obj_set_style_text_color(pl, lv_color_hex(0x041A0C), 0);
-        lv_label_set_text(pl, "系统更新就绪");
+        lv_label_set_text(pl, request ? "系统更新请求" : "系统更新就绪");
         lv_obj_center(pl);
 
         lv_obj_t *ver_lbl = lv_label_create(s_ota_ready_overlay);
         lv_obj_set_style_text_font(ver_lbl, &font_ui_20, 0);
         lv_obj_set_style_text_color(ver_lbl, lv_color_hex(t.text), 0);
+        lv_obj_set_width(ver_lbl, 238);
+        lv_obj_set_style_text_align(ver_lbl, LV_TEXT_ALIGN_CENTER, 0);
         std::string vtxt = "VoCat OS v" + ver;
         lv_label_set_text(ver_lbl, vtxt.c_str());
         lv_obj_align(ver_lbl, LV_ALIGN_TOP_MID, 0, 74);
@@ -537,13 +565,18 @@ void show_ota_ready_modal(const std::string &ver, size_t bytes)
         lv_obj_set_style_text_align(desc, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(desc, &font_ui_14, 0);
         lv_obj_set_style_text_color(desc, lv_color_hex(t.text_sub), 0);
-        char dbuf[128];
-        snprintf(dbuf, sizeof(dbuf), "新固件已下载 (%.1f MB)\nSHA-256 校验通过\n是否立即重启安装?",
-                 static_cast<double>(bytes) / 1048576.0);
+        char dbuf[196];
+        if (request) {
+            snprintf(dbuf, sizeof(dbuf), "当前 v%s\n下载 %.1f MB 到 SD 卡\n安装前会再次确认",
+                     watch_config::firmware_version().c_str(), static_cast<double>(bytes) / 1048576.0);
+        } else {
+            snprintf(dbuf, sizeof(dbuf), "已下载并校验 %.1f MB\n重启后将熄屏安装\n请保持供电",
+                     static_cast<double>(bytes) / 1048576.0);
+        }
         lv_label_set_text(desc, dbuf);
         lv_obj_center(desc);
 
-        auto make_btn = [&](int x, const char *label, uint32_t bg, uint32_t fg, bool install_now) {
+        auto make_btn = [&](int x, const char *label, uint32_t bg, uint32_t fg, int action) {
             lv_obj_t *b = lv_obj_create(s_ota_ready_overlay);
             lv_obj_remove_style_all(b);
             lv_obj_set_size(b, 114, 52);
@@ -560,15 +593,17 @@ void show_ota_ready_modal(const std::string &ver, size_t bytes)
             lv_label_set_text(l, label);
             lv_obj_center(l);
             lv_obj_add_event_cb(b, [](lv_event_t *e) {
-                const bool go = (lv_event_get_user_data(e) != nullptr);
+                const auto action = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
                 hide_ota_ready_overlay_on_ui();
-                if (go) {
+                if (action == 1) {
                     CloudClient::get_instance().confirm_and_install_ota();
+                } else if (action == 2) {
+                    CloudClient::get_instance().confirm_requested_ota();
                 }
-            }, LV_EVENT_CLICKED, install_now ? reinterpret_cast<void *>(1) : nullptr);
+            }, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(action)));
         };
-        make_btn(58, "稍后", t.surface, t.text, false);
-        make_btn(188, "立即重启", t.success, 0x041A0C, true);
+        make_btn(58, "稍后", t.surface, t.text, 0);
+        make_btn(188, request ? "开始下载" : "重启安装", t.success, 0x041A0C, request ? 2 : 1);
     });
 }
 
@@ -832,6 +867,7 @@ bool ensure_sd_ready_for_ota()
 }
 
 void report_ota_progress(const char *stage, int pct, const std::string &msg, OtaStage st_enum);
+void emit_ota_progress(const char *stage, int pct, const std::string &msg);
 
 void send_rpc_reply(const std::string &req_id, bool ok, cJSON *data, const std::string &err = "",
                     const char *code = nullptr)
@@ -1032,22 +1068,33 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         }
         std::string ver, url, sha;
         size_t sz = 0;
-        bool auto_reboot = false;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "version"); cJSON_IsString(j) && j->valuestring) ver = j->valuestring;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "url"); cJSON_IsString(j) && j->valuestring) url = j->valuestring;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "sha256"); cJSON_IsString(j) && j->valuestring) sha = j->valuestring;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "size"); cJSON_IsNumber(j) && j->valuedouble > 0) sz = static_cast<size_t>(j->valuedouble);
-        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "auto_reboot"); cJSON_IsBool(j)) auto_reboot = cJSON_IsTrue(j);
-        const auto result = CloudClient::get_instance().start_ota_async(ver, url, sha, sz, auto_reboot);
-        if (result != OtaStartResult::Accepted) {
-            const bool busy = result == OtaStartResult::Busy;
-            send_rpc_reply(req_id, false, nullptr, busy ? "OTA task already active" : "OTA download could not start",
-                           busy ? "ota_busy" : "ota_failed");
+        if (ver.empty() || !url.starts_with("https://") || sha.size() != 64 || !sz) {
+            send_rpc_reply(req_id, false, nullptr, "升级包信息无效", "ota_failed");
             return;
         }
+        if (s_ota_installing.load() || s_ota_busy.load()) {
+            send_rpc_reply(req_id, false, nullptr, "系统更新正在处理，请稍后重试", "ota_busy");
+            return;
+        }
+        bool already_requested = false;
+        {
+            std::lock_guard<std::mutex> lock(s_mu);
+            already_requested = esp_timer_get_time() < s_requested_ota_expires_us &&
+                                s_requested_ota.version == ver && s_requested_ota.sha256 == sha;
+            s_requested_ota = {ver, url, sha, sz, false};
+            const cJSON *ttl = cJSON_GetObjectItemCaseSensitive(params, "download_ttl");
+            const int seconds = cJSON_IsNumber(ttl) ? std::clamp(ttl->valueint, 1, 3600) : 3600;
+            s_requested_ota_expires_us = esp_timer_get_time() + seconds * 1000000LL;
+        }
         cJSON *ack = cJSON_CreateObject();
-        cJSON_AddStringToObject(ack, "state", "accepted");
+        cJSON_AddStringToObject(ack, "state", "awaiting_confirmation");
         send_rpc_reply(req_id, true, ack);
+        emit_ota_progress("awaiting_confirmation", 0, "等待手表确认下载 v" + ver);
+        if (!already_requested) show_ota_ready_modal(ver, sz, true);
         return;
     }
 
@@ -1518,6 +1565,11 @@ void report_ota_progress(const char *stage, int pct, const std::string &msg, Ota
         s_snap.ota_progress = pct;
         s_snap.ota_status = msg;
     }
+    emit_ota_progress(stage, pct, msg);
+}
+
+void emit_ota_progress(const char *stage, int pct, const std::string &msg)
+{
     cJSON *ev = cJSON_CreateObject();
     cJSON_AddStringToObject(ev, "type", "ota_progress");
     cJSON_AddStringToObject(ev, "stage", stage);
@@ -1626,14 +1678,6 @@ void ota_check_worker(void *download)
     vTaskDeleteWithCaps(nullptr);
 }
 
-struct OtaJobArgs {
-    std::string version;
-    std::string url;
-    std::string sha256;
-    size_t size = 0;
-    bool auto_reboot = false;
-};
-
 void download_ota(void *arg)
 {
     auto *job = static_cast<OtaJobArgs *>(arg);
@@ -1719,7 +1763,7 @@ void download_ota(void *arg)
                         total_written += static_cast<size_t>(n);
 
                         if (target_len > 0) {
-                            const int pct = std::clamp(static_cast<int>((total_written * 94ULL) / target_len), 1, 94);
+                            const int pct = std::min(100, static_cast<int>((total_written * 100ULL) / target_len));
                             if (pct >= last_pct + 2 || pct == 94) {
                                 last_pct = pct;
                                 {
@@ -1768,7 +1812,7 @@ void download_ota(void *arg)
         return;
     }
 
-    report_ota_progress("verifying", 96, "正在校验 SHA-256…", OtaStage::Verifying);
+    report_ota_progress("verifying", 100, "下载完成 · 正在校验", OtaStage::Verifying);
 
     std::string exp_lower = expected_sha;
     std::transform(exp_lower.begin(), exp_lower.end(), exp_lower.begin(), [](unsigned char c) { return std::tolower(c); });
@@ -2170,7 +2214,10 @@ void handle_server_json(const std::string &raw)
                 enqueue_tx(json_to_string_free(event));
             };
             const auto snap = CloudClient::get_instance().snapshot();
-            if (s_pending_unbind.load() >= 0 || s_ota_busy.load() || snap.ota_ready_to_install) decline(token, "watch_busy");
+            if (s_pending_unbind.load() >= 0) decline(token, "watch_busy");
+            else if (s_ota_installing.load() ||
+                     (s_ota_busy.load() && (snap.ota_stage == OtaStage::Downloading ||
+                                            snap.ota_stage == OtaStage::Verifying))) decline(token, "watch_ota_active");
             else watch_intercom::invite(token, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, "video")),
                                         cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, "monitor")), decline);
         }
@@ -2182,6 +2229,8 @@ void handle_server_json(const std::string &raw)
         {
             std::lock_guard<std::mutex> lock(s_mu);
             s_snap.bound = false;
+            s_requested_ota = {};
+            s_requested_ota_expires_us = 0;
             s_snap.owner.clear();
         }
         watch_alarm::AlarmManager::get_instance().push_notification("云端已解绑", "此手表已解除云端账号绑定", "云端");
@@ -2510,6 +2559,15 @@ CloudSnapshot CloudClient::snapshot() const
     result.xiaozhi_ttl = ttl > 0 ? static_cast<int>(ttl) : 0;
     result.ota_notice = result.ota_stage == OtaStage::Available &&
         ignored != result.ota_channel + "/" + result.latest_version;
+    const auto now = esp_timer_get_time();
+    if (s_snap.bound && !result.unbind_pending && now < s_requested_ota_expires_us) {
+        result.ota_requested_version = s_requested_ota.version;
+    }
+    const auto completed = s_ota_completed_us.load();
+    if (completed > 0 && now - completed < 60 * 1000000LL &&
+        !s_ota_busy.load() && result.ota_requested_version.empty() && !result.ota_ready_to_install) {
+        result.ota_stage = OtaStage::Installed;
+    }
     return result;
 }
 
@@ -2519,6 +2577,45 @@ void CloudClient::ignore_ota_notice()
     watch_config::update_and_save([&](watch_config::Config &cfg) {
         cfg.ignored_ota_release = current.ota_channel + "/" + current.latest_version;
     });
+}
+
+void CloudClient::show_requested_ota()
+{
+    std::string version;
+    size_t size = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (s_snap.bound && s_pending_unbind.load() < 0 && esp_timer_get_time() < s_requested_ota_expires_us) {
+            version = s_requested_ota.version;
+            size = s_requested_ota.size;
+        }
+    }
+    if (!version.empty()) show_ota_ready_modal(version, size, true);
+}
+
+void CloudClient::confirm_requested_ota()
+{
+    OtaJobArgs request;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (s_snap.bound && s_pending_unbind.load() < 0 && esp_timer_get_time() < s_requested_ota_expires_us) {
+            request = s_requested_ota;
+        }
+    }
+    if (request.version.empty()) {
+        emit_ota_progress("error", 0, "升级请求已过期，请在网页重新发送");
+        return;
+    }
+    const auto result = start_ota_async(request.version, request.url, request.sha256, request.size);
+    if (result == OtaStartResult::Accepted) {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (s_requested_ota.url == request.url) {
+            s_requested_ota = {};
+            s_requested_ota_expires_us = 0;
+        }
+    } else if (result == OtaStartResult::Busy) {
+        emit_ota_progress("awaiting_confirmation", 0, "请在通话或系统任务结束后开始下载");
+    }
 }
 
 namespace {
@@ -2623,11 +2720,11 @@ void CloudClient::request_local_unbind(int32_t expected_generation)
 
 void CloudClient::check_ota_async(bool download)
 {
-    if (watch_intercom::busy()) return;
+    if (watch_intercom::busy() || s_ota_installing.load()) return;
     if (s_ota_busy.exchange(true)) return;
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        if (s_snap.ota_ready_to_install) {
+        if (s_snap.ota_ready_to_install || esp_timer_get_time() < s_requested_ota_expires_us) {
             s_ota_busy.store(false);
             return;
         }
@@ -2648,7 +2745,7 @@ OtaStartResult CloudClient::start_ota_async(const std::string &version, const st
                                   const std::string &sha256, size_t expected_size,
                                   bool auto_reboot)
 {
-    if (watch_intercom::busy()) return OtaStartResult::Busy;
+    if (watch_intercom::busy() || s_ota_installing.load()) return OtaStartResult::Busy;
     if (!ensure_sd_ready_for_ota()) {
         report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录", OtaStage::Error);
         return OtaStartResult::Failed;
@@ -2670,6 +2767,7 @@ OtaStartResult CloudClient::start_ota_async(const std::string &version, const st
         s_ota_busy.store(false);
         return OtaStartResult::Failed;
     }
+    report_ota_progress("downloading", 0, "正在连接固件服务器…", OtaStage::Downloading);
     if (xTaskCreatePinnedToCoreWithCaps(ota_download_worker, "ota_dl", 10 * 1024, job, 4, nullptr, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
         delete job;
         report_ota_progress("error", 0, "启动下载任务失败", OtaStage::Error);
@@ -2681,7 +2779,7 @@ OtaStartResult CloudClient::start_ota_async(const std::string &version, const st
 
 bool CloudClient::confirm_and_install_ota()
 {
-    if (watch_intercom::busy()) return false;
+    if (watch_intercom::busy() || s_ota_busy.load() || s_ota_installing.exchange(true)) return false;
     const esp_partition_t *loader = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
     const esp_partition_t *running = esp_ota_get_running_partition();
@@ -2689,6 +2787,7 @@ bool CloudClient::confirm_and_install_ota()
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
     if (!loader || !ota0 || !running || running->address != ota0->address) {
         report_ota_progress("error", 0, "请先USB刷新完整出厂包启用无线升级", OtaStage::Error);
+        s_ota_installing.store(false);
         return false;
     }
     struct stat st{};
@@ -2698,9 +2797,10 @@ bool CloudClient::confirm_and_install_ota()
             s_snap.ota_ready_to_install = false;
         }
         report_ota_progress("error", 0, "升级包不存在 · 请重新下载", OtaStage::Error);
+        s_ota_installing.store(false);
         return false;
     }
-    report_ota_progress("rebooting", 100, "正在重启进入恢复模式安装…", OtaStage::ReadyReboot);
+    report_ota_progress("rebooting", 100, "即将重启安装 · 请保持供电", OtaStage::Installing);
     auto worker = [](void *arg) {
         const auto *ldr = static_cast<const esp_partition_t *>(arg);
         const bool ok = watch_config::run_on_internal_stack([ldr]() -> bool {
@@ -2711,12 +2811,18 @@ bool CloudClient::confirm_and_install_ota()
             esp_restart();
         } else {
             report_ota_progress("error", 0, "切换恢复升级分区失败", OtaStage::Error);
+            s_ota_installing.store(false);
         }
         vTaskDeleteWithCaps(nullptr);
     };
-    return xTaskCreatePinnedToCoreWithCaps(
+    const bool started = xTaskCreatePinnedToCoreWithCaps(
                worker, "ota_inst", 6 * 1024, const_cast<esp_partition_t *>(loader),
                5, nullptr, 0, MALLOC_CAP_SPIRAM) == pdPASS;
+    if (!started) {
+        s_ota_installing.store(false);
+        report_ota_progress("error", 0, "无法启动安装，请稍后重试", OtaStage::Error);
+    }
+    return started;
 }
 
 } // namespace watch_cloud

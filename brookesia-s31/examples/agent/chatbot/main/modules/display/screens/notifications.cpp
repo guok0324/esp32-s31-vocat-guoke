@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include <string_view>
+
 #include "brookesia/service_helper.hpp"
 #include "modules/alarm/alarm_manager.hpp"
 #include "modules/display/display.hpp"
@@ -487,6 +489,8 @@ void ScreenNotifications::apply_theme_styles()
 void ScreenNotifications::destroy_ui()
 {
     age_labels_.clear();
+    announcement_titles_.clear();
+    announcement_detail_ = nullptr;
     music_eq_.destroy();
     if (root_) {
         lv_obj_delete(root_);
@@ -497,6 +501,84 @@ void ScreenNotifications::destroy_ui()
     music_card_ = music_disc_ = music_disc_ico_ = music_title_ = music_sub_ = nullptr;
     music_seek_ = music_cur_lbl_ = music_dur_lbl_ = nullptr;
     music_prev_btn_ = music_play_btn_ = music_next_btn_ = music_play_lbl_ = dynamic_box_ = countdown_label_ = nullptr;
+}
+
+void ScreenNotifications::close_announcement()
+{
+    if (announcement_detail_) {
+        lv_obj_delete(announcement_detail_);
+        announcement_detail_ = nullptr;
+    }
+}
+
+void ScreenNotifications::show_announcement(uint32_t id)
+{
+    if (announcement_detail_) return;
+    const auto notices = watch_alarm::AlarmManager::get_instance().list_notifications();
+    const auto it = std::find_if(notices.begin(), notices.end(), [id](const auto &n) { return n.id == id; });
+    if (it == notices.end()) return;
+
+    const auto &t = watch_ui::theme();
+    announcement_detail_ = lv_obj_create(root_);
+    auto *detail = announcement_detail_;
+    lv_obj_remove_style_all(detail);
+    lv_obj_set_size(detail, 360, 360);
+    watch_ui::apply_screen_bg(detail);
+    lv_obj_add_flag(detail, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(detail, LV_OBJ_FLAG_SCROLLABLE);
+
+    auto *back = watch_ui::create_solid_pill(detail, "返回公告", t.surface_hi, t.text, 120, 38);
+    lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 42);
+    lv_obj_add_event_cb(back, [](lv_event_t *e) {
+        static_cast<ScreenNotifications *>(lv_event_get_user_data(e))->close_announcement();
+    }, LV_EVENT_SHORT_CLICKED, this);
+
+    auto *scroll = lv_obj_create(detail);
+    lv_obj_remove_style_all(scroll);
+    lv_obj_set_size(scroll, 226, 212);
+    lv_obj_align(scroll, LV_ALIGN_TOP_MID, 0, 90);
+    lv_obj_set_flex_flow(scroll, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(scroll, 12, 0);
+    lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(scroll, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_add_flag(scroll, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(scroll, [](lv_event_t *e) {
+        auto *indev = lv_indev_active();
+        if (indev && lv_indev_get_gesture_dir(indev) == LV_DIR_RIGHT) {
+            static_cast<ScreenNotifications *>(lv_event_get_user_data(e))->close_announcement();
+        }
+    }, LV_EVENT_GESTURE, this);
+
+    auto *title = lv_label_create(scroll);
+    lv_obj_set_width(title, 218);
+    lv_obj_set_style_text_font(title, &font_ui_20, 0);
+    lv_obj_set_style_text_color(title, watch_ui::lv_col(t.accent), 0);
+    lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(title, watch_ui::sanitize_text(it->title.substr(std::string_view("公告：").size()), &font_ui_20).c_str());
+
+    auto *body = lv_label_create(scroll);
+    lv_obj_set_width(body, 218);
+    lv_obj_set_style_text_font(body, &font_ui_20, 0);
+    lv_obj_set_style_text_color(body, watch_ui::lv_col(t.text), 0);
+    lv_obj_set_style_text_line_space(body, 5, 0);
+    lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(body, watch_ui::sanitize_text(it->body, &font_ui_20).c_str());
+    refresh_announcement_titles();
+}
+
+void ScreenNotifications::refresh_announcement_titles()
+{
+    if (!list_ || announcement_titles_.empty()) return;
+    const bool stationary = !announcement_detail_ && !notice_swiping_ && !lv_obj_is_scrolling(list_);
+    lv_area_t view;
+    lv_obj_get_content_coords(list_, &view);
+    for (auto *title : announcement_titles_) {
+        lv_area_t area;
+        lv_obj_get_coords(title, &area);
+        const bool visible = stationary && area.y1 >= view.y1 && area.y2 <= view.y2;
+        const auto mode = visible ? LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_CLIP;
+        if (lv_label_get_long_mode(title) != mode) lv_label_set_long_mode(title, mode);
+    }
 }
 
 void ScreenNotifications::update_music_progress_ui(uint32_t elapsed_ms, uint32_t duration_ms)
@@ -612,6 +694,7 @@ void ScreenNotifications::dismiss_swipe_notice(lv_obj_t *row)
 void ScreenNotifications::refresh_content()
 {
     if (!panel_) return;
+    if (announcement_detail_) return;
     const auto &t = watch_ui::theme();
 
     /* 1. Music Live Control Card (persists 10 minutes after pause!) */
@@ -725,10 +808,11 @@ void ScreenNotifications::refresh_content()
     const bool viewing = watch_cloud::CloudClient::get_instance().viewing();
     h = fnv_mix(h, xiaozhi_pending ? 1u : 0u);
     h = fnv_mix(h, cloud.ota_notice ? 1u : 0u);
+    for (unsigned char c : cloud.ota_requested_version) h = fnv_mix(h, c);
     for (unsigned char c : cloud.xiaozhi_code) h = fnv_mix(h, c);
     if (cloud.ota_notice) for (unsigned char c : cloud.latest_version) h = fnv_mix(h, c);
     h = fnv_mix(h, viewing ? (watch_intercom::monitor_talking() ? 3u : watch_intercom::monitor_mic_on() ? 2u : 1u) : 0u);
-    const bool has_any = viewing || xiaozhi_pending || cloud.ota_notice || show_music ||
+    const bool has_any = viewing || xiaozhi_pending || cloud.ota_notice || !cloud.ota_requested_version.empty() || show_music ||
         !upcoming.empty() || show_timer || !alerts.empty() || notice_dismissing_;
     if (top_pill_lbl_) {
         char hbuf[32];
@@ -755,7 +839,15 @@ void ScreenNotifications::refresh_content()
         last_dynamic_hash_ = h;
         countdown_label_ = nullptr;
         age_labels_.clear();
+        announcement_titles_.clear();
         lv_obj_clean(dynamic_box_);
+        if (!cloud.ota_requested_version.empty()) {
+            const auto message = "确认下载 v" + cloud.ota_requested_version;
+            auto *open = watch_ui::create_solid_pill(dynamic_box_, message.c_str(), t.accent, t.accent_fg, 224, 48);
+            lv_obj_add_event_cb(open, [](lv_event_t *) {
+                watch_cloud::CloudClient::get_instance().show_requested_ota();
+            }, LV_EVENT_SHORT_CLICKED, nullptr);
+        }
         if (xiaozhi_pending) {
             const auto &theme = watch_ui::theme();
             const auto message = cloud.xiaozhi_code.empty() ? std::string("小智待绑定") :
@@ -791,6 +883,48 @@ void ScreenNotifications::refresh_content()
         /* 1. Pushed Cloud Alerts FIRST — newest alert renders as a flagship spotlight card! */
         for (size_t idx = 0; idx < alerts.size(); ++idx) {
             const auto &n = alerts[idx];
+            if (n.source == "云端公告" && n.title.starts_with("公告：")) {
+                auto *card = create_swipe_notice(n.id);
+                lv_obj_remove_style_all(card);
+                watch_ui::apply_theme_card(card, idx == 0, 20);
+                lv_obj_set_size(card, 224, LV_SIZE_CONTENT);
+                lv_obj_set_style_pad_hor(card, 14, 0);
+                lv_obj_set_style_pad_ver(card, 12, 0);
+                lv_obj_set_style_pad_row(card, 5, 0);
+                lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+                lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
+                lv_obj_add_event_cb(card, [](lv_event_t *e) {
+                    if (!Display::get_instance().is_click_allowed()) return;
+                    auto *card = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+                    auto *row = lv_obj_get_parent(card);
+                    if (lv_obj_get_scroll_x(row) > 0) return;
+                    const auto id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(row)));
+                    static_cast<ScreenNotifications *>(lv_event_get_user_data(e))->show_announcement(id);
+                }, LV_EVENT_SHORT_CLICKED, this);
+
+                auto *title = lv_label_create(card);
+                lv_obj_set_width(title, 196);
+                lv_obj_set_style_text_font(title, &font_ui_20, 0);
+                lv_obj_set_style_text_color(title, watch_ui::lv_col(t.text), 0);
+                lv_label_set_long_mode(title, LV_LABEL_LONG_CLIP);
+                lv_label_set_text(title, watch_ui::sanitize_text(n.title, &font_ui_20).c_str());
+                announcement_titles_.push_back(title);
+
+                auto *summary = lv_label_create(card);
+                lv_obj_set_size(summary, 196, font_ui_14.line_height * 2);
+                lv_obj_set_style_text_font(summary, &font_ui_14, 0);
+                lv_obj_set_style_text_color(summary, watch_ui::lv_col(t.text_sub), 0);
+                lv_label_set_long_mode(summary, LV_LABEL_LONG_DOT);
+                lv_label_set_text(summary, watch_ui::sanitize_text(n.body, &font_ui_14).c_str());
+
+                auto *more = lv_label_create(card);
+                lv_obj_set_style_text_font(more, &font_ui_14, 0);
+                lv_obj_set_style_text_color(more, watch_ui::lv_col(t.accent), 0);
+                lv_label_set_text(more, "查看详情");
+                continue;
+            }
             char age_buf[24];
             fmt_rel_age(age_buf, sizeof(age_buf), n.created_us);
             std::string src_txt = watch_ui::sanitize_text(n.source.empty() ? "云端提醒" : n.source, &font_ui_14);
@@ -1089,6 +1223,7 @@ bool ScreenNotifications::on_enter(const std::string &from_state, const std::str
             auto *self = static_cast<ScreenNotifications *>(lv_timer_get_user_data(t));
             if (self && self->is_active_.load(std::memory_order_acquire)) {
                 self->refresh_content();
+                self->refresh_announcement_titles();
             }
         }, 1000, this);
     }
@@ -1098,6 +1233,7 @@ bool ScreenNotifications::on_enter(const std::string &from_state, const std::str
 bool ScreenNotifications::on_exit(const std::string &to_state, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
+    close_announcement();
     music_eq_.stop();
     if (notice_dismissing_) lv_anim_delete(notice_dismissing_, nullptr);
     notice_dismissing_ = nullptr;

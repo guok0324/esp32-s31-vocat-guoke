@@ -19,6 +19,8 @@ enum class OtaStage {
     Downloading,
     Verifying,
     ReadyReboot,
+    Installing,
+    Installed,
     Error,
 };
 
@@ -41,6 +43,7 @@ struct CloudSnapshot {
     bool ota_has_update = false;
     bool ota_ready_to_install = false;
     bool ota_notice = false;
+    std::string ota_requested_version;
     std::string xiaozhi_state = "unknown";
     std::string xiaozhi_code;
     int xiaozhi_ttl = 0;
@@ -74,6 +77,8 @@ public:
     /** Check latest firmware on https://vocat.yqreal.top/api/ota/latest asynchronously. */
     void check_ota_async(bool download = false);
     void ignore_ota_notice();
+    void show_requested_ota();
+    void confirm_requested_ota();
     void set_xiaozhi_binding(const std::string &code, bool activated);
     void clear_xiaozhi_binding();
     void refresh_xiaozhi_binding(bool immediate = false);

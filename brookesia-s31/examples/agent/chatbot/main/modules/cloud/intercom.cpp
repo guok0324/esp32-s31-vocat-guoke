@@ -43,6 +43,12 @@ extern lv_font_t font_ui_28;
 extern lv_font_t font_icons_28;
 extern lv_font_t font_ui_20;
 
+#ifdef VOCAT_INTERCOM_WEBSOCKET_PSRAM
+extern "C" {
+TaskHandle_t vocat_intercom_websocket_task = nullptr;
+}
+#endif
+
 namespace watch_intercom {
 namespace {
 
@@ -73,6 +79,7 @@ std::atomic_bool mic_permitted{false};
 std::atomic_bool overlay_active{false};
 std::mutex token_mutex;
 std::string current_token;
+TaskHandle_t call_worker = nullptr;
 lv_obj_t *overlay = nullptr;
 lv_obj_t *status_label = nullptr;
 lv_obj_t *accept_btn = nullptr;
@@ -401,7 +408,7 @@ void video_worker(void *arg)
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     call.video_done.store(true);
-    vTaskDeleteWithCaps(nullptr);
+    vTaskSuspend(nullptr);
 }
 
 void playback_worker(void *arg)
@@ -447,7 +454,7 @@ void playback_worker(void *arg)
     ESP_LOGI(kTag, "Downlink end received=%u written=%u muted=%u", call.received_audio.load(), written, muted);
     heap_caps_free(out);
     call.playback_done.store(true);
-    vTaskDeleteWithCaps(nullptr);
+    vTaskSuspend(nullptr);
 }
 
 struct VoiceCapture {
@@ -501,11 +508,11 @@ struct VoiceCapture {
     }
 };
 
-void run_media(Call &call)
+const char *run_media(Call &call)
 {
     auto &music = media::MusicSession::get_instance();
     auto player = hal::acquire_first_interface<hal::audio::CodecPlayerIface>();
-    if (!player || !player->open({32, 2, 48000})) return;
+    if (!player) return "watch_audio_unavailable";
     auto initial_music = music.snapshot(true);
     const bool was_playing = initial_music.state == media::PlayStatus::Playing ||
                              initial_music.state == media::PlayStatus::Buffering;
@@ -535,12 +542,18 @@ void run_media(Call &call)
         return result && *result;
     };
     if (audio_ready && !monitor) audio_ready = suspend_agent();
+    const bool player_open = audio_ready && player->open({32, 2, 48000});
+    const char *failure = player_open ? "watch_media_connect" : "watch_audio_unavailable";
     bool recorder_ready = !monitor && audio_ready;
     bool speaking_before = false;
-    if (phase.load() != Phase::Ending && audio_ready && !watch_alarm::AlarmManager::get_instance().is_ringing()) {
+    if (phase.load() != Phase::Ending && player_open && !watch_alarm::AlarmManager::get_instance().is_ringing()) {
+        TaskHandle_t playback_task = nullptr;
+        TaskHandle_t video_task = nullptr;
         call.incoming = xQueueCreateWithCaps(3, sizeof(Frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        bool playback_started = call.incoming && xTaskCreatePinnedToCoreWithCaps(playback_worker, "call_out", 5120, &call, 6, nullptr, 0, MALLOC_CAP_SPIRAM) == pdPASS;
-        bool video_started = call.video && xTaskCreatePinnedToCoreWithCaps(video_worker, "call_video", 6144, &call, 4, nullptr, 1, MALLOC_CAP_SPIRAM) == pdPASS;
+        const bool playback_started = call.incoming && xTaskCreatePinnedToCoreWithCaps(
+            playback_worker, "call_out", 5120, &call, 6, &playback_task, 0, MALLOC_CAP_SPIRAM) == pdPASS;
+        const bool video_started = call.video && xTaskCreatePinnedToCoreWithCaps(
+            video_worker, "call_video", 6144, &call, 4, &video_task, 1, MALLOC_CAP_SPIRAM) == pdPASS;
         std::string path = "/ws/intercom/device/" + watch_config::permanent_device_id();
         esp_websocket_client_config_t config{};
         config.host = watch_cloud::kCloudHost;
@@ -550,13 +563,16 @@ void run_media(Call &call)
         config.crt_bundle_attach = esp_crt_bundle_attach;
         config.disable_auto_reconnect = true;
         config.network_timeout_ms = 2000;
+        config.task_name = "vocat_call_ws";
         config.task_stack = 5 * 1024;
         config.task_prio = 6;
         config.buffer_size = 1024;
         auto socket = playback_started && (!call.video || video_started) ? esp_websocket_client_init(&config) : nullptr;
+        if (!socket) failure = "watch_media_memory";
         if (socket) {
             esp_websocket_register_events(socket, WEBSOCKET_EVENT_ANY, websocket_event, &call);
-            if (esp_websocket_client_start(socket) == ESP_OK) {
+            const auto socket_status = esp_websocket_client_start(socket);
+            if (socket_status == ESP_OK) {
                 const auto deadline = esp_timer_get_time() + kConnectUs;
                 while (!call.link_open && phase.load() == Phase::Connecting && esp_timer_get_time() < deadline) {
                     vTaskDelay(pdMS_TO_TICKS(20));
@@ -621,11 +637,24 @@ void run_media(Call &call)
                 }
                 if (esp_websocket_client_is_connected(socket)) send_text(socket, R"({"type":"end"})");
                 esp_websocket_client_stop(socket);
+            } else {
+                ESP_LOGW(kTag, "WebSocket start failed (%s), internal free=%u largest=%u",
+                    esp_err_to_name(socket_status),
+                    static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                    static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
             }
             esp_websocket_client_destroy(socket);
+#ifdef VOCAT_INTERCOM_WEBSOCKET_PSRAM
+            if (vocat_intercom_websocket_task) {
+                vTaskDeleteWithCaps(vocat_intercom_websocket_task);
+                vocat_intercom_websocket_task = nullptr;
+            }
+#endif
         }
         call.worker_stop.store(true);
         while ((playback_started && !call.playback_done.load()) || (video_started && !call.video_done.load())) vTaskDelay(1);
+        if (playback_task) vTaskDeleteWithCaps(playback_task);
+        if (video_task) vTaskDeleteWithCaps(video_task);
         if (call.incoming) vQueueDeleteWithCaps(call.incoming);
     }
 
@@ -633,9 +662,17 @@ void run_media(Call &call)
     mic_permitted.store(false);
     if (monitor) restore_monitor_music();
     const auto after = music.snapshot(true);
-    player->set_playback_silenced(after.state == media::PlayStatus::Paused);
-    player->close();
-    if (resume_agent) Agent::call_function_sync(Agent::FunctionId::Resume);
+    if (player_open) {
+        player->set_playback_silenced(after.state == media::PlayStatus::Paused);
+        player->close();
+    }
+    if (resume_agent) {
+        for (int attempt = 0; attempt < 3 && Agent::is_running(); ++attempt) {
+            if (Agent::call_function_sync(Agent::FunctionId::Resume)) break;
+            ESP_LOGW(kTag, "XiaoZhi audio restore failed (attempt %d)", attempt + 1);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
     const std::string intended_url = initial_music.play_url.empty() ? initial_music.url : initial_music.play_url;
     const std::string current_url = after.play_url.empty() ? after.url : after.play_url;
     if ((call.mode == Mode::Monitor || !call.was_connected.load()) && paused && after.state == media::PlayStatus::Paused &&
@@ -645,12 +682,22 @@ void run_media(Call &call)
              (initial_music.source != media::MusicSource::Bluetooth && !intended_url.empty() && current_url == intended_url))) {
         music.control("resume");
     }
+    return failure;
 }
 
-void call_task(void *arg)
+Call *pending_call = nullptr;
+
+void call_task(void *)
 {
-    {
-        std::unique_ptr<Call> call(static_cast<Call *>(arg));
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        std::unique_ptr<Call> call;
+        {
+            std::lock_guard lock(token_mutex);
+            call.reset(pending_call);
+            pending_call = nullptr;
+        }
+        if (!call) continue;
         const auto deadline = esp_timer_get_time() + kRingUs;
         while (phase.load() == Phase::Ringing && esp_timer_get_time() < deadline &&
                 !watch_alarm::AlarmManager::get_instance().is_ringing()) {
@@ -659,8 +706,11 @@ void call_task(void *arg)
         if (call->mode == Mode::Monitor && !watch_cloud::CloudClient::get_instance().viewing()) phase.store(Phase::Ending);
         if (phase.load() == Phase::Connecting) {
             ESP_LOGI(kTag, "Intercom accepted");
-            run_media(*call);
-            if (!call->was_connected.load()) call->decline(call->token, "watch_busy");
+            const char *failure = run_media(*call);
+            if (!call->was_connected.load()) {
+                ESP_LOGW(kTag, "Intercom did not connect: %s", failure);
+                call->decline(call->token, failure);
+            }
         } else {
             call->decline(call->token, "watch_declined");
         }
@@ -672,7 +722,6 @@ void call_task(void *arg)
         phase.store(Phase::Idle);
         ESP_LOGI(kTag, "Intercom released");
     }
-    vTaskDeleteWithCaps(nullptr);
 }
 
 } // namespace
@@ -688,14 +737,14 @@ void invite(const std::string &token, bool video, bool monitor, const DeclineCal
     const Mode presentation = monitor ? Mode::Monitor : video ? Mode::Video : Mode::Voice;
     auto *call = new (std::nothrow) Call{token, presentation, decline};
     if (!call) {
-        decline(token, "watch_busy");
+        decline(token, "watch_media_memory");
         return;
     }
     if (video) {
         call->video = std::make_shared<VideoSurface>();
         if (!call->video->ready()) {
             delete call;
-            decline(token, "watch_busy");
+            decline(token, "watch_media_memory");
             return;
         }
     }
@@ -705,13 +754,17 @@ void invite(const std::string &token, bool video, bool monitor, const DeclineCal
     mode.store(presentation);
     mic_selected.store(monitor);
     phase.store(monitor ? Phase::Connecting : Phase::Ringing);
-    if ((presentation != Mode::Monitor && !show_overlay(token, presentation, call->video)) || xTaskCreatePinnedToCoreWithCaps(
-            call_task, "intercom", 10240, call, 6, nullptr, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+    if ((!call_worker && xTaskCreatePinnedToCoreWithCaps(call_task, "intercom", 10240, nullptr, 6,
+            &call_worker, 0, MALLOC_CAP_SPIRAM) != pdPASS) ||
+            (presentation != Mode::Monitor && !show_overlay(token, presentation, call->video))) {
         current_token.clear();
         phase.store(Phase::Idle);
-        decline(token, "watch_busy");
+        decline(token, "watch_media_memory");
         delete call;
+        return;
     }
+    pending_call = call;
+    xTaskNotifyGive(call_worker);
 }
 
 void cancel(const std::string &token)

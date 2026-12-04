@@ -37,6 +37,9 @@ private:
     void refresh_content();
     lv_obj_t *create_swipe_notice(uint32_t id);
     void dismiss_swipe_notice(lv_obj_t *row);
+    void show_announcement(uint32_t id);
+    void close_announcement();
+    void refresh_announcement_titles();
     void update_music_progress_ui(uint32_t elapsed_ms, uint32_t duration_ms);
 
     lv_obj_t *init_screen_ = nullptr;
@@ -54,6 +57,8 @@ private:
     lv_obj_t *empty_dot_ = nullptr;
     lv_obj_t *empty_txt_ = nullptr;
     lv_obj_t *list_ = nullptr;
+    lv_obj_t *announcement_detail_ = nullptr;
+    std::vector<lv_obj_t *> announcement_titles_;
 
     /* Flagship Now-Playing Card with live 3-bar KineticEq + seekable progress slider */
     watch_ui::KineticEq music_eq_{};

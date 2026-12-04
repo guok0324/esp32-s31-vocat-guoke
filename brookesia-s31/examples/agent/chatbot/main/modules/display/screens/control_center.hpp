@@ -43,6 +43,7 @@ private:
     void refresh_battery();
 
     void update_status_banner();
+    void update_ota_status();
     void update_wifi_ui();
     void update_bt_ui();
     void update_mute_ui();
@@ -93,7 +94,9 @@ private:
     lv_obj_t *vol_icon_label_ = nullptr;
     lv_obj_t *vol_val_label_ = nullptr;
 
-    /* Scrollable Cloud Reminder Card (below Volume slider) */
+    lv_obj_t *ota_card_ = nullptr;
+    lv_obj_t *ota_label_ = nullptr;
+    lv_obj_t *ota_bar_ = nullptr;
 
     lv_timer_t *refresh_timer_ = nullptr;
     uint32_t theme_listener_ = 0;

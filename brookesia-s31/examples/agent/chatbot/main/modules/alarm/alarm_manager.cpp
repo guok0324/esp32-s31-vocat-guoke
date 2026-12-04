@@ -633,8 +633,15 @@ uint32_t AlarmManager::push_notification(const std::string &title, const std::st
     n.body = body;
     n.source = source.empty() ? "系统" : source;
     n.created_us = esp_timer_get_time();
-    if (n.title.size() > 48) n.title.resize(48);
-    if (n.body.size() > 120) n.body.resize(120);
+    const bool announcement = n.source == "云端公告" && n.title.starts_with("公告：");
+    const auto trim_utf8 = [](std::string &text, size_t limit) {
+        if (text.size() <= limit) return;
+        while (limit > 0 && (static_cast<unsigned char>(text[limit]) & 0xC0) == 0x80) --limit;
+        text.resize(limit);
+    };
+    // Match the server's character limits, including the "公告：" prefix.
+    trim_utf8(n.title, announcement ? (36 + 3) * 4 : 48);
+    trim_utf8(n.body, announcement ? 180 * 4 : 120);
     s_notifications.insert(s_notifications.begin(), std::move(n));
     if (s_notifications.size() > kMaxNotifications) {
         s_notifications.resize(kMaxNotifications);

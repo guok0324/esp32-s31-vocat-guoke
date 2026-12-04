@@ -19,7 +19,7 @@ if(CMAKE_HOST_WIN32)
     set(CONFIGDEP_ENABLE 0 CACHE BOOL "Disable esp-idf-configdep for Windows AUX path compatibility" FORCE)
 endif()
 
-set(PROJECT_VER "4.0.16")
+set(PROJECT_VER "4.0.17-beta.1")
 project(example_agent_chatbot)
 
 # LVGL's QR encoder exports the same symbols used by the Emote QR wrapper.
@@ -42,6 +42,16 @@ if(CONFIG_IDF_TARGET_ESP32S31 AND CONFIG_SPIRAM_USE_MALLOC AND CONFIG_ESP_TASK_W
     set_property(SOURCE "${esp_system_dir}/task_wdt/task_wdt.c"
         TARGET_DIRECTORY ${esp_system_lib} APPEND PROPERTY COMPILE_OPTIONS
         "-include" "${CMAKE_CURRENT_LIST_DIR}/main/private/task_wdt_internal_alloc.h")
+endif()
+
+if(CONFIG_IDF_TARGET_ESP32S31 AND CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM)
+    idf_component_get_property(websocket_lib espressif__esp_websocket_client COMPONENT_LIB)
+    idf_component_get_property(websocket_dir espressif__esp_websocket_client COMPONENT_DIR)
+    set_property(SOURCE "${websocket_dir}/esp_websocket_client.c"
+        TARGET_DIRECTORY ${websocket_lib} APPEND PROPERTY COMPILE_OPTIONS
+        "-include" "${CMAKE_CURRENT_LIST_DIR}/main/private/intercom_websocket_stack.h")
+    idf_component_get_property(main_lib main COMPONENT_LIB)
+    target_compile_definitions(${main_lib} PRIVATE VOCAT_INTERCOM_WEBSOCKET_PSRAM=1)
 endif()
 
 brookesia_compile_tuning_apply_current_project()
