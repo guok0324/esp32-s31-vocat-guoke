@@ -1065,8 +1065,17 @@ bool Wifi::handle_hal_general_event_policy(GeneralEvent event, bool is_unexpecte
     );
 
     switch (event) {
-    case GeneralEvent::Started:
+    case GeneralEvent::Started: {
+        const auto last_ap = station_iface_->get_last_connected_ap_info();
+        if (is_auto_connect_allowed() && last_ap.is_valid() && last_ap.is_connectable) {
+            // The saved credentials let the driver connect without waiting for a full scan.
+            BROOKESIA_LOGI("Reconnecting directly to the last saved Wi-Fi");
+            if (trigger_connect_to_ap(last_ap)) {
+                return true;
+            }
+        }
         return schedule_auto_connect();
+    }
     case GeneralEvent::Stopped:
     case GeneralEvent::Deinited:
         stop_auto_connect_task();
