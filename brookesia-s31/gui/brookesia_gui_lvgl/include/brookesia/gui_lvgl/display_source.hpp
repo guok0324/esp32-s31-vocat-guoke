@@ -68,6 +68,8 @@ public:
     void stop();
 
     bool is_started() const;
+    // Call under the LVGL lock. On SPI, wait for each strip to reach the panel.
+    bool refresh_sync();
     lv_display_t *display() const;
     lv_indev_t *input() const;
     std::string output_name() const;

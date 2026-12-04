@@ -47,6 +47,10 @@ def export_frames(preview, browser):
         raise ValueError("Missing embedded sprite atlas")
     art = source[source.index("    const handoff ="):source.index("    function stopAnimation()")]
     art = art.replace("      drawMusicCaption(time);", "")
+    # The LCD comes on with the first frame already transferred. Give it a visible, soft glow
+    # even at t=0, while retaining the timing and the original expression at the end.
+    art = art.replace("progress(time, 90, 715) * (1 - progress(time, 1650, 2375))",
+                      "(.26 + .74 * progress(time, 0, 680)) * (1 - progress(time, 1650, 2375))")
     with tempfile.TemporaryDirectory() as tmp:
         document = Path(tmp) / "frames.html"
         document.write_text(
@@ -97,13 +101,19 @@ def palette_for(frames):
                 break
         boxes[index:index + 1] = [box[:split], box[split:]]
     palette = [0]
-    mapping = bytearray(65536)
-    for index, box in enumerate(boxes, 1):
+    for box in boxes:
         count = sum(p[2] for p in box)
         average = [sum(p[1][c] * p[2] for p in box) / count for c in range(3)]
         palette.append(round(average[0] / 2) << 11 | round(average[1]) << 5 | round(average[2] / 2))
-        for rgb, _, _ in box:
-            mapping[rgb] = index
+    palette = list(dict.fromkeys(palette))
+    channels = [((rgb >> 11) * 2, (rgb >> 5) & 63, (rgb & 31) * 2) for rgb in palette]
+    mapping = bytearray(65536)
+    for rgb, (red, green, blue), _ in data:
+        # Median-cut box boundaries are not color boundaries. Use the nearest representative
+        # with extra weight for green, so the ribbon does not jump between adjacent shades.
+        mapping[rgb] = min(range(len(channels)),
+                           key=lambda i: (red - channels[i][0]) ** 2 + 2 * (green - channels[i][1]) ** 2
+                           + (blue - channels[i][2]) ** 2)
     return palette + [0] * (256 - len(palette)), mapping
 
 
@@ -134,5 +144,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     frames = export_frames(args.preview, args.browser)
     args.output.mkdir(parents=True, exist_ok=True)
-    write_clip(args.output / "vocat_boot_frames.bin", frames["boot"], 360, exact_frames=(55, 63, 71))
+    # Keep the first glow and all three face transitions at full RGB565 precision.
+    write_clip(args.output / "vocat_boot_frames.bin", frames["boot"], 360, exact_frames=(0, *range(48, 72)))
     write_clip(args.output / "vocat_music_frames.bin", frames["music"], 160)

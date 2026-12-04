@@ -13,8 +13,6 @@
 #include "display/ui/ui_theme.hpp"
 #include "cloud/intercom.hpp"
 #include "web/web_console.hpp"
-#include "esp_random.h"
-#include <cstdio>
 
 /* The following WiFi credentials are used for CI test. Please ignore them if you are not running CI test. */
 #if defined(CI_TEST_WIFI_2_4G_AP1_SSID) && defined(CI_TEST_WIFI_2_4G_AP1_PSW)
@@ -32,10 +30,10 @@ extern lv_font_t font_ui_20;
 
 namespace {
 constexpr const char *kProvisionSsid = "ESP-VoCat-S31";
+constexpr const char *kProvisionPassword = "88888888";
 lv_obj_t *setup_page = nullptr;
 lv_obj_t *setup_status = nullptr;
 lv_obj_t *setup_exit = nullptr;
-std::string hotspot_password;
 bool was_emote = false;
 }
 
@@ -213,6 +211,7 @@ void WifiProvisioning::show_first_setup_if_needed()
     auto &display = Display::get_instance();
     if (!display.booting() && first_setup_pending_.exchange(false)) {
         show_setup_page(false);
+        ESP_LOGI("WifiProvision", "First Wi-Fi setup shown");
     }
 }
 
@@ -226,9 +225,7 @@ void WifiProvisioning::close_setup_page()
 {
     if (!setup_page) return;
     lv_obj_delete(setup_page);
-    setup_page = setup_status = nullptr;
-    setup_exit = nullptr;
-    hotspot_password.clear();
+    setup_page = setup_status = setup_exit = nullptr;
     setup_visible_.store(false);
     if (was_emote) Display::get_instance().force_lvgl_overlay(false);
     was_emote = false;
@@ -269,7 +266,7 @@ void WifiProvisioning::show_setup_page(bool qr)
         lv_obj_add_event_cb(button, cb, LV_EVENT_SHORT_CLICKED, this);
         return button;
     };
-    setup_exit = add_button(qr ? "退出配网" : "稍后", 261, false, [](lv_event_t *e) {
+    setup_exit = add_button(qr ? "退出配网" : "稍后", qr ? 269 : 261, false, [](lv_event_t *e) {
         static_cast<WifiProvisioning *>(lv_event_get_user_data(e))->close_setup_page();
     });
     lv_obj_add_event_cb(setup_page, [](lv_event_t *e) {
@@ -294,10 +291,12 @@ void WifiProvisioning::show_setup_page(bool qr)
     }
 
     setup_status = lv_label_create(setup_page);
+    lv_obj_set_width(setup_status, 220);
+    lv_label_set_long_mode(setup_status, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(setup_status, &font_ui_14, 0);
     lv_obj_set_style_text_color(setup_status, lv_color_hex(theme.text), 0);
     lv_obj_set_style_text_align(setup_status, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(setup_status, "正在打开热点…");
+    lv_label_set_text(setup_status, "正在打开热点");
     lv_obj_align(setup_status, LV_ALIGN_CENTER, 0, 0);
     if (!config_.task_scheduler->post([this]() { start_softap_provision_flow(); })) {
         hotspot_requested_.store(false);
@@ -315,10 +314,7 @@ void WifiProvisioning::start_softap_provision_flow()
 
     WifiHelper::SoftApParams params;
     params.ssid = kProvisionSsid;
-    char password[13];
-    snprintf(password, sizeof(password), "%08lx%04lx",
-        static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random() & 0xffff));
-    params.password = password;
+    params.password = kProvisionPassword;
     auto configured = WifiHelper::call_function_sync(WifiHelper::FunctionId::SetSoftApParams,
         BROOKESIA_DESCRIBE_TO_JSON(params).as_object());
     if (!configured || !WifiHelper::call_function_sync(WifiHelper::FunctionId::TriggerSoftApProvisionStart,
@@ -334,7 +330,8 @@ void WifiProvisioning::start_softap_provision_flow()
 
     hotspot_started_.store(true);
     const auto readback = WifiHelper::call_function_sync<boost::json::object>(WifiHelper::FunctionId::GetSoftApParams);
-    if (!readback || !BROOKESIA_DESCRIBE_FROM_JSON(readback.value(), params) || params.ssid != kProvisionSsid) {
+    if (!readback || !BROOKESIA_DESCRIBE_FROM_JSON(readback.value(), params) ||
+            params.ssid != kProvisionSsid || params.password != kProvisionPassword) {
         stop_softap_provision_flow();
         Display::get_instance().send_display_task([this, generation]() {
             if (hotspot_generation_.load() == generation && setup_status) {
@@ -345,11 +342,8 @@ void WifiProvisioning::start_softap_provision_flow()
     }
     auto render_code = [this, params, generation]() {
         if (!setup_status || !hotspot_requested_.load() || hotspot_generation_.load() != generation) return;
-        hotspot_password = params.password;
-        lv_label_set_text(setup_status, ("连接热点：\n" + params.ssid).c_str());
-        lv_obj_align(setup_status, LV_ALIGN_TOP_MID, 0, 77);
         auto *code = lv_qrcode_create(setup_page);
-        lv_qrcode_set_size(code, 116);
+        lv_qrcode_set_size(code, 112);
         lv_qrcode_set_quiet_zone(code, true);
         const std::string payload = "WIFI:T:WPA;S:" + params.ssid + ";P:" + params.password + ";;";
         if (lv_qrcode_update(code, payload.data(), payload.size()) != LV_RESULT_OK) {
@@ -357,24 +351,31 @@ void WifiProvisioning::start_softap_provision_flow()
             lv_label_set_text(setup_status, "二维码生成失败，请退出后重试");
             return;
         }
-        lv_obj_align(code, LV_ALIGN_TOP_MID, 0, 113);
+        lv_label_set_text_fmt(setup_status, "热点  %s", params.ssid.c_str());
+        lv_obj_align(setup_status, LV_ALIGN_TOP_MID, 0, 78);
+        lv_obj_align(code, LV_ALIGN_TOP_MID, 0, 120);
+        const auto &theme = watch_ui::theme();
+        auto *password_label = lv_label_create(setup_page);
+        lv_obj_set_style_text_font(password_label, &font_ui_14, 0);
+        lv_obj_set_style_text_color(password_label, lv_color_hex(theme.text), 0);
+        lv_label_set_text_fmt(password_label, "密码  %s", params.password.c_str());
+        lv_obj_align(password_label, LV_ALIGN_TOP_MID, 0, 99);
+        lv_obj_add_flag(password_label, LV_OBJ_FLAG_HIDDEN);
+
         auto *hint = lv_label_create(setup_page);
         lv_obj_set_style_text_font(hint, &font_ui_14, 0);
-        lv_obj_set_style_text_color(hint, lv_color_hex(watch_ui::theme().text_sub), 0);
-        lv_label_set_text(hint, "未弹出网页？打开 192.168.4.1");
-        lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 236);
-        auto *help = watch_ui::create_solid_pill(setup_page, "帮助", watch_ui::theme().surface_hi,
-            watch_ui::theme().text, 84, 48);
-        lv_obj_set_width(setup_exit, 110);
-        lv_obj_align(setup_exit, LV_ALIGN_TOP_MID, -48, 261);
-        lv_obj_align(help, LV_ALIGN_TOP_MID, 61, 261);
-        lv_obj_set_user_data(help, hint);
-        lv_obj_add_event_cb(help, [](lv_event_t *event) {
-            auto *button = static_cast<lv_obj_t *>(lv_event_get_target(event));
-            auto *tip = static_cast<lv_obj_t *>(lv_obj_get_user_data(button));
-            const std::string message = "热点密码 " + hotspot_password;
-            lv_label_set_text(tip, message.c_str());
-        }, LV_EVENT_SHORT_CLICKED, nullptr);
+        lv_obj_set_style_text_color(hint, lv_color_hex(theme.text_sub), 0);
+        lv_label_set_text(hint, "打开 192.168.4.1");
+        lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 241);
+
+        auto *password_button = watch_ui::create_solid_pill(setup_page, "密码", theme.surface_hi, theme.text, 96, 48);
+        lv_obj_align(password_button, LV_ALIGN_TOP_MID, 55, 269);
+        lv_obj_set_width(setup_exit, 104);
+        lv_obj_align(setup_exit, LV_ALIGN_TOP_MID, -55, 269);
+        lv_obj_add_event_cb(password_button, [](lv_event_t *event) {
+            auto *label = static_cast<lv_obj_t *>(lv_event_get_user_data(event));
+            lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
+        }, LV_EVENT_SHORT_CLICKED, password_label);
     };
     auto wait_for_radio = [this, generation, render_code, attempts = 0]() mutable -> bool {
         if (!hotspot_requested_.load() || hotspot_generation_.load() != generation) return false;

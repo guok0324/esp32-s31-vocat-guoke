@@ -109,6 +109,8 @@ public:
     }
 
     static void set_touch_collection_owner(TouchCollectionOwner owner);
+    // Call before starting the service to keep the panel dark until the app presents its first frame.
+    void set_start_with_backlight_off() { start_with_backlight_off_ = true; }
     static TouchCollectionOwner touch_collection_owner();
 
     std::vector<OutputInfo> get_outputs() const;
@@ -481,6 +483,7 @@ private:
     void emit_active_source_changed(const std::string &output_name, const std::string &source_name);
     void bind_backlights_to_outputs_locked(std::vector<hal::InterfaceHandle<hal::display::BacklightIface>> backlights);
     bool apply_backlight_state_to_hal(OutputContext &output);
+    bool start_with_backlight_off_ = false;
     void load_backlight_data_from_storage_locked(OutputContext &output);
     void save_backlight_brightness_data(const std::string &storage_output_id, uint8_t brightness);
     void save_backlight_on_off_data(const std::string &storage_output_id, bool on);

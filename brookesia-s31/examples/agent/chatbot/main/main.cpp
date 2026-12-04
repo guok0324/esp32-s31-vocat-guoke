@@ -16,6 +16,7 @@
 #include "private/utils.hpp"
 #include "brookesia/lib_utils.hpp"
 #include "brookesia/service_manager.hpp"
+#include "brookesia/service_display/service_display.hpp"
 #include "modules/wifi_provisioning.hpp"
 #include <algorithm>
 #include <array>
@@ -170,12 +171,12 @@ extern "C" void app_main(void)
 
     auto setup_task = [backend_scheduler, factory_ready]() {
         /* Initialize general services */
-        GeneralServices::get_instance().init(backend_scheduler);
+        service::Display::get_instance().set_start_with_backlight_off();
+        BROOKESIA_CHECK_FALSE_EXIT(GeneralServices::get_instance().init(backend_scheduler), "Failed to start general services");
+        if (!Display::get_instance().prepare_startup()) {
+            ESP_LOGW("Main", "Early display unavailable; retrying when the UI starts");
+        }
         GeneralServices::get_instance().init_audio();
-
-        /* Start ServiceManager */
-        auto &service_manager = service::ServiceManager::get_instance();
-        BROOKESIA_CHECK_FALSE_EXIT(service_manager.start(), "Failed to start ServiceManager");
 
         /* Load persistent runtime settings (music API, camera params, web stream toggle, UI theme). */
         watch_config::init();

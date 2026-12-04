@@ -75,6 +75,7 @@ public:
         bool factory_components_present = true;
     };
 
+    bool prepare_startup();
     bool start(const Config &config);
 
     /* Open the Wi-Fi password editor for a specific AP (used by the AP list). */
@@ -184,6 +185,7 @@ private:
     bool start_ui_state_machine();
     void start_boot_splash();
     bool start_canvas_boot_splash();
+    bool light_first_frame();
     void update_canvas_boot_splash();
     void remove_boot_splash();
     void finish_boot_splash();
@@ -219,6 +221,9 @@ private:
     std::atomic<bool> boot_splash_active_{false};
     std::atomic<bool> boot_handoff_pending_{false};
     std::atomic<bool> factory_warning_pending_{false};
+    bool startup_prepared_ = false;
+    bool boot_lvgl_active_ = false;
+    bool boot_ui_ready_ = false;  // Access under the LVGL lock.
     bool expression_assets_ready_ = true;
     std::atomic<bool> boot_backlight_on_{false};
     std::atomic<uint8_t> deferred_post_boot_source_{static_cast<uint8_t>(DrawSource::Emote)};

@@ -188,6 +188,15 @@ lv_display_t *DisplaySource::display() const
     return impl_->display();
 }
 
+bool DisplaySource::refresh_sync()
+{
+    auto *disp = display();
+    if (!disp) return false;
+    lv_obj_invalidate(lv_display_get_layer_top(disp));
+    lv_refr_now(disp);
+    return true;
+}
+
 lv_indev_t *DisplaySource::input() const
 {
     return impl_->input();

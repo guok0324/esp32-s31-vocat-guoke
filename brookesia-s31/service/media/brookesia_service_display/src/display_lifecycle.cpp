@@ -240,6 +240,9 @@ bool Display::on_start()
 #if BROOKESIA_SERVICE_DISPLAY_BACKLIGHT_ENABLE_AUTO_LOAD_DATA
             load_backlight_data_from_storage_locked(output);
 #endif
+            if (start_with_backlight_off_) {
+                output.backlight_on = false;
+            }
             if (!apply_backlight_state_to_hal(output)) {
                 BROOKESIA_LOGW("Failed to apply Display backlight state for output %1%", output.info.name);
             }

@@ -41,7 +41,8 @@ bool PackedAnimation::set_source(std::span<const uint8_t> bytes)
     const size_t table_end = HeaderBytes + (frames + 1) * sizeof(uint32_t);
     const size_t data_start = table_end + (format == 1 ? PaletteBytes : 0);
     if (!width || !height || !frames || format > 1 || data_start >= bytes.size()) return false;
-    if (read32(bytes.data() + HeaderBytes) != 0 ||
+    const uint32_t frame_flags = format == 1 ? Rgb565Frame : 0;
+    if ((read32(bytes.data() + HeaderBytes) & ~frame_flags) != 0 ||
             read32(bytes.data() + table_end - sizeof(uint32_t)) != bytes.size() - data_start) return false;
     width_ = width;
     height_ = height;

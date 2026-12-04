@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: CC0-1.0
  */
 #include "storage_manager.hpp"
+#include "modules/config/watch_config.hpp"
 #include "modules/media/music_session.hpp"
 #include <unistd.h>
 #include <strings.h>
@@ -50,12 +51,12 @@ sdmmc_card_t *s_card = nullptr;
 sdmmc_host_t s_host = SDMMC_HOST_DEFAULT();
 esp_vfs_fat_sdmmc_mount_config_t s_mount_cfg = {};
 
-void ensure_dir(const std::string &path)
+bool ensure_dir(const std::string &path)
 {
     struct stat st = {};
-    if (stat(path.c_str(), &st) != 0) {
-        mkdir(path.c_str(), 0777);
-    }
+    if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+    return mkdir(path.c_str(), 0777) == 0 ||
+           (errno == EEXIST && stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
 }
 
 } // namespace
@@ -128,7 +129,7 @@ bool save_photo(const uint8_t *jpeg, size_t size, std::string &path)
     static std::mutex capture_mutex;
     std::lock_guard<std::mutex> lock(capture_mutex);
     const std::string dir = photo_dir();
-    ensure_dir(dir);
+    if (!ensure_dir(dir)) return false;
     DIR *entries = opendir(dir.c_str());
     if (!entries) return false;
     int last = 0;
@@ -196,7 +197,12 @@ bool mount()
     }
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "no SD card (%s), using internal flash", esp_err_to_name(err));
-        ensure_dir(kFlashPhotos);
+        // LittleFS can disable the flash cache, so this needs an internal stack.
+        if (watch_config::run_on_internal_stack([] { return ensure_dir(kFlashPhotos); })) {
+            ESP_LOGI(TAG, "Internal photo directory ready");
+        } else {
+            ESP_LOGW(TAG, "Could not prepare internal photo storage");
+        }
         return false;
     }
     ensure_dir(kSdPhotos);

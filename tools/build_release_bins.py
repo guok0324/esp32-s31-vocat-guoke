@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import binascii
 import hashlib
 import json
 import struct
@@ -66,6 +67,16 @@ def main() -> None:
         stage = Path(temp)
         app_dst = stage / f"vocat-s31-v{ver}-app.bin"
         shutil.copy2(bdir / "example_agent_chatbot.bin", app_dst)
+
+        # Match the ESP-IDF otadata record for ota_0 with rollback disabled.
+        # A fresh install can boot the app directly, without an intermediate Recovery reset.
+        stock_ota_data = bdir / "ota_data_initial.bin"
+        ota_data = stage / "ota_data_ota0.bin"
+        ota_seq = struct.pack("<I", 1)
+        ota_crc = binascii.crc32(ota_seq, 0xFFFFFFFF)
+        entry = struct.pack("<I20sII", 1, b"\xff" * 20, 0xFFFFFFFF, ota_crc)
+        ota_data.write_bytes(entry.ljust(stock_ota_data.stat().st_size, b"\xff"))
+        segments = [(offset, ota_data if image == stock_ota_data else image) for offset, image in segments]
 
         full_dst = stage / f"vocat-s31-v{ver}-full.bin"
         cmd = [

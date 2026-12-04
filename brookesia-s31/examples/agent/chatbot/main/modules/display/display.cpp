@@ -13,6 +13,8 @@
 #include "boost/json/object.hpp"
 #include "boost/json/value.hpp"
 #include "esp_lv_adapter.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "esp_timer.h"
 #include "modules/alarm/alarm_manager.hpp"
@@ -95,13 +97,19 @@ struct Display::BootFrames {
 
 namespace {
 
-constexpr uint32_t BACKLIGHT_ON_DELAY_MS = 1000;
 constexpr uint32_t LOAD_ASSETS_TIMEOUT_MS = 10000;
 constexpr uint32_t DISPLAY_SERVICE_TIMEOUT_MS = 1000;
 constexpr uint32_t TRANSITION_INPUT_LOCK_MS = 80;
 constexpr int TAP_SLOP_PX = 10;
 constexpr const char *CAMERA_TASK_GROUP = "CameraCapture";
 constexpr const char *STORAGE_TASK_GROUP = "StorageIO";
+
+SemaphoreHandle_t opening_frames_done()
+{
+    static StaticSemaphore_t storage;
+    static const auto signal = xSemaphoreCreateBinaryStatic(&storage);
+    return signal;
+}
 
 constexpr bool exceeded_tap_slop(int dx, int dy)
 {
@@ -113,42 +121,42 @@ static_assert(exceeded_tap_slop(8, 8));
 
 } // namespace
 
+bool Display::prepare_startup()
+{
+    if (startup_prepared_) return true;
+    memchk("display svc start");
+    BROOKESIA_CHECK_FALSE_RETURN(start_display_service(), false, "Failed to start display service");
+    memchk("display svc done");
+
+    BROOKESIA_CHECK_FALSE_RETURN(start_lvgl_display_source(), false, "Failed to start LVGL");
+    memchk("lvgl done");
+    startup_prepared_ = true;
+    boot_splash_active_.store(true);
+    boot_lvgl_active_ = DisplayHelper::call_function_sync(
+        DisplayHelper::FunctionId::SetActiveSourceRole,
+        std::string(), std::string(gui::lvgl::DISPLAY_SOURCE_ROLE), service::helper::Timeout(1000)
+    ).has_value();
+    if (boot_lvgl_active_ && esp_lv_adapter_lock(1000) == ESP_OK) {
+        start_canvas_boot_splash();
+        esp_lv_adapter_unlock();
+    }
+    return true;
+}
+
 bool Display::start(const Config &config)
 {
     BROOKESIA_LOG_TRACE_GUARD();
-
     BROOKESIA_CHECK_NULL_RETURN(config.task_scheduler, false, "Task scheduler is null");
-
+    BROOKESIA_CHECK_FALSE_RETURN(prepare_startup(), false, "Failed to prepare display");
     task_scheduler_ = config.task_scheduler;
+    gesture_data_ = config.gesture_data;
     BROOKESIA_CHECK_FALSE_RETURN(
         task_scheduler_->configure_group(CAMERA_TASK_GROUP, {.enable_serial_execution = true}), false,
         "Failed to configure camera task group");
-    gesture_data_ = config.gesture_data;
-
-    memchk("display svc start");
-    BROOKESIA_CHECK_FALSE_RETURN(start_display_service(), false, "Failed to start display service");
-    /* Keep backlight OFF while ST77916 GRAM is uninitialized and services boot (eliminates boot snow) */
-    (void)DisplayHelper::call_function_sync(
-        DisplayHelper::FunctionId::SetBacklightOnOff,
-        display_output_id_,
-        false,
-        service::helper::Timeout(500)
-    );
-    memchk("display svc done");
-
-    BROOKESIA_CHECK_FALSE_RETURN(
-        start_lvgl_display_source(), false, "Failed to start LVGL"
-    );
     BROOKESIA_CHECK_FALSE_RETURN(
         task_scheduler_->configure_group(STORAGE_TASK_GROUP, {.enable_serial_execution = true}), false,
         "Failed to configure storage task group"
     );
-    memchk("lvgl done");
-
-    /* Defer Emote source activation until our LVGL boot animation completes cleanly */
-    boot_splash_active_.store(true, std::memory_order_release);
-    boot_backlight_on_.store(false, std::memory_order_release);
-    deferred_post_boot_source_.store(static_cast<uint8_t>(DrawSource::Emote), std::memory_order_release);
 
     expression_assets_ready_ = start_expression_emote_assets();
     const bool components_ok = config.factory_components_present;
@@ -160,41 +168,28 @@ bool Display::start(const Config &config)
             "系统组件不完整", "请从 vocat.yqreal.top 下载完整出厂包后重新刷机", "系统");
     }
     memchk("emote assets done");
+    // Page constructors hold the LVGL lock while building widgets and querying services.
+    // Let the opening finish drawing before taking that lock for the full UI setup.
+    if (boot_frames_ && xSemaphoreTake(opening_frames_done(), pdMS_TO_TICKS(3200)) != pdTRUE) {
+        ESP_LOGW("Display", "Opening animation timed out before UI setup");
+    }
     /* Configure Display::TASK_GROUP_NAME (with esp_lv_adapter_lock) BEFORE touching LVGL objects */
     BROOKESIA_CHECK_FALSE_RETURN(start_ui_state_machine(), false, "Failed to start UI state machine");
 
     // Start gesture detection
     BROOKESIA_CHECK_FALSE_RETURN(start_gesture(), false, "Failed to start gesture");
 
-    /* Synchronously bind LVGL as active display source, then run the 60 FPS boot splash on Display task group */
-    auto lvgl_src_ret = DisplayHelper::call_function_sync(
-        DisplayHelper::FunctionId::SetActiveSourceRole,
-        std::string(),
-        std::string(gui::lvgl::DISPLAY_SOURCE_ROLE),
-        service::helper::Timeout(1000)
-    );
-    if (lvgl_src_ret.has_value()) {
-        send_display_task([this]() {
+    send_display_task([this]() {
+        boot_ui_ready_ = true;
+        if (boot_lvgl_active_) {
             start_boot_splash();
-        });
-    } else {
-        ESP_LOGW("Display", "Failed to activate LVGL for boot splash (%s), skipping directly to Emote",
-                 lvgl_src_ret.error().c_str());
-        send_display_task([this]() {
+        } else {
+            ESP_LOGW("Display", "LVGL unavailable for opening, proceeding to the home screen");
             finish_boot_splash();
-        });
-    }
-
-    /* Guaranteed backlight + splash exit safety watchdogs (prevents ever staying black or touch-locked) */
-    task_scheduler_->post_delayed([this]() {
-        if (!boot_backlight_on_.exchange(true, std::memory_order_acq_rel)) {
-            DisplayHelper::call_function_async(
-                DisplayHelper::FunctionId::SetBacklightOnOff,
-                display_output_id_,
-                true
-            );
         }
-    }, 600);
+    });
+
+    /* Recover if the opening could not complete after the UI became ready. */
     task_scheduler_->post_delayed([this]() {
         if (boot_splash_active_.load(std::memory_order_acquire)) {
             ESP_LOGW("Display", "Boot splash watchdog forcing exit to Emote");
@@ -240,23 +235,6 @@ void Display::start_boot_splash()
     lv_obj_set_style_bg_opa(boot_overlay_, LV_OPA_COVER, 0);
     lv_obj_add_flag(boot_overlay_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(boot_overlay_, LV_OBJ_FLAG_SCROLLABLE);
-
-    /* Flush clean pure-black frame to ST77916 GRAM BEFORE backlight turns ON */
-    lv_refr_now(nullptr);
-    ESP_LOGI("Display", "Boot splash started (pure black flushed, scheduling backlight ON)");
-
-    if (task_scheduler_) {
-        task_scheduler_->post_delayed([this]() {
-            if (!boot_backlight_on_.exchange(true, std::memory_order_acq_rel)) {
-                DisplayHelper::call_function_async(
-                    DisplayHelper::FunctionId::SetBacklightOnOff,
-                    display_output_id_,
-                    true
-                );
-                ESP_LOGI("Display", "Boot splash backlight ON");
-            }
-        }, 70);
-    }
 
     /* Animated inner stage container (faded smoothly to black at exit) */
     boot_stage_ = lv_obj_create(boot_overlay_);
@@ -558,6 +536,7 @@ void Display::start_boot_splash()
     lv_anim_set_duration(&a_exit, 300);
     lv_anim_start(&a_exit);
 
+    light_first_frame();
     if (task_scheduler_) {
         task_scheduler_->post_delayed([this]() {
             send_display_task([this]() {
@@ -575,11 +554,17 @@ bool Display::start_canvas_boot_splash()
     auto frames = std::unique_ptr<BootFrames>(new (std::nothrow) BootFrames);
     if (!frames || !frames->clip.set_source({vocat_boot_start, vocat_boot_end}) ||
             frames->clip.width() != 360 || frames->clip.height() != 360 ||
-            frames->clip.frame_count() != BootFrames::SharedFrames + BootFrames::Faces.size() * BootFrames::TailFrames) return false;
+            frames->clip.frame_count() != BootFrames::SharedFrames + BootFrames::Faces.size() * BootFrames::TailFrames) {
+        ESP_LOGW("Display", "Opening animation asset unavailable or invalid");
+        return false;
+    }
     constexpr size_t Pixels = 360 * 360;
     frames->pixels = static_cast<uint16_t *>(heap_caps_aligned_alloc(64, Pixels * sizeof(uint16_t),
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!frames->pixels || !frames->clip.decode(0, {frames->pixels, Pixels})) return false;
+    if (!frames->pixels || !frames->clip.decode(0, {frames->pixels, Pixels})) {
+        ESP_LOGW("Display", "Opening animation could not decode its first frame");
+        return false;
+    }
 
     boot_overlay_ = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(boot_overlay_);
@@ -605,15 +590,9 @@ bool Display::start_canvas_boot_splash()
         return false;
     }
     boot_frames_ = frames.release();
-    lv_refr_now(nullptr);
-    if (!boot_backlight_on_.load()) {
-        const auto backlight = DisplayHelper::call_function_sync(
-            DisplayHelper::FunctionId::SetBacklightOnOff, display_output_id_, true, service::helper::Timeout(500));
-        if (!backlight) {
-            remove_boot_splash();
-            return false;
-        }
-        boot_backlight_on_.store(true);
+    if (!light_first_frame()) {
+        remove_boot_splash();
+        return false;
     }
     boot_frames_->visible_us = esp_timer_get_time();
     constexpr auto InternalHeap = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -626,15 +605,32 @@ bool Display::start_canvas_boot_splash()
 #endif
 }
 
+bool Display::light_first_frame()
+{
+    if (boot_backlight_on_.load()) return true;
+    if (!LvglDisplaySource::get_instance().refresh_sync()) {
+        ESP_LOGW("Display", "Opening frame transfer incomplete; keeping backlight off");
+        return false;
+    }
+    const auto backlight = DisplayHelper::call_function_sync(
+        DisplayHelper::FunctionId::SetBacklightOnOff, display_output_id_, true, service::helper::Timeout(500));
+    if (!backlight) return false;
+    boot_backlight_on_.store(true);
+    ESP_LOGI("Display", "Opening frame sent to panel; backlight on");
+    return true;
+}
+
 void Display::update_canvas_boot_splash()
 {
     auto &frames = *boot_frames_;
     const auto now = esp_timer_get_time();
     constexpr int64_t FrameUs = 50000;
-    if (frames.last_frame_visible_us && now - frames.last_frame_visible_us >= FrameUs) {
-        ESP_LOGI("Display", "VoCat opening displayed %u/%u frames, %s held before handoff",
-                 frames.presented, BootFrames::TimelineFrames, BootFrames::Faces[static_cast<unsigned>(frames.face)]);
-        finish_boot_splash();
+    if (frames.last_frame_visible_us) {
+        if (boot_ui_ready_ && now - frames.last_frame_visible_us >= FrameUs) {
+            ESP_LOGI("Display", "VoCat opening displayed %u/%u frames, %s held before handoff",
+                     frames.presented, BootFrames::TimelineFrames, BootFrames::Faces[static_cast<unsigned>(frames.face)]);
+            finish_boot_splash();
+        }
         return;
     }
     const unsigned last = BootFrames::TimelineFrames - 1;
@@ -647,15 +643,20 @@ void Display::update_canvas_boot_splash()
         index + static_cast<unsigned>(frames.face) * BootFrames::TailFrames;
     if (!frames.clip.decode(asset_index, {frames.pixels, 360 * 360})) {
         ESP_LOGW("Display", "VoCat opening frame decode failed");
-        finish_boot_splash();
+        xSemaphoreGive(opening_frames_done());
+        if (boot_ui_ready_) finish_boot_splash();
+        else lv_timer_pause(frames.timer);
         return;
     }
     frames.frame = index;
     ++frames.presented;
     lv_obj_invalidate(frames.image);
     if (index == last) {
-        lv_refr_now(nullptr);
+        if (!LvglDisplaySource::get_instance().refresh_sync()) {
+            ESP_LOGW("Display", "Final opening frame transfer incomplete");
+        }
         frames.last_frame_visible_us = esp_timer_get_time();
+        xSemaphoreGive(opening_frames_done());
     }
 }
 
@@ -678,12 +679,8 @@ void Display::finish_boot_splash()
     }
     const bool canvas = boot_frames_ != nullptr;
     if (canvas) lv_timer_pause(boot_frames_->timer);
-    if (!boot_backlight_on_.exchange(true, std::memory_order_acq_rel)) {
-        DisplayHelper::call_function_async(
-            DisplayHelper::FunctionId::SetBacklightOnOff,
-            display_output_id_,
-            true
-        );
+    if (boot_lvgl_active_ && !boot_backlight_on_.load()) {
+        light_first_frame();
     }
     if (factory_warning_pending_.load()) {
         remove_boot_splash();

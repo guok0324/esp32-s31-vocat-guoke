@@ -55,7 +55,7 @@ const static dev_ledc_ctrl_config_t esp_bmgr_lcd_brightness_cfg = {
     .name = "lcd_brightness",
     .type = "ledc_ctrl",
     .ledc_name = "ledc_backlight",
-    .default_percent = 75,
+    .default_percent = 0,
 };
 
 const static dev_display_lcd_config_t esp_bmgr_display_lcd_cfg = {

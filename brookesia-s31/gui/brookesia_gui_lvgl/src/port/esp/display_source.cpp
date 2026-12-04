@@ -180,6 +180,11 @@ private:
     );
     DisplaySourceConfig config_{};
     std::atomic<bool> sync_first_spi_flush_{false};
+    bool spi_without_panel_buffers_ = false;
+    bool sync_refresh_ = false;
+    bool sync_refresh_completed_ = false;
+    bool sync_refresh_failed_ = false;
+    friend class DisplaySource;
     std::atomic<uint32_t> lvgl_async_inflight_{0};
     service::ServiceBinding display_service_binding_;
     esp_brookesia::lib_utils::connection source_state_connection_;
@@ -232,6 +237,19 @@ bool DisplaySource::is_started() const
 lv_display_t *DisplaySource::display() const
 {
     return impl_->display();
+}
+
+bool DisplaySource::refresh_sync()
+{
+    auto *disp = display();
+    if (!disp) return false;
+    impl_->sync_refresh_ = impl_->spi_without_panel_buffers_;
+    impl_->sync_refresh_completed_ = false;
+    impl_->sync_refresh_failed_ = false;
+    lv_obj_invalidate(lv_display_get_layer_top(disp));
+    lv_refr_now(disp);
+    impl_->sync_refresh_ = false;
+    return !impl_->spi_without_panel_buffers_ || (impl_->sync_refresh_completed_ && !impl_->sync_refresh_failed_);
 }
 
 lv_indev_t *DisplaySource::input() const
@@ -567,6 +585,7 @@ bool DisplaySourceImpl::start_lvgl_adapter(const DisplaySourceConfig &config)
 
     const bool spi_without_panel_buffers = panel_specific.bus_type == hal::display::PanelIface::BusType::Generic &&
                                          panel_specific.frame_buffer_count == 0;
+    spi_without_panel_buffers_ = spi_without_panel_buffers;
     sync_first_spi_flush_.store(spi_without_panel_buffers);
     auto source_state_slot = [this, spi_without_panel_buffers](
                                  const std::string & source_name, const std::string & output_name,
@@ -722,7 +741,6 @@ esp_err_t DisplaySourceImpl::draw_bitmap_callback(
     const void *color_map, void *user_ctx
 )
 {
-    (void)disp;
     (void)panel;
 
     auto *self = static_cast<DisplaySourceImpl *>(user_ctx);
@@ -732,11 +750,16 @@ esp_err_t DisplaySourceImpl::draw_bitmap_callback(
     // first flush. Wait for our own transfer before that buffer can be reused,
     // and gate ColorTransDone ISR notifications strictly to LVGL async flushes.
     constexpr uint32_t kFirstSpiFlushTimeoutMs = 100;
-    const bool sync = self->sync_first_spi_flush_.exchange(false, std::memory_order_acq_rel);
+    const bool first = self->sync_first_spi_flush_.exchange(false, std::memory_order_acq_rel);
+    const bool sync = first || self->sync_refresh_;
     if (!sync) {
         self->lvgl_async_inflight_.fetch_add(1, std::memory_order_acq_rel);
     }
     auto ret = self->submit_frame(x_start, y_start, x_end, y_end, color_map, sync ? kFirstSpiFlushTimeoutMs : 0);
+    if (self->sync_refresh_) {
+        self->sync_refresh_failed_ |= ret != ESP_OK;
+        self->sync_refresh_completed_ |= lv_display_flush_is_last(disp);
+    }
     if (sync) {
         if (ret != ESP_OK) {
             self->sync_first_spi_flush_.store(true, std::memory_order_release);
