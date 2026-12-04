@@ -239,15 +239,6 @@ void SoftAp::set_provision_connect_error_msg(const std::string &msg)
     provision_connect_error_msg_ = msg;
 }
 
-void SoftAp::set_provision_dns_sock(int sock)
-{
-    BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-
-    BROOKESIA_LOGD("Params: sock(%1%)", sock);
-
-    provision_dns_sock_ = sock;
-}
-
 void SoftAp::trigger_provision_connect(const std::string &ssid, const std::string &password)
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
@@ -479,6 +470,10 @@ bool SoftAp::init_provision_http_server()
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.max_uri_handlers = 8;
     cfg.lru_purge_enable = true;
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM
+    // Portal handlers serve sockets and schedule Wi-Fi work without writing flash directly.
+    cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#endif
 
     httpd_handle_t httpd = nullptr;
     BROOKESIA_CHECK_ESP_ERR_RETURN(httpd_start(&httpd, &cfg), false, "Failed to start provision httpd");
@@ -770,7 +765,12 @@ bool SoftAp::init_provision_dns_server()
             BROOKESIA_LOGE("Provision DNS: socket create failed: %1%", errno);
             return;
         }
-        set_provision_dns_sock(sock);
+        const timeval timeout{0, 250000};
+        if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
+            BROOKESIA_LOGE("Provision DNS: receive timeout setup failed: %1%", errno);
+            lwip_close(sock);
+            return;
+        }
 
         struct sockaddr_in addr = {};
         addr.sin_family = AF_INET;
@@ -780,7 +780,6 @@ bool SoftAp::init_provision_dns_server()
         if (bind(sock, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
             BROOKESIA_LOGE("Provision DNS: bind failed: %1%", errno);
             lwip_close(sock);
-            set_provision_dns_sock(-1);
             return;
         }
 
@@ -789,12 +788,13 @@ bool SoftAp::init_provision_dns_server()
         std::vector<uint8_t> rx_buffer(256);
         auto *rx_buf = rx_buffer.data();
 
-        while (true) {
+        while (provision_dns_running_.load()) {
             struct sockaddr_in source_addr;
             socklen_t socklen = sizeof(source_addr);
             int len = recvfrom(sock, rx_buf, rx_buffer.size(), 0,
                                reinterpret_cast<struct sockaddr *>(&source_addr), &socklen);
-            if (len <= 0) {
+            if (len < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
                 break;
             }
 
@@ -882,15 +882,18 @@ bool SoftAp::init_provision_dns_server()
         }
 
         lwip_close(sock);
-        set_provision_dns_sock(-1);
 
         BROOKESIA_LOGI("Provision DNS server stopped");
     };
+    provision_dns_running_.store(true);
     {
         BROOKESIA_THREAD_CONFIG_GUARD({
             .core_id = BROOKESIA_HAL_ADAPTOR_WIFI_SOFTAP_PROVISION_DNS_THREAD_CORE_ID,
             .priority = BROOKESIA_HAL_ADAPTOR_WIFI_SOFTAP_PROVISION_DNS_THREAD_PRIORITY,
             .stack_size = BROOKESIA_HAL_ADAPTOR_WIFI_SOFTAP_PROVISION_DNS_THREAD_STACK_SIZE,
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM
+            .stack_in_ext = true,
+#endif
         });
         BROOKESIA_CHECK_EXCEPTION_RETURN(
             provision_dns_thread_ = std::make_unique<boost::thread>(provision_dns_thread), false,
@@ -905,11 +908,8 @@ void SoftAp::deinit_provision_dns_server()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
-    if (provision_dns_sock_ >= 0) {
-        lwip_close(provision_dns_sock_);
-        provision_dns_sock_ = -1;
-    }
-    /* Thread will exit after socket closure causes recvfrom to fail */
+    // The worker owns its socket and observes shutdown between bounded receives.
+    provision_dns_running_.store(false);
     if (provision_dns_thread_ != nullptr) {
         if (provision_dns_thread_->joinable()) {
             provision_dns_thread_->join();

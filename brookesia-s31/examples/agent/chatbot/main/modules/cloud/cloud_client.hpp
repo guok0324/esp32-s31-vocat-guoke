@@ -67,6 +67,7 @@ public:
     bool viewing() const;
     bool viewing_live() const;
     void end_viewing();
+    void stop_call_camera();
 
     /** Thread-safe snapshot for Watch About / Settings UI. */
     CloudSnapshot snapshot() const;

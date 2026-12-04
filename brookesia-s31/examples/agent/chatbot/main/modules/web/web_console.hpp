@@ -12,7 +12,7 @@ public:
     bool start();
 
     /** Cleanly abort any active camera stream and stop both HTTP servers. */
-    void stop();
+    bool stop();
 
     bool is_running() const;
     bool is_stream_active() const;

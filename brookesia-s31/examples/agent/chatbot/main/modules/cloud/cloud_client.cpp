@@ -2303,6 +2303,7 @@ void handle_server_json(const std::string &raw)
             const auto *video = cJSON_GetObjectItemCaseSensitive(msg, "video_call");
             const bool regular = cJSON_IsBool(video) ? !cJSON_IsTrue(video) : !watch_intercom::video_call();
             if (regular && watch_intercom::foreground_call()) { cJSON_Delete(msg); return; }
+            if (!regular && !watch_intercom::video_camera_enabled()) { cJSON_Delete(msg); return; }
             s_remote_view.store(regular);
             start_cloud_cam_stream(cJSON_IsNumber(jfps) ? jfps->valueint : 5,
                                    cJSON_IsNumber(jq) ? jq->valueint : 62);
@@ -2551,6 +2552,15 @@ bool CloudClient::viewing_live() const
 {
     const auto sent = s_cam_frame_sent_us.load();
     return viewing() && sent != 0 && esp_timer_get_time() - sent < 2500000;
+}
+
+void CloudClient::stop_call_camera()
+{
+    std::lock_guard lock(s_cam_mu);
+    if (s_remote_view.load()) return;
+    s_cam_streaming.store(false, std::memory_order_release);
+    s_cam_frame_sent_us.store(0);
+    s_cam_pending_jpeg.clear();
 }
 
 void CloudClient::end_viewing()

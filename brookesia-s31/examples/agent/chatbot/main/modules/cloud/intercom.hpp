@@ -13,6 +13,7 @@ bool busy();
 bool connected();
 bool foreground_call();
 bool video_call();
+bool video_camera_enabled();
 bool overlay_visible();
 bool monitor_page_visible();
 void show_monitor_page(bool confirm_stop = false);

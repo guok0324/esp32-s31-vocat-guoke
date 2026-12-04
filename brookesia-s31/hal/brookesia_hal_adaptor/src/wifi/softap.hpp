@@ -76,7 +76,6 @@ public:
 
     void set_provision_connect_status(ProvisionConnectStatus status);
     void set_provision_connect_error_msg(const std::string &msg);
-    void set_provision_dns_sock(int sock);
     ProvisionConnectStatus get_provision_connect_status() const
     {
         return provision_connect_status_;
@@ -136,7 +135,7 @@ private:
     std::string provision_connect_error_msg_;
     void *provision_httpd_ = nullptr;
     std::unique_ptr<boost::thread> provision_dns_thread_;
-    int provision_dns_sock_ = -1;
+    std::atomic_bool provision_dns_running_{false};
 
     std::vector<wifi::ScanApInfo> provision_scan_ap_infos_;
     bool provision_scan_completed_ = false;

@@ -230,7 +230,10 @@ void WifiProvisioning::close_setup_page()
     if (was_emote) Display::get_instance().force_lvgl_overlay(false);
     was_emote = false;
     if (hotspot_requested_.exchange(false)) {
-        config_.task_scheduler->post([this]() { stop_softap_provision_flow(); });
+        const auto generation = hotspot_generation_.load();
+        if (!config_.task_scheduler->post([this, generation]() {
+            if (hotspot_generation_.load() == generation) stop_softap_provision_flow();
+        })) ESP_LOGE("WifiProvision", "Could not schedule hotspot shutdown");
     }
 }
 
@@ -298,8 +301,12 @@ void WifiProvisioning::show_setup_page(bool qr)
     lv_obj_set_style_text_align(setup_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(setup_status, "正在打开热点");
     lv_obj_align(setup_status, LV_ALIGN_CENTER, 0, 0);
-    if (!config_.task_scheduler->post([this]() { start_softap_provision_flow(); })) {
+    const auto generation = hotspot_generation_.load();
+    if (!config_.task_scheduler->post([this, generation]() {
+        if (hotspot_generation_.load() == generation) start_softap_provision_flow();
+    })) {
         hotspot_requested_.store(false);
+        ESP_LOGE("WifiProvision", "Could not schedule hotspot startup");
         lv_label_set_text(setup_status, "热点开启失败，请退出后重试");
     }
 }
@@ -308,27 +315,47 @@ void WifiProvisioning::start_softap_provision_flow()
 {
     if (!hotspot_requested_.load()) return;
     const auto generation = hotspot_generation_.load();
+    auto report_failure = [this, generation](const char *message) {
+        Display::get_instance().send_display_task([this, generation, message]() {
+            if (hotspot_generation_.load() == generation && setup_status) {
+                lv_label_set_text(setup_status, message);
+            }
+        });
+    };
     hotspot_radio_ready_.store(false);
     portal_owns_http_port_.store(true);
-    web::WebConsole::get_instance().stop();
+    if (!web::WebConsole::get_instance().stop()) {
+        ESP_LOGE("WifiProvision", "LAN HTTP server kept the provisioning port");
+        resume_lan_console();
+        report_failure("局域网服务繁忙，请退出后重试");
+        return;
+    }
 
     WifiHelper::SoftApParams params;
     params.ssid = kProvisionSsid;
     params.password = kProvisionPassword;
     auto configured = WifiHelper::call_function_sync(WifiHelper::FunctionId::SetSoftApParams,
         BROOKESIA_DESCRIBE_TO_JSON(params).as_object());
-    if (!configured || !WifiHelper::call_function_sync(WifiHelper::FunctionId::TriggerSoftApProvisionStart,
-        service::helper::Timeout(8000))) {
+    if (!configured) {
+        ESP_LOGE("WifiProvision", "SetSoftApParams failed: %s", configured.error().c_str());
+        resume_lan_console();
+        report_failure("热点配置失败，请退出后重试");
+        return;
+    }
+    auto started = WifiHelper::call_function_sync(WifiHelper::FunctionId::TriggerSoftApProvisionStart,
+        service::helper::Timeout(8000));
+    if (!started) {
+        ESP_LOGE("WifiProvision", "SoftAP provision start failed: %s", started.error().c_str());
         stop_softap_provision_flow();
-        Display::get_instance().send_display_task([this, generation]() {
-            if (hotspot_generation_.load() == generation && setup_status) {
-                lv_label_set_text(setup_status, "热点开启失败，请退出后重试");
-            }
-        });
+        report_failure("热点开启失败，请退出后重试");
         return;
     }
 
     hotspot_started_.store(true);
+    if (!hotspot_requested_.load() || hotspot_generation_.load() != generation) {
+        stop_softap_provision_flow();
+        return;
+    }
     const auto readback = WifiHelper::call_function_sync<boost::json::object>(WifiHelper::FunctionId::GetSoftApParams);
     if (!readback || !BROOKESIA_DESCRIBE_FROM_JSON(readback.value(), params) ||
             params.ssid != kProvisionSsid || params.password != kProvisionPassword) {
@@ -392,7 +419,11 @@ void WifiProvisioning::start_softap_provision_flow()
         });
         return false;
     };
-    config_.task_scheduler->post_periodic(std::move(wait_for_radio), 200);
+    if (!config_.task_scheduler->post_periodic(std::move(wait_for_radio), 200)) {
+        ESP_LOGE("WifiProvision", "Could not wait for the hotspot radio");
+        stop_softap_provision_flow();
+        report_failure("热点开启失败，请退出后重试");
+    }
 }
 
 void WifiProvisioning::stop_softap_provision_flow()
@@ -402,8 +433,9 @@ void WifiProvisioning::stop_softap_provision_flow()
         WifiHelper::FunctionId::TriggerSoftApProvisionStop, service::helper::Timeout(8000));
     if (!stopped) {
         BROOKESIA_LOGW("Retrying to stop the provisioning hotspot");
-        config_.task_scheduler->post_delayed([this]() {
-            if (!hotspot_requested_.load()) {
+        const auto generation = hotspot_generation_.load();
+        config_.task_scheduler->post_delayed([this, generation]() {
+            if (hotspot_generation_.load() == generation && portal_owns_http_port_.load()) {
                 if (WifiHelper::call_function_sync(WifiHelper::FunctionId::TriggerSoftApProvisionStop)) {
                     resume_lan_console();
                 }

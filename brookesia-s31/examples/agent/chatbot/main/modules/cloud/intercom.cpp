@@ -100,6 +100,7 @@ using Frame = std::array<int16_t, kSamples>;
 enum class Phase {Idle, Ringing, Connecting, Active, Ending};
 enum class Mode {Voice, Video, Monitor};
 enum class Speaker {None, Browser, Watch};
+enum class MicState {Off, Opening, Busy, Unavailable, Ready};
 std::atomic<Phase> phase{Phase::Idle};
 std::atomic<Mode> mode{Mode::Voice};
 std::atomic<Speaker> speaker{Speaker::None};
@@ -108,6 +109,10 @@ std::atomic_bool browser_mic{false};
 std::atomic_bool monitor_fullscreen{false};
 std::atomic_bool mic_selected{false};
 std::atomic_bool mic_permitted{false};
+std::atomic_uint mic_change{0};
+std::atomic<MicState> mic_state{MicState::Off};
+std::atomic_bool camera_toggle_supported{false};
+std::atomic_bool camera_enabled{true};
 std::atomic_bool overlay_active{false};
 std::mutex token_mutex;
 std::string current_token;
@@ -119,7 +124,15 @@ lv_obj_t *caller_label = nullptr;
 lv_obj_t *alarm_button = nullptr;
 int64_t connected_since = 0;
 lv_obj_t *mic_btn = nullptr;
-lv_obj_t *end_label = nullptr;
+lv_obj_t *mic_slash = nullptr;
+lv_obj_t *camera_btn = nullptr;
+lv_obj_t *camera_slash = nullptr;
+lv_obj_t *hangup_btn = nullptr;
+lv_obj_t *reject_btn = nullptr;
+lv_obj_t *answer_hint = nullptr;
+lv_obj_t *reject_hint = nullptr;
+lv_obj_t *call_icon = nullptr;
+lv_obj_t *call_title = nullptr;
 lv_obj_t *video_image = nullptr;
 lv_obj_t *video_placeholder = nullptr;
 lv_image_dsc_t video_dsc{};
@@ -206,49 +219,81 @@ void render_overlay(lv_timer_t *timer)
     }
     const bool ringing = state == Phase::Ringing;
     const bool active = state == Phase::Active;
-    const bool monitor = mode.load() == Mode::Monitor;
+    const bool video = mode.load() == Mode::Video;
     const auto who = speaker.load();
-    const char *status = monitor ? (mic_selected.load() ? "监控对讲 · 麦克风开" : "监控对讲 · 麦克风关")
-        : ringing ? "网页请求通话"
-        : state == Phase::Connecting ? "正在接通"
-        : duplex.load() ? (mic_selected.load() ? "双向通话中" : "本机麦克风关闭")
-        : who == Speaker::Browser ? "对方正在讲话"
-        : who == Speaker::Watch ? "麦克风已开启"
-        : "麦克风已关闭";
+    const bool alarm = active && watch_alarm::AlarmManager::get_instance().is_ringing();
+    const char *status = state == Phase::Connecting ? "正在接通"
+        : mic_state.load() == MicState::Unavailable && mic_selected.load() ? "麦克风暂不可用"
+        : !duplex.load() && who == Speaker::Browser ? "对方正在讲话" : "";
     if (std::strcmp(lv_label_get_text(status_label), status) != 0) lv_label_set_text(status_label, status);
-    if (active && !connected_since) connected_since = esp_timer_get_time();
-    if (caller_label && active && connected_since) {
+    if (active && !connected_since) {
+        connected_since = esp_timer_get_time();
+        lv_obj_set_style_text_font(caller_label, video ? &font_ui_14 : &font_ui_20, 0);
+        lv_obj_align(caller_label, LV_ALIGN_TOP_MID, 0, video ? 43 : 175);
+        if (!video) lv_obj_align(call_icon, LV_ALIGN_CENTER, 0, -46);
+    }
+    if (active && connected_since) {
         char elapsed[20];
         const int seconds = (esp_timer_get_time() - connected_since) / 1000000;
         snprintf(elapsed, sizeof(elapsed), "%02d:%02d", seconds / 60, seconds % 60);
         if (std::strcmp(lv_label_get_text(caller_label), elapsed)) lv_label_set_text(caller_label, elapsed);
     }
-    if (alarm_button) lv_obj_set_flag(alarm_button, LV_OBJ_FLAG_HIDDEN, !active || !watch_alarm::AlarmManager::get_instance().is_ringing());
-    if (!monitor) lv_obj_align(lv_obj_get_parent(end_label), LV_ALIGN_CENTER, ringing ? -64 : 63, ringing ? 79 : 104);
-    if (accept_btn) lv_obj_set_flag(accept_btn, LV_OBJ_FLAG_HIDDEN, !ringing);
+    lv_obj_set_flag(alarm_button, LV_OBJ_FLAG_HIDDEN, !alarm);
+    lv_obj_set_flag(caller_label, LV_OBJ_FLAG_HIDDEN, !ringing && (!active || (video && (*status || alarm))));
+    lv_obj_set_flag(accept_btn, LV_OBJ_FLAG_HIDDEN, !ringing);
+    lv_obj_set_flag(reject_btn, LV_OBJ_FLAG_HIDDEN, !ringing);
+    lv_obj_set_flag(answer_hint, LV_OBJ_FLAG_HIDDEN, !ringing);
+    lv_obj_set_flag(reject_hint, LV_OBJ_FLAG_HIDDEN, !ringing);
+    lv_obj_set_flag(hangup_btn, LV_OBJ_FLAG_HIDDEN, ringing);
+    lv_obj_set_flag(call_icon, LV_OBJ_FLAG_HIDDEN, active && video);
+    lv_obj_set_flag(call_title, LV_OBJ_FLAG_HIDDEN, !ringing);
+    lv_obj_set_flag(status_label, LV_OBJ_FLAG_HIDDEN, !*status || (video && alarm));
     lv_obj_set_flag(mic_btn, LV_OBJ_FLAG_HIDDEN, !active);
-    auto *mic_label = lv_obj_get_child(mic_btn, 0);
-    const char *caption = monitor ? (mic_selected.load() ? "静音" : "开麦")
-                                  : (mic_selected.load() ? "关闭麦克风" : "开启麦克风");
-    if (std::strcmp(lv_label_get_text(mic_label), caption) != 0) lv_label_set_text(mic_label, caption);
-    const char *end = monitor ? "结束" : ringing ? "拒绝" : "挂断";
-    if (std::strcmp(lv_label_get_text(end_label), end) != 0) lv_label_set_text(end_label, end);
-    if (!monitor && lv_obj_get_child(lv_layer_top(), -1) != overlay) lv_obj_move_foreground(overlay);
+    lv_obj_set_flag(mic_slash, LV_OBJ_FLAG_HIDDEN, mic_selected.load() && mic_state.load() == MicState::Ready);
+    if (camera_btn) {
+        lv_obj_set_flag(camera_btn, LV_OBJ_FLAG_HIDDEN, !active || !camera_toggle_supported.load());
+        lv_obj_set_flag(camera_slash, LV_OBJ_FLAG_HIDDEN, camera_enabled.load());
+    }
+    if (lv_obj_get_child(lv_layer_top(), -1) != overlay) lv_obj_move_foreground(overlay);
     if (video_image) {
         lv_obj_set_flag(video_placeholder, LV_OBJ_FLAG_HIDDEN, !active || !lv_obj_has_flag(video_image, LV_OBJ_FLAG_HIDDEN));
         if (active) update_video();
     }
 }
 
+lv_obj_t *call_disc(lv_obj_t *parent, int x, int y, int diameter, uint32_t bg, const char *symbol,
+                    const lv_font_t *font, lv_event_cb_t callback)
+{
+    auto *button = watch_ui::create_solid_icon_disc(parent, diameter, bg, 0xffffff, symbol, font);
+    lv_obj_align(button, LV_ALIGN_CENTER, x - 180, y - 180);
+    if (callback) {
+        lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_opa(button, LV_OPA_70, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(button, callback, LV_EVENT_SHORT_CLICKED, nullptr);
+    }
+    return button;
+}
+
+lv_obj_t *add_call_slash(lv_obj_t *button)
+{
+    static constexpr lv_point_precise_t points[] = {{1, 1}, {24, 24}};
+    auto *slash = lv_line_create(button);
+    lv_line_set_points(slash, points, 2);
+    lv_obj_set_style_line_width(slash, 3, 0);
+    lv_obj_set_style_line_color(slash, lv_color_hex(watch_ui::theme().danger), 0);
+    lv_obj_set_style_line_rounded(slash, true, 0);
+    lv_obj_center(slash);
+    lv_obj_remove_flag(slash, LV_OBJ_FLAG_CLICKABLE);
+    return slash;
+}
+
 bool show_overlay(const std::string &token, Mode presentation, const std::shared_ptr<VideoSurface> &surface)
 {
     return Display::get_instance().send_display_task([token, presentation, surface]() {
-        const bool monitor = presentation == Mode::Monitor;
         const bool video = presentation == Mode::Video;
         {
             std::lock_guard lock(token_mutex);
-            if (phase.load() != (monitor ? Phase::Connecting : Phase::Ringing) ||
-                    token != current_token || overlay) return;
+            if (phase.load() != Phase::Ringing || token != current_token || overlay) return;
         }
         lv_obj_t *top = lv_layer_top();
         if (!top) {
@@ -258,14 +303,9 @@ bool show_overlay(const std::string &token, Mode presentation, const std::shared
         const auto &theme = watch_ui::theme();
         overlay = lv_obj_create(top);
         lv_obj_remove_style_all(overlay);
-        lv_obj_set_size(overlay, monitor ? 202 : LV_PCT(100), monitor ? 50 : LV_PCT(100));
-        if (monitor) {
-            watch_ui::apply_theme_card(overlay, true, 16);
-            lv_obj_align(overlay, LV_ALIGN_TOP_MID, 0, 34);
-        } else {
-            lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
-            watch_ui::apply_screen_bg(overlay);
-        }
+        lv_obj_set_size(overlay, LV_PCT(100), LV_PCT(100));
+        lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+        watch_ui::apply_screen_bg(overlay);
         lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
 
         auto label = [&](const char *text, const lv_font_t *font, int y) {
@@ -277,48 +317,69 @@ bool show_overlay(const std::string &token, Mode presentation, const std::shared
             return object;
         };
         connected_since = 0;
-        caller_label = label("设备主人", &font_ui_14, video ? 30 : 50);
-        if (!monitor) label(video ? "视频通话" : "语音通话", &font_ui_28, video ? 49 : 78);
-        status_label = label(monitor ? "监控对讲" : "网页请求通话", &font_ui_14, monitor ? 0 : video ? 86 : 119);
-        accept_btn = monitor ? nullptr : watch_ui::create_solid_pill(overlay, "接听", theme.success, 0x041A0C, 104, 48);
-        mic_btn = watch_ui::create_solid_pill(overlay, monitor ? "静音" : "关闭麦克风", theme.accent, theme.text,
-                                             monitor ? 70 : 117, monitor ? 24 : 43);
-        auto *end = watch_ui::create_solid_pill(overlay, monitor ? "结束" : "拒绝", theme.danger, 0xFFFFFF,
-                                              monitor ? 70 : 103, monitor ? 24 : 43);
-        end_label = lv_obj_get_child(end, 0);
-        if (accept_btn) lv_obj_align(accept_btn, LV_ALIGN_CENTER, 64, 79);
-        lv_obj_align(mic_btn, LV_ALIGN_CENTER, monitor ? -39 : -62, monitor ? 11 : 111);
-        lv_obj_align(end, LV_ALIGN_CENTER, monitor ? 39 : -64, monitor ? 11 : 79);
         if (video) {
             displayed_video = surface;
             video_image = lv_image_create(overlay);
-            lv_obj_align(video_image, LV_ALIGN_TOP_MID, 0, 116);
+            lv_obj_set_size(video_image, 248, 186);
+            lv_image_set_inner_align(video_image, LV_IMAGE_ALIGN_CONTAIN);
+            lv_obj_align(video_image, LV_ALIGN_TOP_MID, 0, 75);
+            lv_obj_remove_flag(video_image, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_flag(video_image, LV_OBJ_FLAG_HIDDEN);
             video_placeholder = label("等待对方画面", &font_ui_14, 174);
             lv_obj_add_flag(video_placeholder, LV_OBJ_FLAG_HIDDEN);
-        }
+        } else video_image = video_placeholder = nullptr;
+        call_icon = call_disc(overlay, 180, 92, 54, theme.surface_hi, video ? WI_VIDEO : LV_SYMBOL_CALL,
+                             video ? &font_icons_28 : LV_FONT_DEFAULT, nullptr);
+        call_title = label(video ? "视频来电" : "语音来电", &font_ui_28, 137);
+        caller_label = label("设备主人", &font_ui_20, 185);
+        status_label = label("", &font_ui_14, video ? 43 : 224);
+        auto end_call = [](lv_event_t *) { cancel(); };
+        reject_btn = call_disc(overlay, 128, 264, 56, theme.danger, WI_CLOSE, &font_icons_28, end_call);
+        accept_btn = call_disc(overlay, 232, 264, 56, theme.success, WI_CHECK, &font_icons_28, [](lv_event_t *) {
+            Phase expected = Phase::Ringing;
+            if (phase.compare_exchange_strong(expected, Phase::Connecting)) mic_selected.store(true);
+        });
+        answer_hint = label("接听", &font_ui_14, 300);
+        reject_hint = label("拒绝", &font_ui_14, 300);
+        lv_obj_align(answer_hint, LV_ALIGN_TOP_MID, 52, 300);
+        lv_obj_align(reject_hint, LV_ALIGN_TOP_MID, -52, 300);
+        hangup_btn = call_disc(overlay, 180, 296, 54, theme.danger, WI_CLOSE, &font_icons_28, end_call);
+        mic_btn = call_disc(overlay, 252, 296, 46, theme.surface_hi, "", &font_icons_28, [](lv_event_t *) {
+            if (phase.load() != Phase::Active) return;
+            const bool next = !mic_selected.load();
+            mic_selected.store(next);
+            if (!next) mic_permitted.store(false);
+            mic_change.fetch_add(1);
+        });
+        auto *mic_head = lv_obj_create(mic_btn);
+        lv_obj_remove_style_all(mic_head);
+        lv_obj_set_size(mic_head, 9, 15);
+        lv_obj_align(mic_head, LV_ALIGN_CENTER, 0, -4);
+        lv_obj_set_style_radius(mic_head, 5, 0);
+        lv_obj_set_style_bg_color(mic_head, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(mic_head, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(mic_head, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(mic_head, LV_OBJ_FLAG_CLICKABLE);
+        static constexpr lv_point_precise_t mic_base[] = {{0, 0}, {0, 4}, {4, 8}, {12, 8}, {16, 4}, {16, 0}};
+        auto *base = lv_line_create(mic_btn);
+        lv_line_set_points(base, mic_base, sizeof(mic_base) / sizeof(mic_base[0]));
+        lv_obj_set_style_line_width(base, 2, 0);
+        lv_obj_set_style_line_color(base, lv_color_white(), 0);
+        lv_obj_align(base, LV_ALIGN_CENTER, 0, 6);
+        lv_obj_remove_flag(base, LV_OBJ_FLAG_CLICKABLE);
+        mic_slash = add_call_slash(mic_btn);
+        camera_btn = video ? call_disc(overlay, 108, 296, 46, theme.surface_hi, WI_VIDEO, &font_icons_28, [](lv_event_t *) {
+            if (phase.load() != Phase::Active || !camera_toggle_supported.load()) return;
+            camera_enabled.store(!camera_enabled.load());
+        }) : nullptr;
+        camera_slash = camera_btn ? add_call_slash(camera_btn) : nullptr;
         alarm_button = watch_ui::create_solid_pill(overlay, "关闭闹钟", theme.warn, theme.accent_fg, 126, 40);
-        lv_obj_align(alarm_button, LV_ALIGN_CENTER, 0, 40);
+        lv_obj_align(alarm_button, LV_ALIGN_TOP_MID, 0, 26);
         lv_obj_add_flag(alarm_button, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_event_cb(alarm_button, [](lv_event_t *) { watch_alarm::AlarmManager::get_instance().dismiss_ringing(); }, LV_EVENT_SHORT_CLICKED, nullptr);
         lv_obj_add_flag(mic_btn, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(mic_btn, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_flag(end, LV_OBJ_FLAG_CLICKABLE);
-        if (accept_btn) {
-            lv_obj_add_flag(accept_btn, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_add_event_cb(accept_btn, [](lv_event_t *) {
-                Phase expected = Phase::Ringing;
-                if (phase.compare_exchange_strong(expected, Phase::Connecting)) mic_selected.store(true);
-            }, LV_EVENT_SHORT_CLICKED, nullptr);
-        }
-        lv_obj_add_event_cb(mic_btn, [](lv_event_t *) {
-            if (phase.load() == Phase::Active) {
-                const bool next = !mic_selected.load();
-                mic_selected.store(next);
-                if (!next) mic_permitted.store(false);
-            }
-        }, LV_EVENT_SHORT_CLICKED, nullptr);
-        lv_obj_add_event_cb(end, [](lv_event_t *) { cancel(); }, LV_EVENT_SHORT_CLICKED, nullptr);
+        lv_obj_add_flag(hangup_btn, LV_OBJ_FLAG_HIDDEN);
+        if (camera_btn) lv_obj_add_flag(camera_btn, LV_OBJ_FLAG_HIDDEN);
         auto *timer = lv_timer_create(render_overlay, video ? 45 : 120, nullptr);
         if (!timer) {
             lv_obj_delete(overlay);
@@ -392,6 +453,7 @@ void websocket_event(void *arg, esp_event_base_t, int32_t event, void *opaque)
     const char *kind = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "type"));
     if (kind && std::strcmp(kind, "connected") == 0) {
         duplex.store(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "duplex")));
+        camera_toggle_supported.store(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "camera_toggle")));
         Phase expected = Phase::Connecting;
         if (phase.compare_exchange_strong(expected, Phase::Active)) call.was_connected.store(true);
     } else if (kind && std::strcmp(kind, "media_state") == 0 && duplex.load()) {
@@ -501,7 +563,10 @@ struct VoiceCapture {
 
     bool read(Frame &frame, bool cancel_echo) {
         auto &device = hal::AudioDevice::get_instance();
-        if (!cancel_echo) return device.read_voice_pcm(frame.data(), frame.size());
+        if (!cancel_echo) {
+            offset = chunk;
+            return device.read_voice_pcm(frame.data(), frame.size());
+        }
         if (!aec) {
             aec_config_t config{};
             config.mic_num = config.ref_num = config.out_num = 1;
@@ -569,10 +634,23 @@ const char *run_media(Call &call)
         if (!Agent::is_running()) return true;
         const auto result = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
         if (result && !*result) {
-            resume_agent = static_cast<bool>(Agent::call_function_sync(Agent::FunctionId::Suspend));
-            return resume_agent;
+            if (!Agent::call_function_sync(Agent::FunctionId::Suspend)) return false;
+            resume_agent = true;
+            const auto suspended = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
+            return suspended && *suspended;
         }
         return result && *result;
+    };
+    auto restore_agent = [&]() {
+        if (!resume_agent) return;
+        for (int attempt = 0; attempt < 3 && Agent::is_running(); ++attempt) {
+            if (Agent::call_function_sync(Agent::FunctionId::Resume)) {
+                resume_agent = false;
+                return;
+            }
+            ESP_LOGW(kTag, "XiaoZhi audio restore failed (attempt %d)", attempt + 1);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
     };
     if (audio_ready && !monitor) audio_ready = suspend_agent();
     const bool player_open = audio_ready && player->open({32, 2, 48000});
@@ -618,7 +696,10 @@ const char *run_media(Call &call)
                 if (call.link_open && phase.load() == Phase::Connecting && send_text(socket, call.token.c_str())) {
                     call.last_pong.store(esp_timer_get_time());
                     int64_t last_ping = 0;
-                    bool last_mic = false;
+                    MicState last_mic = MicState::Opening;
+                    auto last_mic_change = mic_change.load();
+                    int64_t next_capture_retry = 0;
+                    bool last_camera = true;
                     VoiceCapture capture;
                     int read_failures = 0;
                     unsigned sent_frames = 0;
@@ -631,6 +712,12 @@ const char *run_media(Call &call)
                         if (now - last_ping >= kPingUs) {
                             if (!send_text(socket, R"({"type":"ping"})")) break;
                             last_ping = now;
+                        }
+                        if (live && call.video && camera_toggle_supported.load() && last_camera != camera_enabled.load()) {
+                            last_camera = camera_enabled.load();
+                            if (!last_camera) watch_cloud::CloudClient::get_instance().stop_call_camera();
+                            if (!send_text(socket, last_camera ? R"({"type":"camera","enabled":true})"
+                                                                : R"({"type":"camera","enabled":false})")) break;
                         }
                         if (watch_alarm::AlarmManager::get_instance().is_ringing()) {
                             xQueueReset(call.incoming);
@@ -649,28 +736,54 @@ const char *run_media(Call &call)
                             }
                             speaking_before = speaking;
                         }
-                        if (monitor && live && !recorder_ready && mic_selected.load() && !ai_agents_conversation_active())
-                            recorder_ready = suspend_agent();
-                        const bool mic = live && mic_selected.load() && recorder_ready;
-                        if (mic != last_mic) {
-                            if (!send_text(socket, mic ? R"({"type":"mic","enabled":true})"
-                                                        : R"({"type":"mic","enabled":false})")) break;
-                            last_mic = mic;
-                        }
-                        if (live && mic && mic_permitted.load() && (duplex.load() || speaker.load() == Speaker::Watch)) {
-                            if (!capture.read(frame, duplex.load())) {
-                                if (++read_failures >= 5) { ESP_LOGW(kTag, "Microphone capture unavailable"); break; }
-                                vTaskDelay(pdMS_TO_TICKS(20));
-                                continue;
-                            }
+                        const bool selected = live && mic_selected.load();
+                        const bool agent_busy = monitor && !recorder_ready && ai_agents_conversation_active();
+                        auto next_mic = selected ? (agent_busy ? MicState::Busy : MicState::Opening) : MicState::Off;
+                        bool captured = false;
+                        if (!selected) {
                             read_failures = 0;
-                            if (mic_selected.load() && mic_permitted.load() && (duplex.load() || speaker.load() == Speaker::Watch) && connected() &&
-                                esp_websocket_client_send_bin(socket, reinterpret_cast<const char *>(frame.data()),
-                                                             sizeof(frame), pdMS_TO_TICKS(80)) != sizeof(frame)) break;
-                            if (++sent_frames % 250 == 0) ESP_LOGI(kTag, "Uplink frames=%u", sent_frames);
-                        } else {
-                            vTaskDelay(pdMS_TO_TICKS(10));
+                            next_capture_retry = 0;
+                        } else if (!agent_busy && now >= next_capture_retry) {
+                            if (monitor && !recorder_ready) recorder_ready = suspend_agent();
+                            if (recorder_ready && (duplex.load() || last_mic != MicState::Ready ||
+                                                   speaker.load() != Speaker::Browser)) {
+                                captured = capture.read(frame, duplex.load() && (!monitor || speaking));
+                            } else if (recorder_ready) {
+                                // The half-duplex peer owns the floor; keep our previously verified state.
+                                next_mic = MicState::Ready;
+                            }
+                            if (captured) {
+                                read_failures = 0;
+                                next_mic = MicState::Ready;
+                            } else if (next_mic != MicState::Ready && (!recorder_ready || ++read_failures >= 5)) {
+                                next_mic = MicState::Unavailable;
+                                next_capture_retry = now + 1000000;
+                                ESP_LOGW(kTag, "Microphone capture unavailable (ready=%d, monitor=%d)", recorder_ready, monitor);
+                            } else if (last_mic == MicState::Ready) {
+                                next_mic = MicState::Ready;
+                            }
+                        } else if (!agent_busy) {
+                            next_mic = MicState::Unavailable;
                         }
+                        if (!mic_selected.load()) next_mic = MicState::Off;
+                        const auto selection_change = mic_change.load();
+                        if (next_mic != last_mic || selection_change != last_mic_change) {
+                            const char *message = next_mic == MicState::Ready ? R"({"type":"mic","enabled":true})"
+                                : next_mic == MicState::Busy ? R"({"type":"mic","enabled":false,"state":"busy"})"
+                                : next_mic == MicState::Unavailable ? R"({"type":"mic","enabled":false,"state":"unavailable"})"
+                                : next_mic == MicState::Opening ? R"({"type":"mic","enabled":false,"state":"opening"})"
+                                : R"({"type":"mic","enabled":false,"state":"off"})";
+                            if (!send_text(socket, message)) break;
+                            mic_state.store(next_mic);
+                            last_mic = next_mic;
+                            last_mic_change = selection_change;
+                        }
+                        if (captured && next_mic == MicState::Ready && mic_selected.load() && mic_permitted.load() &&
+                            (duplex.load() || speaker.load() == Speaker::Watch) && connected()) {
+                            if (esp_websocket_client_send_bin(socket, reinterpret_cast<const char *>(frame.data()),
+                                sizeof(frame), pdMS_TO_TICKS(80)) != sizeof(frame)) break;
+                            if (++sent_frames == 1 || sent_frames % 250 == 0) ESP_LOGI(kTag, "Uplink frames=%u", sent_frames);
+                        } else vTaskDelay(pdMS_TO_TICKS(10));
                     }
                 }
                 if (esp_websocket_client_is_connected(socket)) send_text(socket, R"({"type":"end"})");
@@ -698,13 +811,7 @@ const char *run_media(Call &call)
         player->set_playback_silenced(after.state == media::PlayStatus::Paused);
         player->close();
     }
-    if (resume_agent) {
-        for (int attempt = 0; attempt < 3 && Agent::is_running(); ++attempt) {
-            if (Agent::call_function_sync(Agent::FunctionId::Resume)) break;
-            ESP_LOGW(kTag, "XiaoZhi audio restore failed (attempt %d)", attempt + 1);
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-    }
+    restore_agent();
     const std::string intended_url = initial_music.play_url.empty() ? initial_music.url : initial_music.play_url;
     const std::string current_url = after.play_url.empty() ? after.url : after.play_url;
     if ((call.mode == Mode::Monitor || !call.was_connected.load()) && paused && after.state == media::PlayStatus::Paused &&
@@ -751,6 +858,7 @@ void call_task(void *)
         speaker.store(Speaker::None);
         mic_selected.store(false);
         mic_permitted.store(false);
+        mic_state.store(MicState::Off);
         phase.store(Phase::Idle);
         ESP_LOGI(kTag, "Intercom released");
     }
@@ -783,6 +891,9 @@ void invite(const std::string &token, bool video, bool monitor, const DeclineCal
     current_token = token;
     duplex.store(false);
     browser_mic.store(false);
+    camera_toggle_supported.store(false);
+    camera_enabled.store(true);
+    mic_state.store(MicState::Opening);
     mode.store(presentation);
     mic_selected.store(monitor);
     phase.store(monitor ? Phase::Connecting : Phase::Ringing);
@@ -828,6 +939,11 @@ bool video_call()
     return connected() && mode.load() == Mode::Video;
 }
 
+bool video_camera_enabled()
+{
+    return video_call() && camera_enabled.load();
+}
+
 namespace {
 lv_obj_t *view_page = nullptr;
 lv_obj_t *view_status = nullptr;
@@ -865,17 +981,20 @@ void refresh_view(lv_timer_t *)
     const char *text = confirming ? "结束远程查看？" : live ? "远程查看中" : "正在连接远程查看";
     if (std::strcmp(lv_label_get_text(view_status), text)) lv_label_set_text(view_status, text);
     lv_obj_set_flag(talk_icon, LV_OBJ_FLAG_HIDDEN, confirming || !monitor_talking());
-    const char *audio = confirming ? "结束后将关闭摄像头与对讲" : !audio_connected ? "手表麦克风未接入" :
-        monitor_mic_on() ? "手表麦克风已开" : "手表麦克风已关";
+    const auto current_mic = mic_state.load();
+    const char *audio = confirming ? "结束后将关闭摄像头与对讲" : !audio_connected ? "仅查看画面" :
+        !mic_selected.load() ? "设备麦克风已关闭" : current_mic == MicState::Ready ? "现场声音已开启" :
+        current_mic == MicState::Busy ? "小智正在使用麦克风" : current_mic == MicState::Unavailable ?
+        "设备麦克风暂不可用" : "正在接入现场声音";
     if (std::strcmp(lv_label_get_text(view_mic_status), audio)) lv_label_set_text(view_mic_status, audio);
     auto *mic_label = lv_obj_get_child(view_mic, 0);
-    const char *mic = confirming ? "继续查看" : monitor_mic_on() ? "关闭收音" : "开启收音";
+    const char *mic = confirming ? "继续查看" : mic_selected.load() ? "关闭收音" : "开启收音";
     if (std::strcmp(lv_label_get_text(mic_label), mic)) lv_label_set_text(mic_label, mic);
     lv_obj_set_flag(view_mic, LV_OBJ_FLAG_HIDDEN, !show_secondary_action);
-    const int16_t end_offset = show_secondary_action ? 57 : 0;
-    if (lv_obj_get_style_x(view_stop, LV_PART_MAIN) != end_offset) {
-        lv_obj_align(view_stop, LV_ALIGN_CENTER, end_offset, 78);
-    }
+    lv_obj_align(view_mic, LV_ALIGN_CENTER, confirming ? -57 : 0, confirming ? 97 : 62);
+    lv_obj_align(view_stop, LV_ALIGN_CENTER, confirming ? 57 : 0, 114 - (confirming ? 17 : 0));
+    lv_obj_set_height(view_mic, confirming ? 48 : 42);
+    lv_obj_set_height(view_stop, confirming ? 48 : 44);
     auto *label = lv_obj_get_child(view_stop, 0);
     const char *end = confirming ? "确认结束" : "结束查看";
     if (std::strcmp(lv_label_get_text(label), end)) lv_label_set_text(label, end);
@@ -886,7 +1005,7 @@ void refresh_view(lv_timer_t *)
 } // namespace
 
 bool monitor_page_visible() { return monitor_fullscreen.load(); }
-bool monitor_mic_on() { return mode.load() == Mode::Monitor && connected() && mic_selected.load(); }
+bool monitor_mic_on() { return mode.load() == Mode::Monitor && connected() && mic_selected.load() && mic_state.load() == MicState::Ready; }
 bool monitor_talking() { return mode.load() == Mode::Monitor && connected() && (browser_mic.load() || speaker.load() == Speaker::Browser); }
 
 void show_monitor_page(bool confirm_stop)
@@ -932,6 +1051,7 @@ void show_monitor_page(bool confirm_stop)
             else if (connected()) {
                 mic_selected.store(!mic_selected.load());
                 if (!mic_selected.load()) mic_permitted.store(false);
+                mic_change.fetch_add(1);
             }
             refresh_view(nullptr);
         }, LV_EVENT_SHORT_CLICKED, nullptr);

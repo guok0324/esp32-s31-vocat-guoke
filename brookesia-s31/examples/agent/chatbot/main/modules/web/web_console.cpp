@@ -1782,7 +1782,7 @@ int WebConsole::pairing_seconds_left(const std::string &code)
     return remaining > 0 ? static_cast<int>((remaining + 999999) / 1000000) : 0;
 }
 
-void WebConsole::stop()
+bool WebConsole::stop()
 {
     {
         std::lock_guard<std::mutex> lock(s_lan_mu);
@@ -1803,6 +1803,7 @@ void WebConsole::stop()
     stop_server(s_stream_srv, kStreamPort);
     stop_server(s_ctrl_srv, kControlPort);
     if (!s_ctrl_srv && !s_stream_srv) ESP_LOGI(TAG, "Web Master Console stopped");
+    return s_ctrl_srv == nullptr;
 }
 
 bool WebConsole::is_running() const
