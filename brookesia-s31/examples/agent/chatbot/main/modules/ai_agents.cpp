@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,6 +21,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "brookesia/lib_utils/function_guard.hpp"
 #include "brookesia/service_manager.hpp"
@@ -34,6 +36,7 @@
 #include "modules/camera_capture.hpp"
 #include "modules/hw_jpeg.hpp"
 #include "modules/media/music_session.hpp"
+#include "modules/storage/storage_manager.hpp"
 #include "modules/alarm/alarm_manager.hpp"
 #include "modules/weather/weather_service.hpp"
 #include "modules/cloud/cloud_client.hpp"
@@ -87,25 +90,27 @@ namespace {
 constexpr const char *CAMERA_OPEN_TOOL_NAME = "Camera.Open";
 constexpr const char *CAMERA_CLOSE_TOOL_NAME = "Camera.Close";
 constexpr const char *CAMERA_TAKE_PHOTO_TOOL_NAME = "Camera.TakePhoto";
+constexpr const char *CAMERA_INSPECT_TOOL_NAME = "Camera.Inspect";
 constexpr const char *CAMERA_TOOL_PARAM_QUESTION = "Question";
-constexpr const char *CAMERA_DEFAULT_QUESTION = "What is in the image?";
+constexpr const char *CAMERA_DEFAULT_QUESTION = "请简要描述这张刚拍下来的照片。";
 constexpr uint16_t CAMERA_PREVIEW_WIDTH = 640;
 constexpr uint16_t CAMERA_PREVIEW_HEIGHT = 480;
 constexpr uint8_t CAMERA_PHOTO_FPS = 15;
 constexpr uint8_t CAMERA_V4L2_BUFFER_COUNT = 2;
 constexpr uint32_t CAMERA_FETCH_TIMEOUT_MS = 5000;
 constexpr uint32_t CAMERA_EXPLAIN_TIMEOUT_MS = 15000;
+constexpr uint32_t CAMERA_UI_READY_TIMEOUT_MS = 4500;
 constexpr int CAMERA_SINK_INDEX = 0;
 
 using CameraDeviceInfo = DeviceHelper::CameraDeviceInfos::value_type;
 
 std::mutex camera_mutex;
+std::mutex camera_mcp_mutex;
 std::mutex camera_frame_mutex;
 std::condition_variable camera_frame_cv;
 std::vector<uint8_t> camera_frame_data;
 bool camera_frame_ready = false;
 bool camera_video_encoder_started = false;
-bool camera_opened_by_mcp = false;
 std::atomic_bool camera_video_decoder_started = false;
 std::atomic_bool camera_preview_enabled = false;
 std::mutex camera_preview_mutex;
@@ -238,6 +243,7 @@ static bool add_watch_mcp_tools();
 static service::FunctionResult camera_open_callback(service::FunctionParameterMap &&params);
 static service::FunctionResult camera_close_callback(service::FunctionParameterMap &&params);
 static service::FunctionResult camera_take_photo_callback(service::FunctionParameterMap &&params);
+static service::FunctionResult camera_inspect_callback(service::FunctionParameterMap &&params);
 static bool ensure_camera_video_encoder_started(std::string &error_message);
 static bool ensure_camera_video_decoder_started(std::string &error_message);
 static void close_camera_video_pipeline();
@@ -1510,7 +1516,10 @@ void AI_Agents::process_emote_when_emote_got()
         }
 
         EmoteHelper::call_function_async(
-            EmoteHelper::FunctionId::InsertAnimation, emote, emote_animation_duration_ms_
+            EmoteHelper::FunctionId::InsertAnimation, emote, emote_animation_duration_ms_,
+            [](service::FunctionResult &&result) {
+                if (!result.success) BROOKESIA_LOGW("Agent expression failed: %1%", result.error_message);
+            }
         );
     };
     auto connection = AgentHelper::subscribe_event(AgentHelper::EventId::EmoteGot, slot);
@@ -1777,7 +1786,7 @@ static bool add_camera_mcp_tool()
     mcp_utils::CustomTool camera_open_tool = {
         .schema = {
             .name = CAMERA_OPEN_TOOL_NAME,
-            .description = "Open the board camera and show camera preview when display preview is available.",
+            .description = "仅打开相机预览。拍照请调用 Camera.TakePhoto。看看我在做什么、看看我、识别画面请调用 Camera.Inspect。",
             .require_scheduler = false,
         },
         .callback = camera_open_callback,
@@ -1793,23 +1802,44 @@ static bool add_camera_mcp_tool()
     mcp_utils::CustomTool camera_take_photo_tool = {
         .schema = {
             .name = CAMERA_TAKE_PHOTO_TOOL_NAME,
-            .description = "Take a photo with the board camera and answer the question about it.",
+            .description = "拍照、拍一张：实际拍摄并保存到相册，再把照片发给小智识图，最后回表情页。用户明确要求只保存、不发送时，设 SaveOnly 为 true。",
             .parameters = {
                 {
                     .name = CAMERA_TOOL_PARAM_QUESTION,
-                    .description = "Question text.",
+                    .description = "用户附带的识图问题。普通拍照可省略。",
                     .type = service::FunctionValueType::String,
-                    .default_value = service::FunctionValue(std::string(CAMERA_DEFAULT_QUESTION)),
+                    .default_value = service::FunctionValue(std::string()),
+                },
+                {
+                    .name = "SaveOnly",
+                    .description = "Only save locally if explicitly requested.",
+                    .type = service::FunctionValueType::Boolean,
+                    .default_value = service::FunctionValue(false),
                 },
             },
             .require_scheduler = false,
         },
         .callback = camera_take_photo_callback,
     };
+    mcp_utils::CustomTool camera_inspect_tool = {
+        .schema = {
+            .name = CAMERA_INSPECT_TOOL_NAME,
+            .description = "回答看看我在干什么、看看镜头前有什么等问题。自动打开相机、拍一帧给小智识图并返回表情页。",
+            .parameters = {{
+                .name = CAMERA_TOOL_PARAM_QUESTION,
+                .description = "用户想确认的画面内容，例如镜头前的人在做什么。",
+                .type = service::FunctionValueType::String,
+                .default_value = service::FunctionValue(std::string("镜头前的人在做什么？")),
+            }},
+            .require_scheduler = false,
+        },
+        .callback = camera_inspect_callback,
+    };
     std::vector<mcp_utils::CustomTool> camera_tools;
     camera_tools.push_back(std::move(camera_open_tool));
     camera_tools.push_back(std::move(camera_close_tool));
     camera_tools.push_back(std::move(camera_take_photo_tool));
+    camera_tools.push_back(std::move(camera_inspect_tool));
 
     auto result = XiaoZhiHelper::call_function_sync<boost::json::array>(
                       XiaoZhiHelper::FunctionId::AddMCP_ToolsWithCustomFunction,
@@ -1828,30 +1858,18 @@ static bool add_camera_mcp_tool()
     return true;
 }
 
-static bool wait_for_camera_ui_ready(uint32_t min_new_frames, uint32_t timeout_ms, std::string &error_message)
+static bool wait_for_camera_ui_ready(std::string &error_message)
 {
-    const uint32_t base_frames = camera_capture::frame_count();
-    const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
-    bool saw_first_frame = false;
-    int64_t first_frame_us = 0;
+    const int64_t deadline_us = esp_timer_get_time() + CAMERA_UI_READY_TIMEOUT_MS * 1000LL;
 
     while (esp_timer_get_time() < deadline_us) {
-        const uint32_t cur_frames = camera_capture::frame_count();
-        const uint32_t delta = (cur_frames >= base_frames) ? (cur_frames - base_frames) : cur_frames;
-        if (camera_capture::is_running() && cur_frames > 0 && delta >= 1 && !saw_first_frame) {
-            saw_first_frame = true;
-            first_frame_us = esp_timer_get_time();
-        }
-        if (camera_capture::is_running() && delta >= min_new_frames &&
-                (!saw_first_frame || (esp_timer_get_time() - first_frame_us) >= 350000LL)) {
+        if (Display::get_instance().current_screen_name() == "Camera" && camera_capture::is_running() &&
+                camera_capture::frame_count() > 0) {
             return true;
         }
-        vTaskDelay(pdMS_TO_TICKS(40));
+        vTaskDelay(pdMS_TO_TICKS(25));
     }
 
-    if (camera_capture::is_running() && camera_capture::frame_count() > 0) {
-        return true;
-    }
     error_message = "Camera preview did not become ready in time";
     return false;
 }
@@ -1901,11 +1919,11 @@ static service::FunctionResult camera_open_callback(service::FunctionParameterMa
     BROOKESIA_LOG_TRACE_GUARD();
 
     (void)params;
-    std::lock_guard<std::mutex> lock(camera_mutex);
+    // Starting the Camera screen ends the legacy preview under camera_mutex.
+    // Keep that lock available to the capture worker while waiting for a frame.
+    std::lock_guard<std::mutex> lock(camera_mcp_mutex);
 
     show_emote_system_hint("正在打开摄像头...");
-    close_camera_video_pipeline();
-
     std::string active_app;
     std::string error_message;
     if (!Display::get_instance().open_app("camera", active_app, error_message, true)) {
@@ -1913,11 +1931,12 @@ static service::FunctionResult camera_open_callback(service::FunctionParameterMa
         return make_camera_error_result(error_message);
     }
 
-    if (!wait_for_camera_ui_ready(1, 2500, error_message)) {
-        BROOKESIA_LOGW("Camera UI preview not ready yet: %1%", error_message);
+    if (!wait_for_camera_ui_ready(error_message)) {
+        BROOKESIA_LOGW("Camera UI preview did not start: %1%", error_message);
+        return make_camera_error_result(error_message);
     }
 
-    camera_opened_by_mcp = true;
+    ESP_LOGI("VoCatCamera", "MCP camera open: preview ready");
     return service::FunctionResult {
         .success = true,
         .data = service::FunctionValue(std::string("Camera opened")),
@@ -1929,11 +1948,10 @@ static service::FunctionResult camera_close_callback(service::FunctionParameterM
     BROOKESIA_LOG_TRACE_GUARD();
 
     (void)params;
-    std::lock_guard<std::mutex> lock(camera_mutex);
+    std::lock_guard<std::mutex> lock(camera_mcp_mutex);
 
     show_emote_system_hint("关闭相机中");
-    camera_opened_by_mcp = false;
-    close_camera_video_pipeline();
+    camera_preview::end();
 
     std::string active_app;
     std::string error_message;
@@ -1948,16 +1966,39 @@ static service::FunctionResult camera_close_callback(service::FunctionParameterM
     };
 }
 
-static service::FunctionResult camera_take_photo_callback(service::FunctionParameterMap &&params)
+static service::FunctionResult explain_camera_photo(std::vector<uint8_t> photo, const std::string &question)
+{
+    struct Request {
+        std::vector<uint8_t> photo;
+        service::FunctionResult result;
+        SemaphoreHandle_t done = xSemaphoreCreateBinary();
+        ~Request() { if (done) vSemaphoreDelete(done); }
+    };
+    auto request = std::make_shared<Request>();
+    if (!request->done) return make_camera_error_result("XiaoZhi image recognition is busy");
+    request->photo = std::move(photo);
+    // The completion keeps the JPEG alive even if the caller's wait times out.
+    const bool queued = XiaoZhiHelper::call_function_async(
+        XiaoZhiHelper::FunctionId::ExplainImage,
+        service::RawBuffer(request->photo.data(), request->photo.size()), question,
+        [request](service::FunctionResult &&value) {
+            request->result = std::move(value);
+            xSemaphoreGive(request->done);
+        });
+    if (!queued || xSemaphoreTake(request->done, pdMS_TO_TICKS(CAMERA_EXPLAIN_TIMEOUT_MS)) != pdTRUE) {
+        return make_camera_error_result("XiaoZhi image recognition did not respond");
+    }
+    return std::move(request->result);
+}
+
+static service::FunctionResult capture_camera_photo(bool save, bool send, const std::string &question)
 {
     BROOKESIA_LOG_TRACE_GUARD();
 
-    std::unique_lock<std::mutex> lock(camera_mutex);
-    auto question = get_camera_question(params);
+    std::unique_lock<std::mutex> lock(camera_mcp_mutex);
+    const auto started_us = esp_timer_get_time();
 
     show_emote_system_hint("正在打开摄像头...");
-    close_camera_video_pipeline();
-
     std::string active_app;
     std::string error_message;
     if (!Display::get_instance().open_app("camera", active_app, error_message, true)) {
@@ -1967,7 +2008,6 @@ static service::FunctionResult camera_take_photo_callback(service::FunctionParam
     }
 
     auto return_to_emote = []() {
-        camera_opened_by_mcp = false;
         std::string active;
         std::string err;
         if (!Display::get_instance().open_app("emote", active, err, true)) {
@@ -1977,16 +2017,11 @@ static service::FunctionResult camera_take_photo_callback(service::FunctionParam
     };
     lib_utils::FunctionGuard return_emote_guard(return_to_emote);
 
-    if (!wait_for_camera_ui_ready(6, 4000, error_message)) {
+    if (!wait_for_camera_ui_ready(error_message)) {
         error_message = "Camera capture failed: " + error_message;
         BROOKESIA_LOGE("%1%", error_message);
         return make_camera_error_result(error_message);
     }
-
-    /* Let the user visibly see the live camera preview on screen before capturing & analyzing. */
-    vTaskDelay(pdMS_TO_TICKS(1200));
-    Display::get_instance().show_camera_status("正在分析画面...", 0);
-    vTaskDelay(pdMS_TO_TICKS(220));
 
     std::vector<uint8_t> frame_data;
     if (!capture_jpeg_from_camera_ui(frame_data, error_message)) {
@@ -1995,30 +2030,62 @@ static service::FunctionResult camera_take_photo_callback(service::FunctionParam
         return make_camera_error_result(error_message);
     }
 
-    /* Return to Emote page right after taking the photo and release camera ownership
-       before waiting on cloud vision recognition. */
     return_to_emote();
     return_emote_guard.release();
     lock.unlock();
 
+    bool saved = false;
+    if (save) {
+        std::string path;
+        saved = storage::save_photo(frame_data.data(), frame_data.size(), path);
+        if (saved) {
+            ESP_LOGI("VoCatCamera", "MCP photo saved (%u bytes, %lld ms)",
+                     static_cast<unsigned>(frame_data.size()), (esp_timer_get_time() - started_us) / 1000);
+        }
+    }
+    if (!send) {
+        if (!saved) return make_camera_error_result("照片保存失败，请检查可用空间");
+        show_emote_system_hint("照片已保存");
+        return service::FunctionResult{
+            .success = true,
+            .data = service::FunctionValue(std::string("已拍照并保存到设备相册")),
+        };
+    }
+
     show_emote_system_hint("正在分析画面...");
 
-    auto explain_result = XiaoZhiHelper::call_function_sync<std::string>(
-                              XiaoZhiHelper::FunctionId::ExplainImage,
-                              service::RawBuffer(frame_data.data(), frame_data.size()),
-                              question,
-                              service::helper::Timeout(CAMERA_EXPLAIN_TIMEOUT_MS)
-                          );
-    if (!explain_result) {
-        error_message = "Vision recognition failed: " + explain_result.error();
+    auto explanation = explain_camera_photo(std::move(frame_data), question);
+    const std::string *description = explanation.data ? std::get_if<std::string>(&*explanation.data) : nullptr;
+    if (!explanation.success || !description || description->empty()) {
+        error_message = "Vision recognition failed: " + explanation.error_message;
         BROOKESIA_LOGE("%1%", error_message);
         show_emote_system_hint("识图失败");
+        if (saved) {
+            return service::FunctionResult{
+                .success = true,
+                .data = service::FunctionValue(std::string("已保存照片，但发送给小智识图失败。")),
+            };
+        }
         return make_camera_error_result(error_message);
     }
+    ESP_LOGI("VoCatCamera", "MCP vision response received (saved=%d)", saved);
+    const std::string status = save ? (saved ? "照片已保存并发送给小智。" : "照片已发送给小智，相册保存失败。") : "";
     return service::FunctionResult {
         .success = true,
-        .data = service::FunctionValue(std::move(explain_result.value())),
+        .data = service::FunctionValue(status + *description),
     };
+}
+
+static service::FunctionResult camera_take_photo_callback(service::FunctionParameterMap &&params)
+{
+    const auto it = params.find("SaveOnly");
+    const auto *save_only = it != params.end() ? std::get_if<bool>(&it->second) : nullptr;
+    return capture_camera_photo(true, !(save_only && *save_only), get_camera_question(params));
+}
+
+static service::FunctionResult camera_inspect_callback(service::FunctionParameterMap &&params)
+{
+    return capture_camera_photo(false, true, get_camera_question(params));
 }
 
 static bool ensure_camera_video_encoder_started(std::string &error_message)
@@ -2542,12 +2609,16 @@ static service::FunctionResult app_open_callback(service::FunctionParameterMap &
     };
 }
 
-static service::FunctionResult music_search_callback(service::FunctionParameterMap &&params)
+static service::FunctionResult show_mcp_music_search(const std::string &query, const std::string &source,
+        bool local_miss = false)
 {
-    const std::string query = get_string_param(params, "query");
-    const std::string source = get_string_param(params, "source", "auto");
-    show_emote_system_hint("搜索音乐中");
+    show_emote_system_hint(local_miss ? "本地没有这首歌，正在搜索在线曲库" : "搜索音乐中");
     const auto sr = media::MusicSession::get_instance().search_sync(query, source);
+    ESP_LOGI("VoCatMusic", "MCP search: %s (%u results)", sr.ok ? "ok" : "failed",
+             static_cast<unsigned>(sr.candidates.size()));
+    if (source == "online" || (!sr.candidates.empty() && sr.candidates.front().source == media::MusicSource::Online)) {
+        Display::get_instance().show_music_search(query, sr.candidates.empty() ? nullptr : &sr.candidates.front(), sr.error);
+    }
     boost::json::array cands;
     for (const auto &c : sr.candidates) {
         cands.push_back(track_to_json(c));
@@ -2558,6 +2629,10 @@ static service::FunctionResult music_search_callback(service::FunctionParameterM
         {"candidates", std::move(cands)},
         {"error", sr.error},
     };
+    if (sr.ok && !sr.candidates.empty() && sr.candidates.front().source == media::MusicSource::Online) {
+        resp["next_step"] = local_miss ? "本地没有这首歌，已在网上找到。询问用户在线播放还是下载。" :
+                            "询问用户在线播放还是下载，等用户明确选择后再调用播放或下载工具。";
+    }
     return service::FunctionResult{
         .success = sr.ok,
         .error_message = sr.ok ? std::string{} : sr.error,
@@ -2565,21 +2640,64 @@ static service::FunctionResult music_search_callback(service::FunctionParameterM
     };
 }
 
+static service::FunctionResult music_search_callback(service::FunctionParameterMap &&params)
+{
+    return show_mcp_music_search(get_string_param(params, "query"),
+                                 to_lower_ascii(get_string_param(params, "source", "online")));
+}
+
+static service::FunctionResult music_list_callback(service::FunctionParameterMap &&)
+{
+    const auto tracks = media::MusicSession::get_instance().scan_local_tracks();
+    ESP_LOGI("VoCatMusic", "MCP local list: %u tracks", static_cast<unsigned>(tracks.size()));
+    boost::json::array candidates;
+    for (const auto &track : tracks) {
+        if (candidates.size() == 12) break;
+        candidates.push_back(boost::json::object{{"track_id", track.track_id}, {"title", track.title}, {"source", track.source_label}});
+    }
+    return service::FunctionResult{
+        .success = true,
+        .data = service::FunctionValue(boost::json::serialize(boost::json::object{
+            {"count", tracks.size()}, {"tracks", std::move(candidates)}
+        })),
+    };
+}
+
 static service::FunctionResult music_play_callback(service::FunctionParameterMap &&params)
 {
     const std::string track_id = get_string_param(params, "track_id");
     const std::string query = get_string_param(params, "query");
-    const std::string source = get_string_param(params, "source", "auto");
+    const std::string source = to_lower_ascii(get_string_param(params, "source", "auto"));
     show_emote_system_hint("播放音乐中");
 
+    auto &music = media::MusicSession::get_instance();
     media::PlayCommandResult res{};
     if (!track_id.empty()) {
-        res = media::MusicSession::get_instance().play_track_id(track_id, true);
-    } else if (!query.empty()) {
-        res = media::MusicSession::get_instance().play_query(query, source, true);
-    } else {
-        res = media::MusicSession::get_instance().control("play");
+        res = music.play_track_id(track_id, false);
     }
+    if (!res.ok && !query.empty()) {
+        if (source.empty() || source == "auto") {
+            auto local = music.search_sync(query, "local");
+            if (local.candidates.empty()) return show_mcp_music_search(query, "online", true);
+            const auto &first = local.candidates.front();
+            if (local.candidates.size() == 1 || to_lower_ascii(first.title) == to_lower_ascii(query)) {
+                res = music.play_track_id(first.track_id, false);
+            } else {
+                res.ok = true;
+                res.status = "choose";
+                res.snapshot = music.snapshot(false);
+                res.candidates = std::move(local.candidates);
+            }
+        } else {
+            res = music.play_query(query, source, false);
+        }
+    } else if (track_id.empty() && query.empty()) {
+        res = music.control("play");
+    }
+    if (res.ok && res.status != "choose") {
+        Display::get_instance().show_music_player(res.snapshot.source == media::MusicSource::Bluetooth);
+    }
+    ESP_LOGI("VoCatMusic", "MCP play: %s (%s)", res.ok ? "ok" : "failed", res.status.c_str());
 
     boost::json::object resp{
         {"ok", res.ok},
@@ -2617,6 +2735,9 @@ static service::FunctionResult music_control_callback(service::FunctionParameter
     else show_emote_system_hint("控制播放中");
 
     const auto res = media::MusicSession::get_instance().control(action);
+    if (res.ok && (low_act == "resume" || low_act == "play")) {
+        Display::get_instance().show_music_player(res.snapshot.source == media::MusicSource::Bluetooth);
+    }
     boost::json::object resp = snapshot_to_json(res.snapshot);
     resp["ok"] = res.ok;
     resp["action"] = action;
@@ -2810,7 +2931,7 @@ static bool add_watch_mcp_tools()
     tools.push_back(mcp_utils::CustomTool{
         .schema = {
             .name = "App.Open",
-            .description = "Open a watch app screen. Allowed app_id: emote, launcher, control_center, notifications, minus_one, alarm, weather, music, album, camera, files, timer, game, settings, wifi, about.",
+            .description = "打开应用。相册是 album。打开相机用 Camera.Open，拍照用 Camera.TakePhoto，问镜头里的内容用 Camera.Inspect。应用名：emote, launcher, control_center, notifications, minus_one, alarm, weather, music, album, files, timer, game, settings, wifi, about.",
             .parameters = {
                 {
                     .name = "app_id",
@@ -2825,7 +2946,7 @@ static bool add_watch_mcp_tools()
     tools.push_back(mcp_utils::CustomTool{
         .schema = {
             .name = "Music.Search",
-            .description = "Search songs in local SD card or online music catalog and return candidate track_ids.",
+            .description = "搜索音乐。默认搜在线曲库并打开结果页，等用户选择在线播放或下载。只搜索时不要自动播放或下载。返回候选 track_id。",
             .parameters = {
                 {
                     .name = "query",
@@ -2836,7 +2957,7 @@ static bool add_watch_mcp_tools()
                     .name = "source",
                     .description = "Search source: local, online, or auto.",
                     .type = service::FunctionValueType::String,
-                    .default_value = service::FunctionValue(std::string("auto")),
+                    .default_value = service::FunctionValue(std::string("online")),
                 },
             },
             .require_scheduler = false,
@@ -2845,18 +2966,26 @@ static bool add_watch_mcp_tools()
     });
     tools.push_back(mcp_utils::CustomTool{
         .schema = {
+            .name = "Music.List",
+            .description = "查看设备上有哪些音乐，列出本地曲库和歌曲编号。",
+            .require_scheduler = false,
+        },
+        .callback = music_list_callback,
+    });
+    tools.push_back(mcp_utils::CustomTool{
+        .schema = {
             .name = "Music.Play",
-            .description = "Play a song by validated track_id or search query, and open the music player screen.",
+            .description = "播放音乐并打开播放器。用户直接说歌名时必须传 query，默认先找本地，找不到便搜索在线并等待用户决定。track_id 只能用本轮查询返回的有效编号。不指定歌曲时续播。",
             .parameters = {
                 {
                     .name = "track_id",
-                    .description = "Track ID returned by Music.Search (optional if query is given).",
+                    .description = "Exact ID from this conversation's search or list. Omit when the user supplies a title.",
                     .type = service::FunctionValueType::String,
                     .default_value = service::FunctionValue(std::string("")),
                 },
                 {
                     .name = "query",
-                    .description = "Song title or keyword to search and play (optional if track_id is given).",
+                    .description = "Use the song title exactly as requested, including punctuation, e.g. 12.31.",
                     .type = service::FunctionValueType::String,
                     .default_value = service::FunctionValue(std::string("")),
                 },
@@ -2897,7 +3026,7 @@ static bool add_watch_mcp_tools()
     tools.push_back(mcp_utils::CustomTool{
         .schema = {
             .name = "Music.Download",
-            .description = "Download an online track to SD card by validated track_id (or the active/last online song if omitted).",
+            .description = "仅在用户明确选择下载后，将在线歌曲保存到 SD 卡。track_id 留空时使用最近的在线歌曲。",
             .parameters = {
                 {
                     .name = "track_id",
@@ -3029,7 +3158,6 @@ void end()
     }
 
     close_camera_video_pipeline();
-    camera_opened_by_mcp = false;
     BROOKESIA_LOGI("Camera preview stopped");
 }
 

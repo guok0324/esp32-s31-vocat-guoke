@@ -234,7 +234,9 @@ void MusicSession::remember_track_locked(const TrackItem &item)
 std::vector<TrackItem> MusicSession::scan_local_tracks(size_t max_sd)
 {
     std::vector<TrackItem> tracks;
-    if (storage::mount()) {
+    storage::mount();
+    storage::SdAccess sd;
+    if (sd) {
         auto scan_dir = [&](const std::string &dir_path, const char *url_prefix, const char *src_label) {
             if (tracks.size() >= max_sd) return;
             const size_t remaining = max_sd - tracks.size();

@@ -546,7 +546,9 @@ void ScreenAlbum::confirm_delete_current()
     lv_image_cache_drop(&photo_dsc_);
     photo_pixels_.reset();
 
-    if (std::remove(victim.c_str()) != 0) {
+    const bool on_sd = victim.starts_with("/sdcard/");
+    storage::SdAccess sd(on_sd);
+    if ((on_sd && !sd) || std::remove(victim.c_str()) != 0) {
         BROOKESIA_LOGW("Album: failed to remove %1%", victim);
         return;
     }
@@ -614,10 +616,11 @@ void ScreenAlbum::scan_media()
 
     if (!Display::get_instance().send_storage_task([this, pdir, vdir, gen, req]() {
         if (gen->load() != req) return;
+        storage::SdAccess sd;
         std::vector<MediaItem> found;
 
         auto scan_folder = [&](const std::string &dir_path, MediaType want_type) {
-            if (dir_path.empty()) return;
+            if (dir_path.empty() || (dir_path.starts_with("/sdcard/") && !sd)) return;
             DIR *dir = opendir(dir_path.c_str());
             if (!dir) return;
             while (const auto *ent = readdir(dir)) {
@@ -1195,6 +1198,14 @@ void ScreenAlbum::step_video_frame()
             }
         });
     });
+}
+
+void ScreenAlbum::on_storage_changed()
+{
+    if (!is_active_.load()) return;
+    close_delete_modal();
+    show_grid_view(false);
+    scan_media();
 }
 
 bool ScreenAlbum::on_enter(const std::string &from_state, const std::string &action)

@@ -276,11 +276,12 @@ void async_record_task(void *arg)
 {
     auto *self = static_cast<ScreenCamera *>(arg);
     const uint32_t generation = s_preview_generation.load(std::memory_order_relaxed);
-    const int idx = next_video_index();
+    storage::SdAccess sd;
+    const int idx = sd ? next_video_index() : 0;
     char path[96];
     snprintf(path, sizeof(path), "%s/rec_%04d.mjpg", storage::record_dir().c_str(), idx);
     const std::string partial_path = std::string(path) + ".part";
-    FILE *f = fopen(partial_path.c_str(), "wb");
+    FILE *f = sd ? fopen(partial_path.c_str(), "wb") : nullptr;
     uint16_t *frame_buf = f ? static_cast<uint16_t *>(heap_caps_aligned_alloc(
                                 camera_capture::kFrameAlign, camera_capture::kFrameBytes, MALLOC_CAP_SPIRAM)) : nullptr;
     uint32_t frames_written = 0;
@@ -288,7 +289,7 @@ void async_record_task(void *arg)
     const int64_t t_start_us = esp_timer_get_time();
     int last_sec = -1;
 
-    while (write_ok && s_recording.load(std::memory_order_acquire)) {
+    while (write_ok && storage::sd_ready() && s_recording.load(std::memory_order_acquire)) {
         const int64_t t_frame_us = esp_timer_get_time();
         bool copied = false;
         {
@@ -331,7 +332,7 @@ void async_record_task(void *arg)
     bool saved = false;
     if (f != nullptr) {
         const int closed = fclose(f);
-        if (write_ok && closed == 0 && frames_written > 0) {
+        if (write_ok && closed == 0 && frames_written > 0 && storage::sd_ready()) {
             saved = rename(partial_path.c_str(), path) == 0;
         }
         if (!saved) {

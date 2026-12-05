@@ -38,6 +38,7 @@
 #include "modules/diag/i2c_probe.hpp"
 #include "modules/power/battery.hpp"
 #include "modules/storage/storage_manager.hpp"
+#include "modules/media/music_session.hpp"
 #include "modules/storage/sd_card.hpp"
 
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
@@ -54,9 +55,16 @@ bool ai_agents_is_any_music_playing();
 namespace {
 touch_channel_handle_t s_shell_electrode = nullptr;
 std::atomic<int64_t> s_shell_reaction_started_us{0};
-const char *s_shell_previous_face = "neutral";
-// The installed "loving" asset is Happy.eaf, 43 frames at 20 FPS.
+std::atomic<int64_t> s_shell_activity_us{0};
+std::atomic_bool s_shell_sleeping{false};
+// These looping clips are stored at 20 FPS in anim_icon.
 constexpr int64_t kLovingCycleUs = 43 * 50000LL;
+constexpr int64_t kShockedCycleUs = 35 * 50000LL;
+constexpr int64_t kConfusedCycleUs = 78 * 50000LL;
+constexpr int64_t kShellPollUs = 10000;
+constexpr int64_t kDoubleTapUs = 400000;
+constexpr int64_t kPettingHoldUs = 500000;
+constexpr int64_t kEmoteIdleUs = 60000000;
 
 constexpr int64_t shell_reaction_end(int64_t started, int64_t released)
 {
@@ -75,13 +83,61 @@ bool can_show_shell_reaction()
            !ai_agents_conversation_active() && !ai_agents_is_any_music_playing();
 }
 
+void play_shell_reaction(const char *face)
+{
+    using Emote = esp_brookesia::service::helper::ExpressionEmote;
+    int64_t idle = 0;
+    if (!s_shell_reaction_started_us.compare_exchange_strong(idle, -1)) return;
+    if (!Display::get_instance().send_display_task([face] {
+            if (!can_show_shell_reaction() || !Emote::is_running() ||
+                !Emote::call_function_async(Emote::FunctionId::SetEmoji, face,
+                [face](esp_brookesia::service::FunctionResult &&result) {
+                    s_shell_reaction_started_us.store(result.success ? esp_timer_get_time() : 0);
+                    if (result.success) {
+                        s_shell_sleeping.store(false);
+                        ESP_LOGI("VoCatIO", "Shell expression: %s", face);
+                    }
+                })) s_shell_reaction_started_us.store(0);
+        })) s_shell_reaction_started_us.store(0);
+}
+
+void update_shell_idle(int64_t now)
+{
+    static int64_t next_check = 0;
+    if (now < next_check) return;
+    next_check = now + 500000;
+    const auto activity = s_shell_activity_us.load();
+    const bool should_sleep = now - activity >= kEmoteIdleUs;
+    if (!should_sleep && !s_shell_sleeping.load()) return;
+    using Emote = esp_brookesia::service::helper::ExpressionEmote;
+    if (!can_show_shell_reaction() || !Emote::is_running()) return;
+    Display::get_instance().send_display_task([activity, should_sleep] {
+        if (s_shell_activity_us.load() != activity || s_shell_reaction_started_us.load() ||
+            !can_show_shell_reaction()) return;
+        using NativeEmote = esp_brookesia::expression::Emote;
+        const bool sleep_visible = NativeEmote::get_instance().boot_face() == NativeEmote::BootFace::Sleepy;
+        if (sleep_visible == should_sleep) {
+            s_shell_sleeping.store(should_sleep);
+        } else if (Emote::call_function_async(Emote::FunctionId::SetEmoji, should_sleep ? "sleepy" : "neutral")) {
+            s_shell_sleeping.store(should_sleep);
+            ESP_LOGI("VoCatIO", "Shell idle face: %s", should_sleep ? "sleepy" : "neutral");
+        } else {
+            s_shell_sleeping.store(!should_sleep);
+        }
+    });
+}
+
 void poll_shell_touch(void *)
 {
     using Emote = esp_brookesia::service::helper::ExpressionEmote;
-    static int samples = 0;
+    static int64_t edge_us = 0;
     static bool touched = false;
-    static bool accepted_hold = false;
+    static bool petting = false;
+    static int64_t pressed_us = 0;
+    static int64_t first_tap_us = 0;
     static int64_t released_us = 0;
+    static int64_t reaction_cycle_us = kLovingCycleUs;
+    static int64_t release_threshold = 0;
     static int64_t idle_q8 = 0;
     static int64_t noise_q8 = 0;
     static unsigned settling = 0;
@@ -90,62 +146,84 @@ void poll_shell_touch(void *)
     if (touch_channel_read_data(s_shell_electrode, TOUCH_CHAN_DATA_TYPE_SMOOTH, smooth) != ESP_OK || !smooth[0]) return;
 
     const auto sample_q8 = int64_t(smooth[0]) * 256;
-    if (settling < 12) {
+    constexpr unsigned settling_samples = 600000 / kShellPollUs;
+    if (settling < settling_samples) {
         if (!settling) idle_q8 = sample_q8;
         const auto drift = sample_q8 - idle_q8;
         idle_q8 += drift / 4;
         noise_q8 += (std::abs(drift) - noise_q8) / 4;
-        if (++settling == 12) ESP_LOGI("VoCatIO", "Shell touch calibrated: idle=%lld noise=%lld", idle_q8 / 256, noise_q8 / 256);
+        if (++settling == settling_samples) ESP_LOGI("VoCatIO", "Shell touch calibrated: idle=%lld noise=%lld", idle_q8 / 256, noise_q8 / 256);
         return;
     }
     // Slow idle tracking also detects presses smaller than the peripheral's hardware benchmark threshold.
     const auto delta = sample_q8 - idle_q8;
     const auto press = std::max({int64_t(4 * 256), idle_q8 / 256, 6 * noise_q8});
-    const bool active = delta >= (touched ? press / 2 : press);
-    if (!touched && !active) {
-        idle_q8 += delta / 64;
-        noise_q8 += (std::abs(delta) - noise_q8) / 64;
+    const bool active = delta >= (touched ? release_threshold : press);
+    if (!touched && !edge_us && !first_tap_us && delta < press / 2) {
+        // Track slow drift without treating the start of a brush as background noise.
+        const auto idle_delta = std::max(delta, -press / 2);
+        idle_q8 += idle_delta / 320;
+        noise_q8 += (std::abs(idle_delta) - noise_q8) / 320;
     }
-    samples = active == touched ? 0 : samples + 1;
-    if (samples >= 2) {
-        samples = 0;
+    if (active == touched) {
+        edge_us = 0;
+    } else if (!edge_us) {
+        edge_us = now;
+    } else {
         touched = active;
-        int64_t idle = 0;
-        if (touched && s_shell_reaction_started_us.compare_exchange_strong(idle, -1)) {
-            accepted_hold = true;
-            if (!Display::get_instance().send_display_task([] {
-                if (!can_show_shell_reaction() || !Emote::is_running()) {
-                    s_shell_reaction_started_us.store(0);
-                    return;
-                }
-                using NativeEmote = esp_brookesia::expression::Emote;
-                const auto face = NativeEmote::get_instance().boot_face();
-                s_shell_previous_face = face == NativeEmote::BootFace::Sleepy ? "sleepy" :
-                                        face == NativeEmote::BootFace::Idle ? "idle" : "neutral";
-                const auto on_playing = [](esp_brookesia::service::FunctionResult &&result) {
-                        s_shell_reaction_started_us.store(result.success ? esp_timer_get_time() : 0);
-                        if (result.success) ESP_LOGI("VoCatIO", "Shell petting reaction");
-                        else ESP_LOGW("VoCatIO", "Shell petting expression failed: %s", result.error_message.c_str());
-                };
-                if (!Emote::call_function_async(Emote::FunctionId::SetEmoji, "loving", on_playing)) {
-                    s_shell_reaction_started_us.store(0);
-                }
-            })) s_shell_reaction_started_us.store(0);
-        } else if (!touched && accepted_hold) {
-            accepted_hold = false;
+        if (touched) {
+            release_threshold = press / 2;
+            pressed_us = !s_shell_reaction_started_us.load() && can_show_shell_reaction() ? edge_us : 0;
+            if (pressed_us) s_shell_activity_us.store(now);
+        } else if (petting) {
+            petting = false;
             released_us = now;
+            s_shell_activity_us.store(now);
+        } else if (pressed_us) {
+            if (!can_show_shell_reaction()) {
+                first_tap_us = 0;
+            } else if (edge_us - pressed_us >= kPettingHoldUs) {
+                first_tap_us = 0;
+                released_us = edge_us;
+                reaction_cycle_us = kLovingCycleUs;
+                play_shell_reaction("loving");
+            } else if (first_tap_us && pressed_us - first_tap_us <= kDoubleTapUs) {
+                first_tap_us = 0;
+                reaction_cycle_us = kConfusedCycleUs;
+                play_shell_reaction("confused");
+            } else first_tap_us = edge_us;
+            pressed_us = 0;
+        }
+        edge_us = 0;
+    }
+    if (active && touched && pressed_us && now - pressed_us >= kPettingHoldUs) {
+        pressed_us = first_tap_us = 0;
+        if (can_show_shell_reaction()) {
+            petting = true;
+            released_us = 0;
+            reaction_cycle_us = kLovingCycleUs;
+            play_shell_reaction("loving");
         }
     }
+    // An in-flight press edge must finish debouncing before a single tap is emitted.
+    if (!active && !touched && first_tap_us && now - first_tap_us >= kDoubleTapUs) {
+        first_tap_us = 0;
+        reaction_cycle_us = kShockedCycleUs;
+        play_shell_reaction("shocked");
+    }
     auto started = s_shell_reaction_started_us.load();
-    if (started > 0 && !accepted_hold && now >= shell_reaction_end(started, released_us)) {
+    if (started > 0 && !petting &&
+        now >= (reaction_cycle_us == kLovingCycleUs ? shell_reaction_end(started, released_us) : started + reaction_cycle_us)) {
+        s_shell_activity_us.store(now);
         if (s_shell_reaction_started_us.compare_exchange_strong(started, -1) &&
             !Display::get_instance().send_display_task([] {
                 if (can_show_shell_reaction()) {
-                    Emote::call_function_async(Emote::FunctionId::SetEmoji, s_shell_previous_face);
+                    Emote::call_function_async(Emote::FunctionId::SetEmoji, "neutral");
                 }
                 s_shell_reaction_started_us.store(0);
             })) s_shell_reaction_started_us.store(started);
     }
+    if (!touched && !first_tap_us && !s_shell_reaction_started_us.load()) update_shell_idle(now);
 }
 
 esp_err_t start_shell_touch()
@@ -168,13 +246,17 @@ esp_err_t start_shell_touch()
     esp_timer_create_args_t timer_args{};
     timer_args.callback = poll_shell_touch;
     timer_args.name = "shell_touch";
+    timer_args.skip_unhandled_events = true;
     esp_timer_handle_t timer = nullptr;
     if ((err = touch_sensor_new_channel(controller, 0, &channel, &s_shell_electrode)) == ESP_OK &&
         (err = touch_sensor_config_filter(controller, &filter)) == ESP_OK &&
         (err = touch_sensor_enable(controller)) == ESP_OK) {
         if ((err = touch_sensor_start_continuous_scanning(controller)) == ESP_OK) {
             if ((err = esp_timer_create(&timer_args, &timer)) == ESP_OK &&
-                (err = esp_timer_start_periodic(timer, 50000)) == ESP_OK) return ESP_OK;
+                (err = esp_timer_start_periodic(timer, kShellPollUs)) == ESP_OK) {
+                s_shell_activity_us.store(esp_timer_get_time());
+                return ESP_OK;
+            }
             touch_sensor_stop_continuous_scanning(controller);
         }
         touch_sensor_disable(controller);
@@ -186,6 +268,11 @@ esp_err_t start_shell_touch()
     return err;
 }
 } // namespace
+
+void vocat_shell_screen_activity()
+{
+    s_shell_activity_us.store(esp_timer_get_time());
+}
 #endif
 
 static void log_psram(const char *stage)
@@ -371,6 +458,24 @@ extern "C" void app_main(void)
             .task_scheduler = backend_scheduler,
             .factory_components_present = factory_ready,
         });
+        backend_scheduler->post_periodic([] {
+            static std::atomic_bool queued{false};
+            if (!queued.exchange(true) && !Display::get_instance().send_storage_task([] {
+                static uint32_t reported_generation = 0;
+                storage::poll_card();
+                const auto generation = storage::sd_generation();
+                if (reported_generation != generation && Display::get_instance().refresh_storage_screens()) {
+                    reported_generation = generation;
+                    auto &music = media::MusicSession::get_instance();
+                    const auto playback = music.snapshot(false);
+                    if (!storage::sd_ready() && playback.play_url.starts_with("file://sdcard/") &&
+                        playback.state != media::PlayStatus::Idle) music.control("stop");
+                    music.scan_local_tracks();
+                }
+                queued.store(false);
+            })) queued.store(false);
+            return true;
+        }, 2000);
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
         if (factory_ready) {
             const auto touch_result = start_shell_touch();

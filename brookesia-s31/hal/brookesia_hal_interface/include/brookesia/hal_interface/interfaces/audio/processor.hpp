@@ -50,6 +50,7 @@ struct CodecGeneralConfig {
     uint8_t sample_bits;     /*!< Bit depth in bits */
     uint32_t sample_rate;    /*!< Sample rate in Hz */
     uint8_t frame_duration;  /*!< Frame duration in milliseconds */
+    bool operator==(const CodecGeneralConfig &) const = default;
 };
 
 /**
@@ -58,6 +59,7 @@ struct CodecGeneralConfig {
 struct EncoderExtraConfigOpus {
     bool enable_vbr;   /*!< Enable Variable Bit Rate */
     uint32_t bitrate;  /*!< Bitrate in bps */
+    bool operator==(const EncoderExtraConfigOpus &) const = default;
 };
 
 /**
@@ -72,6 +74,7 @@ struct EncoderDynamicConfig {
     bool enable_afe = false; /*!< Enable AFE processing for this encoder run */
     uint32_t afe_wake_start_timeout_ms = 30000;
     uint32_t afe_wake_end_timeout_ms = 10000;
+    bool operator==(const EncoderDynamicConfig &) const = default;
 };
 
 /**

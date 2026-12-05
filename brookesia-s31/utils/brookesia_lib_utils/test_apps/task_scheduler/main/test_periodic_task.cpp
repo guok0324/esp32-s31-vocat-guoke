@@ -49,6 +49,37 @@ static void reset_counters()
     g_task_executed = false;
 }
 
+TEST_CASE("Periodic restart survives completion of the previous callback", "[utils][task_scheduler][periodic][restart_timer]")
+{
+    TaskScheduler scheduler;
+    TEST_ASSERT_TRUE(scheduler.start(TEST_SCHEDULER_CONFIG_TWO_THREADS));
+
+    StaticSemaphore_t entered_storage{};
+    StaticSemaphore_t release_storage{};
+    auto entered = xSemaphoreCreateBinaryStatic(&entered_storage);
+    auto release = xSemaphoreCreateBinaryStatic(&release_storage);
+    std::atomic<int> calls{0};
+    TaskScheduler::TaskId task_id{};
+    TEST_ASSERT_TRUE(scheduler.post_periodic([&] {
+        if (++calls == 1) {
+            xSemaphoreGive(entered);
+            xSemaphoreTake(release, pdMS_TO_TICKS(2000));
+        }
+        return false;
+    }, 100, &task_id));
+
+    const bool started = xSemaphoreTake(entered, pdMS_TO_TICKS(2000)) == pdTRUE;
+    const bool restarted = started && scheduler.restart_timer(task_id);
+    xSemaphoreGive(release);
+    const bool completed = scheduler.wait(task_id, 2000);
+    scheduler.stop();
+
+    TEST_ASSERT_TRUE(started);
+    TEST_ASSERT_TRUE(restarted);
+    TEST_ASSERT_TRUE(completed);
+    TEST_ASSERT_EQUAL_INT(2, calls.load());
+}
+
 // ============================================================================
 // Periodic task tests
 // ============================================================================

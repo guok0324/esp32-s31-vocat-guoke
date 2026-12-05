@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: CC0-1.0
  */
 #include "modules/hw_jpeg.hpp"
+#include "modules/storage/storage_manager.hpp"
+#include <string_view>
 
 #include <cstring>
 #include <cstdio>
@@ -408,6 +410,9 @@ bool decode_to_rgb565(const uint8_t *jpeg_data, size_t jpeg_size,
 bool decode_file_to_rgb565(const char *path, size_t max_bytes, uint16_t *dst_rgb565,
                            int max_w, int max_h, int *out_w, int *out_h)
 {
+    const bool on_sd = path && std::string_view(path).starts_with("/sdcard/");
+    storage::SdAccess sd(on_sd);
+    if (on_sd && !sd) return false;
     FILE *file = fopen(path, "rb");
     if (file == nullptr) return false;
     const long length = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;

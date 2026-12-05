@@ -47,6 +47,8 @@ public:
     bool stop();
     bool seek(uint64_t byte_pos);
     uint64_t get_stream_size() const;
+    bool open_voice_capture();
+    void close_voice_capture();
     bool read_voice_pcm(int16_t *samples, size_t count, int16_t *reference = nullptr);
 
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
@@ -109,8 +111,11 @@ private:
 #endif
 
     void *playback_handle_ = nullptr;
+    std::atomic_bool voice_capture_active_ = false;
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
     void *recorder_handle_ = nullptr;
+    audio::EncoderDynamicConfig recorder_config_{};
+    bool recorder_parked_ = false;
     void *feeder_handle_ = nullptr;
 #endif
     std::atomic_bool is_opened_ = false;

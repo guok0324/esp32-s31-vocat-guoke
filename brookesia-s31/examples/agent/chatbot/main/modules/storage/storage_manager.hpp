@@ -13,6 +13,24 @@ namespace storage {
 /* Mount the optional microSD card (SDMMC 1-bit, CLK=24 CMD=25 D0=20).
    Returns true when the card is usable; the internal flash is used otherwise. */
 bool mount();
+void poll_card();
+uint32_t sd_generation();
+
+// Keep the current mount alive until the complete file operation has released its handles.
+class SdAccess {
+public:
+    explicit SdAccess(bool acquire_now = true);
+    ~SdAccess() { reset(); }
+    SdAccess(const SdAccess &) = delete;
+    SdAccess &operator=(const SdAccess &) = delete;
+    SdAccess(SdAccess &&other) noexcept;
+    SdAccess &operator=(SdAccess &&other) noexcept;
+    explicit operator bool() const { return held_; }
+    void reset();
+
+private:
+    bool held_ = false;
+};
 
 bool sd_ready();
 

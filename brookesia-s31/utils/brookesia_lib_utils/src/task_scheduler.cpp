@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <exception>
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 #include "brookesia/lib_utils/macro_configs.h"
 #if !BROOKESIA_UTILS_TASK_SCHEDULER_ENABLE_DEBUG_LOG
 #   define BROOKESIA_LOG_DISABLE_DEBUG_TRACE 1
@@ -181,7 +185,13 @@ bool TaskScheduler::Impl::start(const StartConfig &config)
                 try {
                     size_t executed = io_context_->poll();
                     if (executed == 0) {
+#ifdef ESP_PLATFORM
+                        // Boost sleep constructs a pthread condition variable on each idle poll.
+                        const TickType_t delay = pdMS_TO_TICKS(poll_interval_ms);
+                        vTaskDelay(delay ? delay : 1);
+#else
                         boost::this_thread::sleep_for(boost::chrono::milliseconds(poll_interval_ms));
+#endif
                     }
                 } catch (const boost::thread_interrupted &) {
                     BROOKESIA_LOGD("Worker thread (%1%) interrupted", name);
@@ -271,7 +281,11 @@ bool TaskScheduler::Impl::post_internal(OnceTask task, TaskId *id, const Group &
 
     BROOKESIA_CHECK_FALSE_RETURN(is_running(), false, "Not running");
 
-    auto handle = create_handle(TaskType::Immediate, false, 0, group);
+    std::shared_ptr<TaskHandle> handle;
+    {
+        boost::lock_guard<boost::mutex> lock(mutex_);
+        handle = create_handle(TaskType::Immediate, false, 0, group);
+    }
     BROOKESIA_CHECK_NULL_RETURN(handle, false, "Failed to create task handle");
 
     auto task_wrapper = [this, handle, task = std::move(task)]() {
@@ -355,6 +369,7 @@ bool TaskScheduler::Impl::post_delayed(OnceTask task, int delay_ms, TaskId *id, 
 
     BROOKESIA_CHECK_FALSE_RETURN(is_running(), false, "Not running");
 
+    boost::lock_guard<boost::mutex> lock(mutex_);
     auto handle = create_handle(TaskType::Delayed, false, delay_ms, group);
     BROOKESIA_CHECK_NULL_RETURN(handle, false, "Failed to create task handle");
 
@@ -377,6 +392,7 @@ bool TaskScheduler::Impl::post_periodic(PeriodicTask task, int interval_ms, Task
 
     BROOKESIA_CHECK_FALSE_RETURN(is_running(), false, "Not running");
 
+    boost::lock_guard<boost::mutex> lock(mutex_);
     auto handle = create_handle(TaskType::Periodic, true, interval_ms, group);
     BROOKESIA_CHECK_NULL_RETURN(handle, false, "Failed to create task handle");
 
@@ -969,31 +985,20 @@ std::shared_ptr<TaskScheduler::Impl::TaskHandle> TaskScheduler::Impl::create_han
     handle->interval_ms = interval_ms;
     handle->group = group;
 
-    // Get strand for group if configured, and create timer with strand executor
-    std::shared_ptr<boost::asio::strand<boost::asio::io_context::executor_type>> strand;
-    {
-        boost::lock_guard lock(mutex_);
-        tasks_[handle->id] = handle;
-        // If group is specified, add to group mapping
-        if (!group.empty()) {
-            groups_[group].insert(handle->id);
-            // Check if group has strand configured
-            auto strand_it = strands_.find(group);
-            if (strand_it != strands_.end()) {
-                strand = strand_it->second;
-            }
+    // The caller holds mutex_ until the handle is registered and its timer is armed.
+    if (type != TaskType::Immediate) {
+        const auto strand = strands_.find(group);
+        if (strand != strands_.end()) {
+            handle->timer = std::make_shared<boost::asio::steady_timer>(*strand->second);
+        } else {
+            handle->timer = std::make_shared<boost::asio::steady_timer>(*io_context_);
         }
-        total_tasks_++;
-    }
-
-    // Create timer with strand executor if available, otherwise use io_context executor
-    if (strand) {
-        handle->timer = std::make_shared<boost::asio::steady_timer>(*strand);
-    } else {
-        handle->timer = std::make_shared<boost::asio::steady_timer>(*io_context_);
     }
     handle->promise = std::make_shared<boost::promise<bool>>();
     handle->future = handle->promise->get_future().share();
+    tasks_[handle->id] = handle;
+    if (!group.empty()) groups_[group].insert(handle->id);
+    total_tasks_++;
 
     BROOKESIA_LOGD("Created Task[%1%] (group: %2%)", handle->id, group);
 
@@ -1006,30 +1011,20 @@ void TaskScheduler::Impl::schedule_once(std::shared_ptr<TaskHandle> handle, Once
 
     BROOKESIA_LOGD("Params: handle(Task[%1%])", handle->id);
 
+    const auto generation = ++handle->timer_generation;
     handle->timer->expires_after(std::chrono::milliseconds(handle->interval_ms));
-    handle->timer->async_wait([this, handle, task = std::move(task)](const boost::system::error_code & ec) {
+    handle->timer->async_wait([this, handle, task = std::move(task), generation](const boost::system::error_code & ec) {
         BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
         BROOKESIA_LOGD("Params: ec(%1%)", ec);
 
-        // If suspended, don't remove the task - it will be resumed later
-        if (handle->state == TaskState::Suspended) {
-            BROOKESIA_LOGD(
-                "Task[%1%] is %2%, keeping it alive", handle->id, BROOKESIA_DESCRIBE_TO_STR(handle->state.load())
-            );
-            return;
-        }
-
-        if (ec || handle->state == TaskState::Canceled) {
-            // If operation_aborted but task is still Running, it means restart_timer was called
-            // Don't remove the task in this case - a new timer has been scheduled
-            if (ec == boost::asio::error::operation_aborted && handle->state == TaskState::Running) {
-                BROOKESIA_LOGD("Task[%1%] timer was restarted, not removing", handle->id);
+        {
+            boost::lock_guard<boost::mutex> lock(mutex_);
+            if (generation != handle->timer_generation || handle->state != TaskState::Running) return;
+            if (ec) {
+                mark_finished_locked(handle, false);
                 return;
             }
-            boost::lock_guard<boost::mutex> lock(mutex_);
-            remove_task_internal(handle->id, handle->group);
-            return;
         }
 
         // Invoke pre-execute callback when task is about to execute
@@ -1038,9 +1033,12 @@ void TaskScheduler::Impl::schedule_once(std::shared_ptr<TaskHandle> handle, Once
         bool success = false;
         // Will be executed when the function exits
         lib_utils::FunctionGuard exit_guard(
-        [this, handle, &success]() {
+        [this, handle, generation, &success]() {
             invoke_post_execute_callback(handle->id, handle->type, success, handle->group);
-            mark_finished(handle, success);
+            boost::lock_guard<boost::mutex> lock(mutex_);
+            if (generation == handle->timer_generation && handle->state == TaskState::Running) {
+                mark_finished_locked(handle, success);
+            }
         }
         );
 
@@ -1053,80 +1051,42 @@ void TaskScheduler::Impl::schedule_once(std::shared_ptr<TaskHandle> handle, Once
     });
 }
 
-void TaskScheduler::Impl::schedule_periodic(std::shared_ptr<TaskHandle> handle, PeriodicTask task)
+void TaskScheduler::Impl::schedule_periodic(std::shared_ptr<TaskHandle> handle, PeriodicTask task, int delay_ms)
 {
-    // BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-
-    handle->timer->expires_after(std::chrono::milliseconds(handle->interval_ms));
-    handle->timer->async_wait([this, handle, task](const boost::system::error_code & ec) {
-        // BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-
-        // BROOKESIA_LOGD("Params: ec(%1%)", ec);
-
-        // If suspended, don't remove the task - it will be resumed later
-        if (handle->state == TaskState::Suspended) {
-            BROOKESIA_LOGD(
-                "Periodic Task[%1%] is %2%, keeping it alive", handle->id,
-                BROOKESIA_DESCRIBE_TO_STR(handle->state.load())
-            );
-            return;
-        }
-
-        if (ec || handle->state == TaskState::Canceled) {
-            // If operation_aborted but task is still Running, it means restart_timer was called
-            // Don't remove the task in this case - a new timer has been scheduled
-            if (ec == boost::asio::error::operation_aborted && handle->state == TaskState::Running) {
-                BROOKESIA_LOGD("Periodic Task[%1%] timer was restarted, not removing", handle->id);
+    // Timer operations and the decision to rearm share mutex_ with cancellation.
+    const auto generation = ++handle->timer_generation;
+    handle->timer->expires_after(std::chrono::milliseconds(delay_ms < 0 ? handle->interval_ms : delay_ms));
+    handle->timer->async_wait([this, handle, task = std::move(task), generation](
+                                  const boost::system::error_code &ec) mutable {
+        {
+            boost::lock_guard<boost::mutex> lock(mutex_);
+            if (generation != handle->timer_generation || handle->state != TaskState::Running) return;
+            if (ec) {
+                mark_finished_locked(handle, false);
                 return;
             }
-            boost::lock_guard<boost::mutex> lock(mutex_);
-            remove_task_internal(handle->id, handle->group);
-            return;
-        }
-
-        // Check if task is already executing to prevent parallel execution
-        bool expected = false;
-        if (!handle->is_executing.compare_exchange_strong(expected, true)) {
-            BROOKESIA_LOGD(
-                "Periodic Task[%1%] is already executing, skipping this execution", handle->id
-            );
-            // Schedule next execution even if we skip this one
-            if (handle->repeat && handle->state == TaskState::Running) {
-                schedule_periodic(handle, task);
+            if (handle->is_executing.exchange(true)) {
+                schedule_periodic(handle, std::move(task));
+                return;
             }
-            return;
         }
 
-        // Invoke pre-execute callback when task is about to execute
         invoke_pre_execute_callback(handle->id, handle->type, handle->group);
-
-        bool success = false;
-        // Will be executed when the function exits
-        lib_utils::FunctionGuard exit_guard(
-        [this, handle, &success]() {
-            // Clear execution flag when task completes
-            handle->is_executing.store(false);
-            invoke_post_execute_callback(handle->id, handle->type, success, handle->group);
-        }
-        );
-
-        auto do_task = [this, handle, task, &success]() {
-            bool should_continue = task();
-            success = true;
-            if (should_continue && handle->repeat && handle->state == TaskState::Running) {
-                // Task will continue, not finished yet
-                schedule_periodic(handle, task);
-            } else {
-                // Task is finished
-                mark_finished(handle, true);
-            }
-        };
-        BROOKESIA_CHECK_EXCEPTION_EXECUTE(do_task(), {
+        bool should_continue = false;
+        bool success = true;
+        BROOKESIA_CHECK_EXCEPTION_EXECUTE(should_continue = task(), {
             success = false;
-            handle->is_executing.store(false);
-            mark_finished(handle, false);
-            return;
         }, {BROOKESIA_LOGE("Periodic Task[%1%] execution failed", handle->id);});
+        invoke_post_execute_callback(handle->id, handle->type, success, handle->group);
+
+        boost::lock_guard<boost::mutex> lock(mutex_);
+        handle->is_executing.store(false);
+        if (generation != handle->timer_generation || handle->state != TaskState::Running) return;
+        if (success && should_continue && handle->repeat) {
+            schedule_periodic(handle, std::move(task));
+        } else {
+            mark_finished_locked(handle, success);
+        }
     });
 }
 
@@ -1278,77 +1238,7 @@ bool TaskScheduler::Impl::resume_internal(TaskId task_id)
         BROOKESIA_LOGD("Rescheduling periodic Task[%1%] with remaining time: %2% ms, then interval: %3% ms",
                        task_id, delay_ms, handle->interval_ms);
 
-        // First execution with remaining time
-        handle->timer->expires_after(std::chrono::milliseconds(delay_ms));
-        handle->timer->async_wait([this, handle, original_interval = handle->interval_ms](const boost::system::error_code & ec) {
-            BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-
-            BROOKESIA_LOGD("Params: ec(%1%)", ec);
-
-            // If suspended again, don't remove the task
-            if (handle->state == TaskState::Suspended) {
-                BROOKESIA_LOGD(
-                    "Resumed periodic Task[%1%] is %2%, keeping it alive", handle->id,
-                    BROOKESIA_DESCRIBE_TO_STR(handle->state.load())
-                );
-                return;
-            }
-
-            if (ec || handle->state == TaskState::Canceled) {
-                boost::lock_guard<boost::mutex> lock(mutex_);
-                remove_task_internal(handle->id, handle->group);
-                return;
-            }
-
-            // Check if task is already executing to prevent parallel execution
-            bool expected = false;
-            if (!handle->is_executing.compare_exchange_strong(expected, true)) {
-                BROOKESIA_LOGD(
-                    "Resumed periodic Task[%1%] is already executing, skipping this execution", handle->id
-                );
-                // Schedule next execution even if we skip this one
-                if (handle->repeat && handle->state == TaskState::Running) {
-                    handle->interval_ms = original_interval;
-                    schedule_periodic(handle, handle->saved_periodic_task);
-                }
-                return;
-            }
-
-            // Invoke pre-execute callback when task is about to execute
-            invoke_pre_execute_callback(handle->id, handle->type, handle->group);
-
-            bool success = false;
-            // Will be executed when the function exits
-            lib_utils::FunctionGuard exit_guard(
-            [this, handle, &success]() {
-                // Clear execution flag when task completes
-                handle->is_executing.store(false);
-                invoke_post_execute_callback(handle->id, handle->type, success, handle->group);
-            }
-            );
-
-            auto do_task = [this, handle, original_interval, &success]() {
-                bool should_continue = handle->saved_periodic_task();
-                success = true;
-
-                if (should_continue && handle->repeat && handle->state == TaskState::Running) {
-                    // Task will continue, not finished yet
-                    // Restore original interval for subsequent executions
-                    handle->interval_ms = original_interval;
-                    schedule_periodic(handle, handle->saved_periodic_task);
-                } else {
-                    // Task is finished
-                    mark_finished(handle, true);
-                }
-            };
-
-            BROOKESIA_CHECK_EXCEPTION_EXECUTE(do_task(), {
-                success = false;
-                handle->is_executing.store(false);
-                mark_finished(handle, false);
-                return;
-            }, {BROOKESIA_LOGE("Resumed periodic Task[%1%] execution failed", handle->id);});
-        });
+        schedule_periodic(handle, handle->saved_periodic_task, delay_ms);
     }
 
     BROOKESIA_LOGD("Task[%1%] resumed and rescheduled", task_id);
@@ -1391,15 +1281,19 @@ void TaskScheduler::Impl::mark_finished(std::shared_ptr<TaskHandle> handle, bool
 
     BROOKESIA_LOGD("Params: success(%1%)", success);
 
-    handle->state = TaskState::Finished;
+    boost::lock_guard<boost::mutex> lock(mutex_);
+    mark_finished_locked(handle, success);
+}
 
+void TaskScheduler::Impl::mark_finished_locked(const std::shared_ptr<TaskHandle> &handle, bool success)
+{
+    if (handle->state == TaskState::Canceled || handle->state == TaskState::Finished) return;
+    handle->state = TaskState::Finished;
     if (success) {
         completed_tasks_++;
     } else {
         failed_tasks_++;
     }
-
-    boost::lock_guard<boost::mutex> lock(mutex_);
 
     if (handle->promise) {
         try {

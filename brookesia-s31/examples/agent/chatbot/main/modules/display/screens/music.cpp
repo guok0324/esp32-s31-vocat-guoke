@@ -302,6 +302,26 @@ void ScreenMusic::handle_swipe_left()
     }
 }
 
+void ScreenMusic::show_player(bool bluetooth)
+{
+    set_vol_popup(false);
+    set_mode(bluetooth ? Mode::Bluetooth : Mode::Watch, false);
+    set_view(View::Player);
+}
+
+void ScreenMusic::show_voice_search(const std::string &query, const media::TrackItem *track, const std::string &error)
+{
+    ++search_request_id_;
+    searching_.store(false, std::memory_order_release);
+    search_query_ = query;
+    search_status_ = error;
+    search_result_ = track ? OnlineResult{true, track->track_id, track->title, track->artist, track->album, track->url}
+                           : OnlineResult{};
+    set_vol_popup(false);
+    set_mode(Mode::Watch, false);
+    set_view(View::SearchResult);
+}
+
 void ScreenMusic::build_ui()
 {
     root_ = lv_obj_create(nullptr);
@@ -2112,6 +2132,9 @@ void ScreenMusic::update_dl_badge()
 void ScreenMusic::update_result_ui()
 {
     if (!res_title_label_ || !res_artist_label_ || !res_status_label_) return;
+    const bool can_select = !searching_.load() && search_result_.valid;
+    lv_obj_set_flag(res_play_btn_, LV_OBJ_FLAG_HIDDEN, !can_select);
+    lv_obj_set_flag(res_dl_btn_, LV_OBJ_FLAG_HIDDEN, !can_select);
     if (searching_.load()) {
         lv_label_set_text(res_title_label_, "正在搜索...");
         const std::string q = watch_ui::sanitize_text(search_query_, &font_ui_14);

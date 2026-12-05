@@ -201,6 +201,16 @@ void AudioDevice::deinit_codec_recorder()
 #endif // BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_CODEC_RECORDER_IMPL
 
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_IMPL
+bool AudioDevice::open_voice_capture()
+{
+    return processor_core_ && processor_core_->open_voice_capture();
+}
+
+void AudioDevice::close_voice_capture()
+{
+    if (processor_core_) processor_core_->close_voice_capture();
+}
+
 bool AudioDevice::read_voice_pcm(int16_t *samples, size_t count, int16_t *reference)
 {
     return processor_core_ && processor_core_->read_voice_pcm(samples, count, reference);

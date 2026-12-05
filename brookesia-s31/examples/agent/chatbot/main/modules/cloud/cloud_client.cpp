@@ -37,6 +37,7 @@
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "mbedtls/base64.h"
+#include "mbedtls/ssl_ciphersuites.h"
 #include "psa/crypto.h"
 
 #include "brookesia/service_helper.hpp"
@@ -134,6 +135,7 @@ constexpr int64_t kCloudCamVideoBitsPerSecond = 4000000;
 
 /* Chunked cloud SD file upload state (active only during an upload, cleaned up on end/disconnect) */
 struct CloudUploadSession {
+    storage::SdAccess sd{false};
     FILE *fp = nullptr;
     std::string dir;
     std::string name;
@@ -307,7 +309,9 @@ std::string sanitize_watch_text(std::string s)
 void cleanup_stale_ota_files()
 {
     std::lock_guard lock(s_ota_worker_mu);
-    if (s_ota_busy.load() || s_ota_installing.load() || !storage::sd_ready()) return;
+    if (s_ota_busy.load() || s_ota_installing.load()) return;
+    storage::SdAccess sd;
+    if (!sd) return;
     FILE *applied = fopen(kOtaAppliedPath, "rb");
     if (applied) {
         char digest[65]{};
@@ -1240,7 +1244,9 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
 
     /* ================= Low-Bandwidth Cloud Album (Photos & Videos) ================= */
     if (cmd == "album_list") {
-        if (!storage::mount()) {
+        storage::mount();
+        storage::SdAccess sd;
+        if (!sd) {
             send_rpc_reply(req_id, false, nullptr, "手表未检测到 MicroSD 卡");
             return;
         }
@@ -1290,7 +1296,9 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     }
 
     if (cmd == "album_thumb") {
-        if (!storage::mount()) {
+        storage::mount();
+        storage::SdAccess sd;
+        if (!sd) {
             send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
             return;
         }
@@ -1316,7 +1324,9 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
 
     /* ================= Cloud MicroSD File Manager (Chunked Low-RAM Transfer) ================= */
     if (cmd == "fs_list") {
-        if (!storage::mount()) {
+        storage::mount();
+        storage::SdAccess sd;
+        if (!sd) {
             send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
             return;
         }
@@ -1369,7 +1379,9 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     }
 
     if (cmd == "fs_read_chunk") {
-        if (!storage::mount()) {
+        storage::mount();
+        storage::SdAccess sd;
+        if (!sd) {
             send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
             return;
         }
@@ -1422,7 +1434,9 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             send_rpc_reply(req_id, false, nullptr, "Upload already active", "upload_busy");
             return;
         }
-        if (!storage::mount()) {
+        storage::mount();
+        storage::SdAccess sd;
+        if (!sd) {
             send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
             return;
         }
@@ -1456,6 +1470,7 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         s_upload.part = dir_path + "/." + name + ".cld.part";
         s_upload.written = 0;
         s_upload.expected = total;
+        s_upload.sd = std::move(sd);
         s_upload.fp = fopen(s_upload.part.c_str(), "wb");
         if (!s_upload.fp) {
             abort_cloud_upload();
@@ -1479,6 +1494,11 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         if (!s_upload.fp || s_upload.id != (id ? id : "") ||
             (!s_upload.id.empty() && (!cJSON_IsNumber(offset) || offset->valuedouble != s_upload.written))) {
             send_rpc_reply(req_id, false, nullptr, "没有正在进行的上传任务");
+            return;
+        }
+        if (!storage::sd_ready()) {
+            abort_cloud_upload();
+            send_rpc_reply(req_id, false, nullptr, "SD卡已移除");
             return;
         }
         std::string b64;
@@ -1508,7 +1528,7 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             send_rpc_reply(req_id, false, nullptr, "上传会话已失效");
             return;
         }
-        if (s_upload.written != s_upload.expected) {
+        if (!storage::sd_ready() || s_upload.written != s_upload.expected) {
             abort_cloud_upload();
             send_rpc_reply(req_id, false, nullptr, "Upload is incomplete");
             return;
@@ -1544,7 +1564,9 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     }
 
     if (cmd == "fs_mkdir") {
-        if (!storage::mount()) {
+        storage::mount();
+        storage::SdAccess sd;
+        if (!sd) {
             send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
             return;
         }
@@ -1562,7 +1584,9 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     }
 
     if (cmd == "fs_delete") {
-        if (!storage::mount()) {
+        storage::mount();
+        storage::SdAccess sd;
+        if (!sd) {
             send_rpc_reply(req_id, false, nullptr, "SD卡未挂载");
             return;
         }
@@ -1747,7 +1771,9 @@ void download_ota(void *arg)
     const bool auto_reboot = job->auto_reboot;
     delete job;
 
-    if (!ensure_sd_ready_for_ota()) {
+    ensure_sd_ready_for_ota();
+    storage::SdAccess sd;
+    if (!sd) {
         report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录", OtaStage::Error);
         s_ota_busy.store(false);
         return;
@@ -1929,14 +1955,22 @@ void download_ota(void *arg)
 /* ================= RFC-6455 TLS WEBSOCKET TRANSPORT (PSRAM STACK) ================= */
 bool tls_write_all(esp_tls_t *tls, const uint8_t *data, size_t len)
 {
+    // Bound individual TLS writes so a JPEG does not try to fill the TCP queue at once.
+    constexpr size_t record_bytes = 2048;
+    const int64_t deadline = esp_timer_get_time() + 3000000;
     size_t sent = 0;
     while (sent < len && s_running.load()) {
-        int r = esp_tls_conn_write(tls, data + sent, len - sent);
+        const int r = esp_tls_conn_write(tls, data + sent, std::min(len - sent, record_bytes));
         if (r > 0) {
             sent += static_cast<size_t>(r);
         } else if (r == ESP_TLS_ERR_SSL_WANT_WRITE || r == ESP_TLS_ERR_SSL_WANT_READ) {
+            if (esp_timer_get_time() >= deadline) {
+                ESP_LOGW(TAG, "TLS write stalled (%zu/%zu bytes)", sent, len);
+                return false;
+            }
             vTaskDelay(pdMS_TO_TICKS(10));
         } else {
+            ESP_LOGW(TAG, "TLS write failed (%d at %zu/%zu bytes)", r, sent, len);
             return false;
         }
     }
@@ -2374,6 +2408,15 @@ void run_cloud_connection()
         tls_cfg.crt_bundle_attach = esp_crt_bundle_attach;
         tls_cfg.timeout_ms = 10000;
         tls_cfg.non_block = false;
+#if CONFIG_MBEDTLS_CHACHAPOLY_C
+        // Video records can outgrow the AES DMA bounce buffers in internal RAM.
+        static constexpr int suites[] = {
+            MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256,
+            MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, 0,
+        };
+        tls_cfg.ciphersuites_list = suites;
+#endif
 
         ESP_LOGI(TAG, "Connecting wss://%s:%d/ws/device ...", kCloudHost, kCloudPort);
         esp_tls_t *tls = esp_tls_init();
@@ -2430,6 +2473,7 @@ void run_cloud_connection()
         std::vector<uint8_t> camera_jpeg;
 
         while (s_running.load() && !s_force_reconnect.load()) {
+            if (s_upload.fp && !storage::sd_ready()) abort_cloud_upload();
             const auto pending = s_pending_unbind.load();
             if (pending >= 0 && s_session_welcomed.load() && pending == s_binding_generation.load() &&
                 esp_timer_get_time() >= next_unbind_us) {
@@ -2462,7 +2506,10 @@ void run_cloud_connection()
                     }
                 }
                 if (!camera_jpeg.empty()) {
-                    if (!ws_send_frame(tls, 0x02, camera_jpeg.data(), camera_jpeg.size())) goto disconnect;
+                    if (!ws_send_frame(tls, 0x02, camera_jpeg.data(), camera_jpeg.size())) {
+                        ESP_LOGW(TAG, "Cloud camera transport failed (%zu bytes)", camera_jpeg.size());
+                        goto disconnect;
+                    }
                     s_cam_frame_sent_us.store(esp_timer_get_time());
                 }
             }
@@ -2493,7 +2540,10 @@ void run_cloud_connection()
             std::string payload;
             const int poll_ms = s_cam_streaming.load(std::memory_order_acquire) ? 10 : 200;
             int pr = ws_poll_frame(tls, op, payload, poll_ms);
-            if (pr < 0) goto disconnect;
+            if (pr < 0) {
+                ESP_LOGW(TAG, "Cloud control frame read failed");
+                goto disconnect;
+            }
             if (pr == 0) continue;
 
             if (op == 0x01) {
@@ -2869,7 +2919,9 @@ bool CloudClient::confirm_and_install_ota()
         return false;
     }
     struct stat st{};
-    if (!ensure_sd_ready_for_ota() || stat(kOtaFlagPath, &st) != 0 || stat(kOtaBinPath, &st) != 0) {
+    ensure_sd_ready_for_ota();
+    storage::SdAccess sd;
+    if (!sd || stat(kOtaFlagPath, &st) != 0 || stat(kOtaBinPath, &st) != 0) {
         {
             std::lock_guard<std::mutex> lock(s_mu);
             s_snap.ota_ready_to_install = false;

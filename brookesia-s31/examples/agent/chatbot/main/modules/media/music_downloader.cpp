@@ -173,7 +173,8 @@ void MusicDownloader::set_lan_upload_boost(bool enable)
 
 std::string MusicDownloader::find_downloaded_url(const std::string &song_name, const std::string &url) const
 {
-    if (!storage::sd_ready() || song_name.empty() || url.empty()) {
+    storage::SdAccess sd;
+    if (!sd || song_name.empty() || url.empty()) {
         return {};
     }
     const std::string full = make_final_path(song_name, url);
@@ -204,7 +205,8 @@ void MusicDownloader::cancel()
     std::lock_guard<std::mutex> lock(s_mu);
     s_cancel_req.store(true, std::memory_order_release);
     if (!s_worker_running.load(std::memory_order_acquire)) {
-        if (!s_st.final_path.empty()) {
+        storage::SdAccess sd;
+        if (sd && !s_st.final_path.empty()) {
             remove((s_st.final_path + ".part").c_str());
         }
         s_st = DownloadStatus{};
@@ -248,12 +250,13 @@ DownloadStatus MusicDownloader::start_or_resume(const std::string &song_name, co
 
 void MusicDownloader::start_locked(const std::string &song_name, const std::string &url)
 {
-    if (!storage::sd_ready() || song_name.empty() || url.empty()) {
+    storage::SdAccess sd;
+    if (!sd || song_name.empty() || url.empty()) {
         s_st = DownloadStatus{};
         s_st.state = DownloadState::Error;
         s_st.song_name = song_name;
         s_st.url = url;
-        s_st.message = !storage::sd_ready() ? "未检测到SD卡" : "歌曲下载地址无效";
+        s_st.message = !sd ? "未检测到SD卡" : "歌曲下载地址无效";
         return;
     }
     const bool same_song = (s_st.song_name == song_name && s_st.url == url);
@@ -321,6 +324,15 @@ void MusicDownloader::worker_entry(void *arg)
 
 void MusicDownloader::worker_loop()
 {
+    storage::SdAccess sd;
+    if (!sd) {
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_st.state = DownloadState::Error;
+        s_st.message = "SD卡已移除";
+        s_worker_running.store(false, std::memory_order_release);
+        update_wifi_ps_locked();
+        return;
+    }
     std::string url, final_path, part_path, resume_etag;
     int64_t resume_offset = 0;
     {
@@ -412,6 +424,11 @@ void MusicDownloader::worker_loop()
 
                     bool io_ok = true;
                     while (true) {
+                        if (!storage::sd_ready()) {
+                            io_ok = false;
+                            err_msg = "SD卡已移除";
+                            break;
+                        }
                         if (s_cancel_req.load(std::memory_order_acquire)) {
                             canceled = true;
                             break;

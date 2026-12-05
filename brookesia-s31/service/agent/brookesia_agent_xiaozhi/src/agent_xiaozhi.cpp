@@ -404,10 +404,23 @@ std::expected<std::string, std::string> XiaoZhi::function_explain_image(
 
     BROOKESIA_LOGD("Params: image(%1%), question(%2%)", image, question);
 
+    char session_url[512]{};
+    char session_token[512]{};
+    const auto endpoint_result = esp_xiaozhi_chat_get_vision_explain(
+        chat_handle_, session_url, sizeof(session_url), session_token, sizeof(session_token));
+    std::string_view url = endpoint_result == ESP_OK ? session_url : BROOKESIA_AGENT_XIAOZHI_IMAGE_EXPLAIN_URL;
+    const char *token = endpoint_result == ESP_OK ? session_token : BROOKESIA_AGENT_XIAOZHI_IMAGE_EXPLAIN_TOKEN;
+    if (endpoint_result == ESP_OK && url == "http://api.xiaozhi.me/vision/explain") {
+        url = "https://api.xiaozhi.me/vision/explain";
+    }
+    if (!url.starts_with("https://")) {
+        return std::unexpected("XiaoZhi did not provide an HTTPS image recognition endpoint");
+    }
+
     if (!image_explain_handle_) {
         esp_xiaozhi_camera_config_t camera_config = {
-            .explain_url = BROOKESIA_AGENT_XIAOZHI_IMAGE_EXPLAIN_URL,
-            .explain_token = BROOKESIA_AGENT_XIAOZHI_IMAGE_EXPLAIN_TOKEN,
+            .explain_url = url.data(),
+            .explain_token = token,
         };
         auto create_ret = esp_xiaozhi_camera_create(
                               &camera_config, reinterpret_cast<esp_xiaozhi_camera_handle_t **>(&image_explain_handle_)
@@ -416,6 +429,12 @@ std::expected<std::string, std::string> XiaoZhi::function_explain_image(
             return std::unexpected(
                        std::string("Failed to create image explain: ") + std::string(esp_err_to_name(create_ret))
                    );
+        }
+    } else {
+        auto update_ret = esp_xiaozhi_camera_set_explain_url(
+            reinterpret_cast<esp_xiaozhi_camera_handle_t *>(image_explain_handle_), url.data(), token);
+        if (update_ret != ESP_OK) {
+            return std::unexpected("Failed to update XiaoZhi image recognition endpoint");
         }
     }
 
@@ -533,6 +552,9 @@ bool XiaoZhi::on_startup()
             BROOKESIA_LOGE("Failed to destroy MCP engine");
         });
     });
+    BROOKESIA_CHECK_ESP_ERR_RETURN(
+        esp_mcp_set_xiaozhi_compatibility(mcp_engine, true), false,
+        "Failed to configure XiaoZhi MCP protocol");
 
     auto mcp_handles = mcp_tool_registry_.generate_tools();
     for (auto handle : mcp_handles) {

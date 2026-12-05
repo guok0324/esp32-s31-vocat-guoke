@@ -29,6 +29,7 @@ class ScreenMinusOne;
 class ScreenAlarm;
 class ScreenWeather;
 class ScreenMusic;
+namespace media { struct TrackItem; }
 class ScreenFiles;
 class ScreenTimer;
 class ScreenGame;
@@ -112,9 +113,13 @@ public:
 
     bool send_display_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
     bool send_storage_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
+    bool refresh_storage_screens();
     bool post_backend_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
     bool trigger_ui_action(const std::string &action);
-    bool open_app(const std::string &app_id, std::string &active_app, std::string &error, bool keep_agent_awake = false);
+    bool open_app(const std::string &app_id, std::string &active_app, std::string &error, bool keep_agent_awake = false,
+                  std::function<void()> on_open = {});
+    void show_music_player(bool bluetooth);
+    void show_music_search(std::string query, const media::TrackItem *track, std::string error);
     void open_notifications_for_alert();
     void show_camera_status(const std::string &text, uint32_t auto_hide_ms = 0);
     /* True while user is touching, dragging, settling, or recently scrolled (decor anims yield). */

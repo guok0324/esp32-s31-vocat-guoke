@@ -34,6 +34,11 @@ CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=12288
 # Keep internal RAM available for audio and Wi-Fi when the agent starts.
 CONFIG_MQTT_BUFFERS_ON_EXTERNAL_MEMORY=y
 CONFIG_MQTT_TASK_STACK_ON_EXTERNAL_MEMORY=y
+# The monitor transport uses ChaCha20-Poly1305 without AES DMA bounce buffers.
+CONFIG_MBEDTLS_CHACHA20_C=y
+CONFIG_MBEDTLS_CHACHAPOLY_C=y
+# XiaoZhi audio AES-CTR must remain usable when camera DMA consumes internal RAM.
+CONFIG_MBEDTLS_HARDWARE_AES=n
 # CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP is not set
 
 # Display & LVGL 60 FPS pipeline

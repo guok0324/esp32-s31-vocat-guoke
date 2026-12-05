@@ -151,6 +151,10 @@ MjpgStream::~MjpgStream()
 
 bool MjpgStream::open()
 {
+    if (path.starts_with("/sdcard/")) {
+        sd = storage::SdAccess();
+        if (!sd) return false;
+    }
     struct stat st{};
     if (stat(path.c_str(), &st) == 0 && st.st_size > 0) {
         file_size = static_cast<size_t>(st.st_size);
@@ -243,6 +247,9 @@ bool decode_square_thumbnail_rgb565(const char *path, bool is_video,
                                     int *est_duration_sec,
                                     uint32_t corner_bg_hex)
 {
+    const bool on_sd = path && std::string_view(path).starts_with("/sdcard/");
+    storage::SdAccess sd(on_sd);
+    if (on_sd && !sd) return false;
     if (!path || !dst_square || thumb_size <= 0) return false;
 
     auto *tmp = static_cast<uint16_t *>(heap_caps_aligned_alloc(

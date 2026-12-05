@@ -770,6 +770,8 @@ std::expected<void, std::string> Emote::function_insert_animation(const std::str
                              get_native_handle(native_handle_), animation.c_str(), static_cast<uint32_t>(duration_ms)
                          );
     if (insert_result != ESP_OK) {
+        // The native insert hides the eyes before looking up the requested clip.
+        emote_stop_anim_dialog(get_native_handle(native_handle_));
         return std::unexpected(
                    "Failed to insert animation: " + BROOKESIA_DESCRIBE_TO_STR(animation) + ", error: " +
                    std::string(esp_err_to_name(insert_result))
@@ -777,6 +779,7 @@ std::expected<void, std::string> Emote::function_insert_animation(const std::str
     }
 
     if (!set_obj_visible(GFX_ObjectType::Animation, true)) {
+        emote_stop_anim_dialog(get_native_handle(native_handle_));
         return std::unexpected("Failed to show animation: " + BROOKESIA_DESCRIBE_TO_STR(animation));
     }
     if (display_operation_ && !display_source_active_.load(std::memory_order_acquire)) {

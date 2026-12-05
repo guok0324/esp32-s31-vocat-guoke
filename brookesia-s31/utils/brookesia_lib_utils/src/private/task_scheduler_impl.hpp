@@ -54,6 +54,7 @@ public:
         std::atomic<uint64_t> generation = 0;
 #else
         std::shared_ptr<boost::asio::steady_timer> timer;
+        uint32_t timer_generation = 0;
 #endif
         std::atomic<TaskState> state = TaskState::Running;
         TaskType type = TaskType::Immediate;
@@ -135,7 +136,11 @@ private:
     }
     std::shared_ptr<TaskHandle> create_handle(TaskType type, bool repeat, int interval_ms, const Group &group);
     void schedule_once(std::shared_ptr<TaskHandle> handle, OnceTask task);
+#if BROOKESIA_LIB_UTILS_USE_WASM_SINGLE_THREAD_SCHEDULER
     void schedule_periodic(std::shared_ptr<TaskHandle> handle, PeriodicTask task);
+#else
+    void schedule_periodic(std::shared_ptr<TaskHandle> handle, PeriodicTask task, int delay_ms = -1);
+#endif
     void cancel_internal(TaskId task_id);
     bool suspend_internal(TaskId task_id);
     bool resume_internal(TaskId task_id);
@@ -143,6 +148,9 @@ private:
     void remove_task_internal(TaskId task_id, const Group &group);
     bool post_internal(OnceTask task, TaskId *id, const Group &group, bool enable_immediate);
     void mark_finished(std::shared_ptr<TaskHandle> handle, bool success);
+#if !BROOKESIA_LIB_UTILS_USE_WASM_SINGLE_THREAD_SCHEDULER
+    void mark_finished_locked(const std::shared_ptr<TaskHandle> &handle, bool success);
+#endif
     void invoke_pre_execute_callback(TaskId task_id, TaskType task_type, const Group &group);
     void invoke_post_execute_callback(TaskId task_id, TaskType task_type, bool success, const Group &group);
 

@@ -40,6 +40,7 @@ void ai_agents_refresh_bt_emote_banner();
 bool ai_agents_conversation_active();
 extern lv_font_t font_ui_14;
 extern lv_font_t font_ui_28;
+extern lv_font_t font_icons;
 extern lv_font_t font_icons_28;
 extern lv_font_t font_ui_20;
 
@@ -329,7 +330,7 @@ bool show_overlay(const std::string &token, Mode presentation, const std::shared
             lv_obj_add_flag(video_placeholder, LV_OBJ_FLAG_HIDDEN);
         } else video_image = video_placeholder = nullptr;
         call_icon = call_disc(overlay, 180, 92, 54, theme.surface_hi, video ? WI_VIDEO : LV_SYMBOL_CALL,
-                             video ? &font_icons_28 : LV_FONT_DEFAULT, nullptr);
+                             video ? &font_icons : LV_FONT_DEFAULT, nullptr);
         call_title = label(video ? "视频来电" : "语音来电", &font_ui_28, 137);
         caller_label = label("设备主人", &font_ui_20, 185);
         status_label = label("", &font_ui_14, video ? 43 : 224);
@@ -368,7 +369,7 @@ bool show_overlay(const std::string &token, Mode presentation, const std::shared
         lv_obj_align(base, LV_ALIGN_CENTER, 0, 6);
         lv_obj_remove_flag(base, LV_OBJ_FLAG_CLICKABLE);
         mic_slash = add_call_slash(mic_btn);
-        camera_btn = video ? call_disc(overlay, 108, 296, 46, theme.surface_hi, WI_VIDEO, &font_icons_28, [](lv_event_t *) {
+        camera_btn = video ? call_disc(overlay, 108, 296, 46, theme.surface_hi, WI_VIDEO, &font_icons, [](lv_event_t *) {
             if (phase.load() != Phase::Active || !camera_toggle_supported.load()) return;
             camera_enabled.store(!camera_enabled.load());
         }) : nullptr;
@@ -556,10 +557,24 @@ struct VoiceCapture {
     aec_handle_t *aec = nullptr;
     int16_t *storage = nullptr;
     size_t chunk = 0, offset = 0;
-    ~VoiceCapture() {
+    bool opened = false;
+
+    bool open() {
+        if (!opened) opened = hal::AudioDevice::get_instance().open_voice_capture();
+        return opened;
+    }
+
+    void close() {
         if (aec) aec_destroy(aec);
         heap_caps_free(storage);
+        aec = nullptr;
+        storage = nullptr;
+        chunk = offset = 0;
+        if (opened) hal::AudioDevice::get_instance().close_voice_capture();
+        opened = false;
     }
+
+    ~VoiceCapture() { close(); }
 
     bool read(Frame &frame, bool cancel_echo) {
         auto &device = hal::AudioDevice::get_instance();
@@ -606,7 +621,24 @@ struct VoiceCapture {
     }
 };
 
-const char *run_media(Call &call)
+void restore_agent(bool &pending)
+{
+    if (!pending) return;
+    if (!Agent::is_running()) {
+        pending = false;
+        return;
+    }
+    const auto result = Agent::call_function_sync(Agent::FunctionId::Resume);
+    const auto suspended = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
+    if ((suspended && !*suspended) || (!suspended && suspended.error() == "No active agent")) {
+        pending = false;
+        ESP_LOGI(kTag, "XiaoZhi audio restored");
+    } else {
+        ESP_LOGW(kTag, "XiaoZhi audio restore pending: %s", result ? "still suspended" : result.error().c_str());
+    }
+}
+
+const char *run_media(Call &call, bool &agent_restore_pending)
 {
     auto &music = media::MusicSession::get_instance();
     auto player = hal::acquire_first_interface<hal::audio::CodecPlayerIface>();
@@ -628,35 +660,36 @@ const char *run_media(Call &call)
         if (same && current.state == media::PlayStatus::Paused && !watch_alarm::AlarmManager::get_instance().is_ringing()) music.control("resume");
         paused = false;
     };
-    bool resume_agent = false;
     bool audio_ready = monitor || !was_playing || paused;
-    auto suspend_agent = [&]() {
+    VoiceCapture capture;
+    auto prepare_capture = [&]() {
+        if (!capture.open()) return false;
         if (!Agent::is_running()) return true;
         const auto result = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
+        if (!result && result.error() == "No active agent") return true;
         if (result && !*result) {
-            if (!Agent::call_function_sync(Agent::FunctionId::Suspend)) return false;
-            resume_agent = true;
+            // A timed-out service call can still complete. Keep responsibility for restoring it.
+            agent_restore_pending = true;
+            const auto pause_result = Agent::call_function_sync(Agent::FunctionId::Suspend);
             const auto suspended = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
+            if (!pause_result && (!suspended || !*suspended)) {
+                ESP_LOGW(kTag, "XiaoZhi audio suspend failed: %s", pause_result.error().c_str());
+            }
             return suspended && *suspended;
         }
         return result && *result;
     };
-    auto restore_agent = [&]() {
-        if (!resume_agent) return;
-        for (int attempt = 0; attempt < 3 && Agent::is_running(); ++attempt) {
-            if (Agent::call_function_sync(Agent::FunctionId::Resume)) {
-                resume_agent = false;
-                return;
-            }
-            ESP_LOGW(kTag, "XiaoZhi audio restore failed (attempt %d)", attempt + 1);
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-    };
-    if (audio_ready && !monitor) audio_ready = suspend_agent();
+    bool recorder_ready = false;
+    if (audio_ready && phase.load() != Phase::Ending && (!monitor || !ai_agents_conversation_active())) {
+        recorder_ready = prepare_capture();
+    }
+    ESP_LOGI(kTag, "Audio takeover: recorder=%d, largest internal=%u, free PSRAM=%u", recorder_ready,
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+    if (!monitor) audio_ready = audio_ready && recorder_ready;
     const bool player_open = audio_ready && player->open({32, 2, 48000});
     call.player = player.operator->();
     const char *failure = player_open ? "watch_media_connect" : "watch_audio_unavailable";
-    bool recorder_ready = !monitor && audio_ready;
     bool speaking_before = false;
     if (phase.load() != Phase::Ending && player_open && !watch_alarm::AlarmManager::get_instance().is_ringing()) {
         TaskHandle_t playback_task = nullptr;
@@ -699,8 +732,8 @@ const char *run_media(Call &call)
                     MicState last_mic = MicState::Opening;
                     auto last_mic_change = mic_change.load();
                     int64_t next_capture_retry = 0;
+                    int64_t next_agent_restore = 0;
                     bool last_camera = true;
-                    VoiceCapture capture;
                     int read_failures = 0;
                     unsigned sent_frames = 0;
                     Frame frame{};
@@ -743,8 +776,15 @@ const char *run_media(Call &call)
                         if (!selected) {
                             read_failures = 0;
                             next_capture_retry = 0;
+                            if (monitor && live && !speaking && (capture.opened || agent_restore_pending) &&
+                                    now >= next_agent_restore) {
+                                recorder_ready = false;
+                                restore_agent(agent_restore_pending);
+                                capture.close();
+                                next_agent_restore = now + 1000000;
+                            }
                         } else if (!agent_busy && now >= next_capture_retry) {
-                            if (monitor && !recorder_ready) recorder_ready = suspend_agent();
+                            if (monitor && !recorder_ready) recorder_ready = prepare_capture();
                             if (recorder_ready && (duplex.load() || last_mic != MicState::Ready ||
                                                    speaker.load() != Speaker::Browser)) {
                                 captured = capture.read(frame, duplex.load() && (!monitor || speaking));
@@ -805,13 +845,14 @@ const char *run_media(Call &call)
 
     phase.store(Phase::Ending);
     mic_permitted.store(false);
-    if (monitor) restore_monitor_music();
     const auto after = music.snapshot(true);
     if (player_open) {
         player->set_playback_silenced(after.state == media::PlayStatus::Paused);
         player->close();
     }
-    restore_agent();
+    restore_agent(agent_restore_pending);
+    capture.close();
+    if (monitor) restore_monitor_music();
     const std::string intended_url = initial_music.play_url.empty() ? initial_music.url : initial_music.play_url;
     const std::string current_url = after.play_url.empty() ? after.url : after.play_url;
     if ((call.mode == Mode::Monitor || !call.was_connected.load()) && paused && after.state == media::PlayStatus::Paused &&
@@ -828,8 +869,12 @@ Call *pending_call = nullptr;
 
 void call_task(void *)
 {
+    bool agent_restore_pending = false;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!ulTaskNotifyTake(pdTRUE, agent_restore_pending ? pdMS_TO_TICKS(1000) : portMAX_DELAY)) {
+            restore_agent(agent_restore_pending);
+            continue;
+        }
         std::unique_ptr<Call> call;
         {
             std::lock_guard lock(token_mutex);
@@ -844,8 +889,8 @@ void call_task(void *)
         }
         if (call->mode == Mode::Monitor && !watch_cloud::CloudClient::get_instance().viewing()) phase.store(Phase::Ending);
         if (phase.load() == Phase::Connecting) {
-            ESP_LOGI(kTag, "Intercom accepted");
-            const char *failure = run_media(*call);
+            ESP_LOGI(kTag, "Intercom accepted (mode=%d)", static_cast<int>(call->mode));
+            const char *failure = run_media(*call, agent_restore_pending);
             if (!call->was_connected.load()) {
                 ESP_LOGW(kTag, "Intercom did not connect: %s", failure);
                 call->decline(call->token, failure);

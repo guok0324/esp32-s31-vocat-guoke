@@ -10,6 +10,7 @@
 #include <strings.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -17,6 +18,8 @@
 #include <climits>
 #include <cstdio>
 #include <mutex>
+#include <string_view>
+#include <utility>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 
@@ -41,6 +44,10 @@ constexpr const char *kMountPoint = "/sdcard";
 std::mutex s_mount_mutex;
 std::mutex s_publish_mutex;
 std::atomic<bool> s_sd_ready{false};
+std::atomic<uint32_t> s_sd_generation{0};
+unsigned s_sd_users = 0;
+unsigned s_status_failures = 0;
+bool s_flash_photos_ready = false;
 int64_t s_last_mount_us = -1;
 const std::string kFlashRoot = "/littlefs";
 const std::string kSdRoot = "/sdcard";
@@ -60,6 +67,33 @@ bool ensure_dir(const std::string &path)
 }
 
 } // namespace
+
+SdAccess::SdAccess(bool acquire_now)
+{
+    if (!acquire_now) return;
+    std::lock_guard lock(s_mount_mutex);
+    held_ = s_sd_ready.load(std::memory_order_relaxed);
+    if (held_) ++s_sd_users;
+}
+
+SdAccess::SdAccess(SdAccess &&other) noexcept : held_(std::exchange(other.held_, false)) {}
+
+SdAccess &SdAccess::operator=(SdAccess &&other) noexcept
+{
+    if (this != &other) {
+        reset();
+        held_ = std::exchange(other.held_, false);
+    }
+    return *this;
+}
+
+void SdAccess::reset()
+{
+    if (!held_) return;
+    std::lock_guard lock(s_mount_mutex);
+    --s_sd_users;
+    held_ = false;
+}
 
 bool normalize_user_sd_path(const std::string &raw, std::string &out)
 {
@@ -100,6 +134,8 @@ PublishResult publish_new_file(const std::string &temporary, const std::string &
 
 int delete_user_path(const std::string &raw, std::string &error)
 {
+    SdAccess sd;
+    if (!sd) { error = "SD卡未就绪"; return 503; }
     std::string path;
     if (!normalize_user_sd_path(raw, path)) { error = "非法路径"; return 400; }
     for (const char *dir : {"/sdcard", "/sdcard/music", "/sdcard/photos", "/sdcard/records"}) {
@@ -128,11 +164,8 @@ int delete_user_path(const std::string &raw, std::string &error)
     return 200;
 }
 
-bool save_photo(const uint8_t *jpeg, size_t size, std::string &path)
+static bool save_photo_in(const std::string &dir, const uint8_t *jpeg, size_t size, std::string &path)
 {
-    static std::mutex capture_mutex;
-    std::lock_guard<std::mutex> lock(capture_mutex);
-    const std::string dir = photo_dir();
     if (!ensure_dir(dir)) return false;
     DIR *entries = opendir(dir.c_str());
     if (!entries) return false;
@@ -161,12 +194,25 @@ bool save_photo(const uint8_t *jpeg, size_t size, std::string &path)
     return false;
 }
 
+bool save_photo(const uint8_t *jpeg, size_t size, std::string &path)
+{
+    static std::mutex capture_mutex;
+    std::lock_guard lock(capture_mutex);
+    SdAccess sd;
+    if (sd) return save_photo_in(kSdPhotos, jpeg, size, path);
+    return watch_config::run_on_internal_stack([&] { return save_photo_in(kFlashPhotos, jpeg, size, path); });
+}
+
 bool mount()
 {
     std::lock_guard lock(s_mount_mutex);
+    if (!s_flash_photos_ready) {
+        s_flash_photos_ready = watch_config::run_on_internal_stack([] { return ensure_dir(kFlashPhotos); });
+    }
     if (sd_ready()) {
         return true;
     }
+    if (s_card) return false; // The previous mount is draining open handles.
     const auto now = esp_timer_get_time();
     if (s_last_mount_us >= 0 && now - s_last_mount_us < 3000000) {
         return false;
@@ -185,6 +231,7 @@ bool mount()
     slot.d1 = GPIO_NUM_NC;
     slot.d2 = GPIO_NUM_NC;
     slot.d3 = GPIO_NUM_NC;
+    slot.gpio_cd = GPIO_NUM_NC;
     slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
 
     s_mount_cfg.format_if_mount_failed = false;
@@ -195,26 +242,62 @@ bool mount()
 
     esp_err_t err = esp_vfs_fat_sdmmc_mount(kMountPoint, &s_host, &slot, &s_mount_cfg, &s_card);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "SD 40MHz mount failed (%s), retrying at 20MHz", esp_err_to_name(err));
+        ESP_LOGD(TAG, "SD high-speed mount failed (%s), retrying at default speed", esp_err_to_name(err));
         s_host.max_freq_khz = SDMMC_FREQ_DEFAULT;
         err = esp_vfs_fat_sdmmc_mount(kMountPoint, &s_host, &slot, &s_mount_cfg, &s_card);
     }
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "no SD card (%s), using internal flash", esp_err_to_name(err));
-        // LittleFS can disable the flash cache, so this needs an internal stack.
-        if (watch_config::run_on_internal_stack([] { return ensure_dir(kFlashPhotos); })) {
-            ESP_LOGI(TAG, "Internal photo directory ready");
-        } else {
-            ESP_LOGW(TAG, "Could not prepare internal photo storage");
-        }
+        ESP_LOGD(TAG, "SD not ready (%s)", esp_err_to_name(err));
         return false;
     }
+    DIR *root = opendir(kMountPoint);
+    if (!root) {
+        ESP_LOGW(TAG, "SD mounted but root directory could not be opened");
+        esp_vfs_fat_sdcard_unmount(kMountPoint, s_card);
+        s_card = nullptr;
+        return false;
+    }
+    closedir(root);
+    ensure_dir(kSdRoot + "/music");
     ensure_dir(kSdPhotos);
     ensure_dir(kSdRecords);
     s_sd_ready.store(true, std::memory_order_release);
+    ++s_sd_generation;
     ESP_LOGI(TAG, "SD card mounted at %s (%llu MB)", kMountPoint,
              static_cast<unsigned long long>(s_card->csd.capacity) / 2048ULL);
     return true;
+}
+
+void poll_card()
+{
+    {
+        std::lock_guard lock(s_mount_mutex);
+        if (s_card && sd_ready()) {
+            if (sdmmc_get_status(s_card) == ESP_OK) {
+                s_status_failures = 0;
+                return;
+            }
+            if (++s_status_failures < 2) return;
+            s_sd_ready.store(false, std::memory_order_release);
+            ++s_sd_generation;
+            s_status_failures = 0;
+            ESP_LOGW(TAG, "SD no longer responds, waiting for open files");
+        }
+        if (s_card) {
+            if (s_sd_users) return;
+            const auto err = esp_vfs_fat_sdcard_unmount(kMountPoint, s_card);
+            if (err != ESP_OK) ESP_LOGW(TAG, "SD unmount returned %s", esp_err_to_name(err));
+            else ESP_LOGI(TAG, "SD removed and unmounted");
+            s_card = nullptr;
+            s_last_mount_us = -1;
+        }
+    }
+    mount();
+}
+
+uint32_t sd_generation()
+{
+    return s_sd_generation.load(std::memory_order_acquire);
 }
 
 bool sd_ready()
@@ -239,7 +322,8 @@ const std::string &record_dir()
 
 size_t free_kb()
 {
-    if (sd_ready()) {
+    SdAccess sd;
+    if (sd) {
         uint64_t total_bytes = 0;
         uint64_t free_bytes = 0;
         if (esp_vfs_fat_info(kMountPoint, &total_bytes, &free_bytes) == ESP_OK) {
@@ -247,7 +331,7 @@ size_t free_kb()
         }
     }
     struct statvfs st = {};
-    if (statvfs(media_root().c_str(), &st) != 0) {
+    if (statvfs(kFlashRoot.c_str(), &st) != 0) {
         return 0;
     }
     return static_cast<size_t>(
@@ -256,7 +340,8 @@ size_t free_kb()
 
 size_t total_kb()
 {
-    if (sd_ready()) {
+    SdAccess sd;
+    if (sd) {
         uint64_t total_bytes = 0;
         uint64_t free_bytes = 0;
         if (esp_vfs_fat_info(kMountPoint, &total_bytes, &free_bytes) == ESP_OK) {
@@ -264,7 +349,7 @@ size_t total_kb()
         }
     }
     struct statvfs st = {};
-    if (statvfs(media_root().c_str(), &st) != 0) {
+    if (statvfs(kFlashRoot.c_str(), &st) != 0) {
         return 0;
     }
     return static_cast<size_t>(
@@ -272,3 +357,40 @@ size_t total_kb()
 }
 
 } // namespace storage
+
+namespace {
+struct OpenAudioFile {
+    FILE *file = nullptr;
+    storage::SdAccess sd{false};
+};
+std::mutex s_audio_files_mutex;
+std::array<OpenAudioFile, 8> s_audio_files;
+}
+
+extern "C" FILE *vocat_audio_fopen(const char *path, const char *mode)
+{
+    if (!std::string_view(path).starts_with("/sdcard/")) return fopen(path, mode);
+    storage::SdAccess sd;
+    if (!sd) { errno = ENODEV; return nullptr; }
+    std::lock_guard lock(s_audio_files_mutex);
+    const auto slot = std::find_if(s_audio_files.begin(), s_audio_files.end(), [](const auto &entry) { return !entry.file; });
+    if (slot == s_audio_files.end()) { errno = EMFILE; return nullptr; }
+    FILE *file = fopen(path, mode);
+    if (file) {
+        slot->file = file;
+        slot->sd = std::move(sd);
+    }
+    return file;
+}
+
+extern "C" int vocat_audio_fclose(FILE *file)
+{
+    std::lock_guard lock(s_audio_files_mutex);
+    const auto slot = std::find_if(s_audio_files.begin(), s_audio_files.end(), [file](const auto &entry) { return entry.file == file; });
+    const int result = fclose(file);
+    if (slot != s_audio_files.end()) {
+        slot->file = nullptr;
+        slot->sd.reset();
+    }
+    return result;
+}

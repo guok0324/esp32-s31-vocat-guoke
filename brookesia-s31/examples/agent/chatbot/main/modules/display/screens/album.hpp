@@ -32,6 +32,7 @@ class ScreenAlbum : public esp_brookesia::lib_utils::StateBase {
 public:
     ScreenAlbum();
     ~ScreenAlbum();
+    void on_storage_changed();
 
     bool on_enter(const std::string &from_state, const std::string &action) override;
     bool on_exit(const std::string &to_state, const std::string &action) override;

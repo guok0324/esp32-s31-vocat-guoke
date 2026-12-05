@@ -19,6 +19,7 @@ class ScreenFiles : public esp_brookesia::lib_utils::StateBase {
 public:
     ScreenFiles();
     ~ScreenFiles();
+    void on_storage_changed();
 
     bool owns_drag_at(const lv_point_t &point) const;
 

@@ -36,6 +36,7 @@ constexpr const char *TAG = "CamCapture";
 constexpr int kBufferCount = 2;
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
 constexpr int kFirstFrameWaitMs = 1000;
+constexpr int kFirstFrameProbeMs = 450;
 // SC101IOT retains the pointer given to VIDIOC_S_SENSOR_FMT.
 esp_cam_sensor_format_t s_recovery_sensor_format{};
 #else
@@ -60,7 +61,7 @@ std::vector<MappedBuffer> s_buffers;
 std::mutex s_lifecycle_mutex;
 std::mutex s_jpeg_buf_mutex;
 uint16_t *s_jpeg_copy_buf = nullptr;
-bool s_task_started = false;
+TaskHandle_t s_capture_task = nullptr;
 SemaphoreHandle_t s_task_exited_sem = nullptr;
 SemaphoreHandle_t s_mutex = nullptr;
 uint16_t *s_latest = nullptr;
@@ -270,12 +271,13 @@ void close_camera()
 bool stop_capture()
 {
     s_running.store(false, std::memory_order_release);
-    if (s_task_started) {
+    if (s_capture_task) {
         if (xSemaphoreTake(s_task_exited_sem, pdMS_TO_TICKS(600)) != pdTRUE) {
             ESP_LOGW(TAG, "Capture still owns the stream; deferring cleanup until it exits");
             return false;
         }
-        s_task_started = false;
+        vTaskDeleteWithCaps(s_capture_task);
+        s_capture_task = nullptr;
     }
     if (s_ppa_pending) {
         // The DVP slot and the PPA destination still belong to the hardware.
@@ -888,7 +890,8 @@ void capture_task(void *arg)
     }
     ESP_LOGI(TAG, "camera stopped (frames=%u drops=%u)", s_frames.load(), s_drops.load());
     xSemaphoreGive(s_task_exited_sem);
-    vTaskDeleteWithCaps(nullptr);
+    // Self-deletion requires an additional internal-RAM cleanup task.
+    vTaskSuspend(nullptr);
 }
 
 bool configure_format(int fd)
@@ -1137,10 +1140,12 @@ static bool start_locked()
            panics with "Load access fault" (observed right after boot and when opening the
            camera page). The device stays registered for the whole uptime instead. */
         esp_err_t err = ESP_OK;
+        [[maybe_unused]] bool initialized_now = false;
         if (!s_board_cam_inited) {
             void *handle = nullptr;
             if (esp_board_manager_get_device_handle("camera", &handle) != ESP_OK || handle == nullptr) {
                 err = esp_board_manager_init_device_by_name("camera");
+                initialized_now = err == ESP_OK;
             }
         }
         if (err != ESP_OK) {
@@ -1150,9 +1155,8 @@ static bool start_locked()
             continue;
         }
         s_board_cam_inited = true;
-        vTaskDelay(pdMS_TO_TICKS(100));
-
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+        if (initialized_now) vTaskDelay(pdMS_TO_TICKS(100));
         if (no_first_frame && !power_cycle_attempted) {
             power_cycle_attempted = true;
             // The previous capture has stopped. Keep the registered VFS device and reset only the sensor rail.
@@ -1169,6 +1173,8 @@ static bool start_locked()
                 ESP_LOGW(TAG, "Camera power-off failed: %s", esp_err_to_name(off));
             }
         }
+#else
+        vTaskDelay(pdMS_TO_TICKS(100));
 #endif
         s_fd = open_camera();
         if (s_fd < 0) {
@@ -1217,7 +1223,7 @@ static bool start_locked()
         /* Pin camera capture + HW PPA SRM DMA dispatch to Core 0 (prio 5) with stack in PSRAM
            so internal SRAM stays completely untouched. */
         BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
-                            capture_task, "cam_capture", 6144, nullptr, 5, nullptr, 0,
+                            capture_task, "cam_capture", 6144, nullptr, 5, &s_capture_task, 0,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (ok != pdPASS) {
             ESP_LOGE(TAG, "failed to create capture task");
@@ -1225,10 +1231,13 @@ static bool start_locked()
             close_camera();
             break;
         }
-        s_task_started = true;
 
-        for (int elapsed_ms = 0; elapsed_ms < kFirstFrameWaitMs && s_frames.load() == 0; elapsed_ms += 50) {
-            vTaskDelay(pdMS_TO_TICKS(50));
+        int first_frame_wait = kFirstFrameWaitMs;
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+        if (attempt == 0) first_frame_wait = kFirstFrameProbeMs;
+#endif
+        for (int elapsed_ms = 0; elapsed_ms < first_frame_wait && s_frames.load() == 0; elapsed_ms += 25) {
+            vTaskDelay(pdMS_TO_TICKS(25));
         }
         if (s_frames.load() > 0) {
             s_board_cam_inited = true;
@@ -1246,7 +1255,12 @@ static bool start_locked()
         if (!stop_capture()) {
             return false;
         }
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+        // The first recovery already waits for the sensor rail on both edges.
+        if (power_cycle_attempted) vTaskDelay(pdMS_TO_TICKS(250));
+#else
         vTaskDelay(pdMS_TO_TICKS(250));
+#endif
     }
 
     ESP_LOGE(TAG, "camera failed to deliver frames");

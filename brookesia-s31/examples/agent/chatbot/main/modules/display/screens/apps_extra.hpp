@@ -18,6 +18,8 @@
 #include "common.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
 
+namespace media { struct TrackItem; }
+
 class ScreenMusic : public esp_brookesia::lib_utils::StateBase {
 public:
     ScreenMusic();
@@ -30,6 +32,8 @@ public:
     bool is_subview_open() const { return view_ != View::Player || vol_popup_open_; }
     void handle_back();
     void handle_swipe_left();
+    void show_player(bool bluetooth);
+    void show_voice_search(const std::string &query, const media::TrackItem *track, const std::string &error);
 
 private:
     enum class Mode : uint8_t {

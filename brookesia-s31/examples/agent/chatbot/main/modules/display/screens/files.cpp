@@ -165,6 +165,7 @@ struct ScreenFiles::MjpgStream {
 
     const std::string path;
     FILE *file = nullptr;
+    storage::SdAccess sd{false};
     uint8_t *jpeg = nullptr;
     std::array<uint16_t *, 2> frames{};
     std::array<uint8_t, 4096> block{};
@@ -500,7 +501,9 @@ void ScreenFiles::load_dir(const std::string &dir_path)
     const uint32_t request = generation->load();
     if (!Display::get_instance().send_storage_task([this, dir_path, generation, request]() {
         if (generation->load() != request) return;
-        if (!storage::mount()) {
+        storage::mount();
+        storage::SdAccess sd;
+        if (!sd) {
             Display::get_instance().send_display_task([this, generation, request]() {
                 if (generation->load() == request && dir_info_) lv_label_set_text(dir_info_, "未检测到SD卡");
             });
@@ -771,7 +774,8 @@ void ScreenFiles::step_mjpg_frame()
     if (!Display::get_instance().send_storage_task([this, stream, output]() {
         if (stream->canceled.load()) return;
         if (!stream->file) {
-            stream->file = fopen(stream->path.c_str(), "rb");
+            stream->sd = storage::SdAccess();
+            if (stream->sd) stream->file = fopen(stream->path.c_str(), "rb");
         }
         if (!stream->jpeg) {
             stream->jpeg = static_cast<uint8_t *>(heap_caps_malloc(kMjpgChunkBuf, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -915,7 +919,8 @@ void ScreenFiles::open_audio(const std::string &path, const std::string &name, b
 void ScreenFiles::open_text(const std::string &path, const std::string &name)
 {
     close_media();
-    FILE *fp = fopen(path.c_str(), "rb");
+    storage::SdAccess sd;
+    FILE *fp = sd ? fopen(path.c_str(), "rb") : nullptr;
     std::string content;
     if (fp) {
         char buf[512];
@@ -940,6 +945,14 @@ void ScreenFiles::open_text(const std::string &path, const std::string &name)
 bool ScreenFiles::owns_drag_at(const lv_point_t &point) const
 {
     return view_ == View::Audio && audio_vol_slider_ && lv_obj_hit_test(audio_vol_slider_, &point);
+}
+
+void ScreenFiles::on_storage_changed()
+{
+    if (!is_active_.load()) return;
+    close_media();
+    set_view(View::Browser);
+    load_dir("/sdcard");
 }
 
 bool ScreenFiles::on_enter(const std::string &, const std::string &)

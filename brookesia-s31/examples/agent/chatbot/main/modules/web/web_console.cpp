@@ -606,7 +606,9 @@ esp_err_t handle_control(httpd_req_t *req)
         ok = WebConsole::get_instance().set_stream_enabled(en);
         msg = en ? "已允许局域网相机共享" : "已关闭局域网相机共享";
     } else if (action == "camera_save_photo") {
-        if (!storage::mount()) {
+        storage::mount();
+        storage::SdAccess sd;
+        if (!sd) {
             ok = false;
             err = "SD卡未挂载";
         } else if (!camera_capture::acquire(camera_capture::Lease::Snapshot)) {
@@ -1150,7 +1152,9 @@ esp_err_t handle_music_download(httpd_req_t *req)
 
 esp_err_t handle_files_list(httpd_req_t *req)
 {
-    if (!storage::mount()) {
+    storage::mount();
+    storage::SdAccess sd;
+    if (!sd) {
         return send_error_json(req, "503 Service Unavailable", "SD卡未挂载");
     }
     std::string raw_dir = "/sdcard";
@@ -1239,7 +1243,9 @@ bool parse_file_range(std::string_view range, size_t size, size_t &start, size_t
 
 esp_err_t handle_files_raw(httpd_req_t *req)
 {
-    if (!storage::mount()) {
+    storage::mount();
+    storage::SdAccess sd;
+    if (!sd) {
         return send_error_json(req, "503 Service Unavailable", "SD卡未挂载");
     }
     std::string raw_path;
@@ -1329,7 +1335,9 @@ esp_err_t handle_files_raw(httpd_req_t *req)
 
 esp_err_t handle_files_upload(httpd_req_t *req)
 {
-    if (!storage::mount()) {
+    storage::mount();
+    storage::SdAccess sd;
+    if (!sd) {
         return send_error_json(req, "503 Service Unavailable", "SD卡未挂载");
     }
     std::string raw_dir, name;
@@ -1442,7 +1450,9 @@ esp_err_t handle_files_upload(httpd_req_t *req)
 
 esp_err_t handle_files_mkdir(httpd_req_t *req)
 {
-    if (!storage::mount()) {
+    storage::mount();
+    storage::SdAccess sd;
+    if (!sd) {
         return send_error_json(req, "503 Service Unavailable", "SD卡未挂载");
     }
     cJSON *body = nullptr;
@@ -1472,7 +1482,9 @@ esp_err_t handle_files_mkdir(httpd_req_t *req)
 
 esp_err_t handle_files_delete(httpd_req_t *req)
 {
-    if (!storage::mount()) {
+    storage::mount();
+    storage::SdAccess sd;
+    if (!sd) {
         return send_error_json(req, "503 Service Unavailable", "SD卡未挂载");
     }
     cJSON *body = nullptr;

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <new>
+#include <optional>
 #include <string>
 #include <vector>
 #include "boost/json/array.hpp"
@@ -40,6 +41,7 @@
 #include "screens/apps_extra.hpp"
 #include "screens/files.hpp"
 #include "modules/config/watch_config.hpp"
+#include "modules/media/music_session.hpp"
 #include "modules/cloud/intercom.hpp"
 #include "modules/wifi_provisioning.hpp"
 #include "esp_heap_caps.h"
@@ -1393,6 +1395,10 @@ void Display::queue_gesture(const GestureInfo &info)
 
 void Display::handle_gesture(const GestureInfo &info)
 {
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+    extern void vocat_shell_screen_activity();
+    vocat_shell_screen_activity();
+#endif
     if (WifiProvisioning::get_instance().setup_open()) {
         const int dx = info.stop_x - info.start_x;
         const int dy = info.stop_y - info.start_y;
@@ -2674,6 +2680,14 @@ bool Display::send_camera_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask
     return task_scheduler_ && task_scheduler_->post(std::move(task), nullptr, CAMERA_TASK_GROUP);
 }
 
+bool Display::refresh_storage_screens()
+{
+    return send_display_task([this] {
+        if (screen_files_) screen_files_->on_storage_changed();
+        if (screen_album_) screen_album_->on_storage_changed();
+    });
+}
+
 bool Display::send_storage_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task)
 {
     return task_scheduler_ && task_scheduler_->post(std::move(task), nullptr, STORAGE_TASK_GROUP);
@@ -2763,7 +2777,8 @@ void Display::show_camera_status(const std::string &text, uint32_t auto_hide_ms)
     });
 }
 
-bool Display::open_app(const std::string &raw_app_id, std::string &active_app, std::string &error, bool keep_agent_awake)
+bool Display::open_app(const std::string &raw_app_id, std::string &active_app, std::string &error, bool keep_agent_awake,
+                       std::function<void()> on_open)
 {
     if (!ui_state_machine_ || !task_scheduler_) {
         error = "显示服务未就绪";
@@ -2852,12 +2867,12 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
 
     const std::string target_state = BROOKESIA_DESCRIBE_TO_STR(target);
     const std::string cur = ui_state_machine_->get_current_state();
-    if (cur == target_state) {
+    if (cur == target_state && !on_open) {
         active_app = canonical;
         return true;
     }
 
-    const bool posted = send_display_task([this, target, target_state, open_action, keep_agent_awake]() {
+    const bool posted = send_display_task([this, target, target_state, open_action, keep_agent_awake, on_open = std::move(on_open)]() {
         static const std::string kEmote = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote);
         static const std::string kLauncher = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Launcher);
         static const std::string kCC = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::ControlCenter);
@@ -2869,15 +2884,18 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
         static const std::string kCamera = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Camera);
         static const std::string kAlbum = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Album);
 
-        auto trigger_with_policy = [this, keep_agent_awake](DisplayAction act) {
+        auto trigger_with_policy = [this, keep_agent_awake, inline_transition = bool(on_open)](DisplayAction act) {
             if (keep_agent_awake) {
                 suppress_next_agent_sleep_.store(true, std::memory_order_release);
             }
-            (void)ui_state_machine_->trigger_action(BROOKESIA_DESCRIBE_TO_STR(act));
+            (void)ui_state_machine_->trigger_action(BROOKESIA_DESCRIBE_TO_STR(act), inline_transition);
         };
 
         std::string st = ui_state_machine_->get_current_state();
-        if (st == target_state) return;
+        if (st == target_state) {
+            if (on_open) on_open();
+            return;
+        }
 
         if (target == DisplayScreen::Emote && !keep_agent_awake && !is_follow_drag() && !follow_settling_) {
             if (st == kLauncher || st == kCC || st == kNotif || st == kMinus) {
@@ -2963,6 +2981,7 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
         if (st != target_state) {
             trigger_with_policy(open_action);
         }
+        if (on_open && ui_state_machine_->get_current_state() == target_state) on_open();
     });
     if (!posted) {
         error = "界面切换任务提交失败";
@@ -2970,6 +2989,25 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
     }
     active_app = canonical;
     return true;
+}
+
+void Display::show_music_player(bool bluetooth)
+{
+    std::string active, error;
+    open_app("music", active, error, true, [this, bluetooth] {
+        screen_music_->show_player(bluetooth);
+    });
+}
+
+void Display::show_music_search(std::string query, const media::TrackItem *track, std::string error)
+{
+    std::string active, open_error;
+    std::optional<media::TrackItem> result;
+    if (track) result = *track;
+    open_app("music", active, open_error, true,
+             [this, query = std::move(query), result = std::move(result), error = std::move(error)]() {
+        screen_music_->show_voice_search(query, result ? &*result : nullptr, error);
+    });
 }
 
 void Display::open_notifications_for_alert()

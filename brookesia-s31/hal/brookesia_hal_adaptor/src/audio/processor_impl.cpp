@@ -88,6 +88,14 @@ bool audio_recorder_close_wrapper(audio_recorder_handle_t recorder_handle)
     return true;
 }
 
+void set_recorder_afe_suspended(audio_recorder_handle_t recorder, bool suspended)
+{
+    esp_gmf_afe_manager_handle_t afe = nullptr;
+    if (audio_recorder_get_afe_manager_handle(recorder, &afe) == ESP_OK) {
+        esp_gmf_afe_manager_suspend(afe, suspended);
+    }
+}
+
 } // namespace
 #endif
 
@@ -462,11 +470,25 @@ void AudioProcessorCore::close_common()
     is_opened_ = false;
 }
 
+bool AudioProcessorCore::open_voice_capture()
+{
+    if (voice_capture_active_.exchange(true)) return false;
+    if (acquire()) return true;
+    voice_capture_active_.store(false);
+    return false;
+}
+
+void AudioProcessorCore::close_voice_capture()
+{
+    if (voice_capture_active_.exchange(false)) release();
+}
+
 bool AudioProcessorCore::read_voice_pcm(int16_t *samples, size_t count, int16_t *reference)
 {
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_HIFI_48K_MODE && BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
     std::lock_guard lock(mutex_);
-    if (!is_opened_ || is_encoder_started_ || !decimate_48k_to_16k_ || !samples || count > 320) return false;
+    if (!voice_capture_active_ || !is_opened_ || is_encoder_started_ || !decimate_48k_to_16k_ ||
+            !samples || count > 320) return false;
     const auto &layout = recorder_iface_->get_info().mic_layout;
     const auto mic = layout.find('M');
     const auto ref = layout.find('R');
@@ -625,6 +647,30 @@ bool AudioProcessorCore::start_encoder(
         return true;
     }
 
+    if (recorder_parked_) {
+        auto parked = AudioProcessorTypeConverter::to_recorder_handle(recorder_handle_);
+        if (recorder_config_ == dynamic_config) {
+            if (recorder_config_.enable_afe) set_recorder_afe_suspended(parked, false);
+            if (audio_recorder_resume(parked) != ESP_OK) {
+                if (recorder_config_.enable_afe) set_recorder_afe_suspended(parked, true);
+                BROOKESIA_LOGE("Failed to resume parked recorder");
+                return false;
+            }
+            {
+                std::lock_guard lock(mutex_);
+                encoder_callbacks_ = std::move(callbacks);
+            }
+            recorder_parked_ = false;
+            is_encoder_started_ = true;
+            BROOKESIA_LOGI("Resumed recorder after raw voice capture");
+            return true;
+        }
+        BROOKESIA_CHECK_FALSE_RETURN(audio_recorder_close_wrapper(parked), false, "Failed to close parked recorder");
+        recorder_handle_ = nullptr;
+        recorder_parked_ = false;
+        release();
+    }
+
     BROOKESIA_CHECK_FALSE_RETURN(acquire(), false, "Failed to acquire audio processor core");
     lib_utils::FunctionGuard release_guard([this]() {
         release();
@@ -653,7 +699,11 @@ bool AudioProcessorCore::start_encoder(
         });
     });
 
-    encoder_callbacks_ = std::move(callbacks);
+    {
+        std::lock_guard lock(mutex_);
+        encoder_callbacks_ = std::move(callbacks);
+    }
+    recorder_config_ = dynamic_config;
 
     close_recorder_guard.release();
     release_guard.release();
@@ -687,16 +737,32 @@ void AudioProcessorCore::stop_encoder()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
-    if (!is_encoder_started()) {
+    if (!recorder_handle_) {
         return;
     }
 
     auto recorder_handle = AudioProcessorTypeConverter::to_recorder_handle(recorder_handle_);
-    BROOKESIA_CHECK_FALSE_EXECUTE(audio_recorder_close_wrapper(recorder_handle), {}, {
-        BROOKESIA_LOGE("Failed to close recorder");
-    });
+    // The model and recorder task can survive an intercom without holding the ADC.
+    if (is_encoder_started() && voice_capture_active_ && audio_recorder_pause(recorder_handle) == ESP_OK) {
+        if (recorder_config_.enable_afe) set_recorder_afe_suspended(recorder_handle, true);
+        {
+            std::lock_guard lock(mutex_);
+            encoder_callbacks_ = {};
+        }
+        recorder_parked_ = true;
+        is_encoder_started_ = false;
+        is_encoder_paused_ = false;
+        BROOKESIA_LOGI("Parked recorder for raw voice capture");
+        return;
+    }
+    // A failed close can leave the old recorder running. Keep its ownership intact.
+    BROOKESIA_CHECK_FALSE_EXIT(audio_recorder_close_wrapper(recorder_handle), "Failed to close recorder");
     recorder_handle_ = nullptr;
-    encoder_callbacks_ = {};
+    recorder_parked_ = false;
+    {
+        std::lock_guard lock(mutex_);
+        encoder_callbacks_ = {};
+    }
     is_encoder_started_ = false;
     is_encoder_paused_ = false;
     release();

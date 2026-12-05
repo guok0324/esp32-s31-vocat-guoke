@@ -187,7 +187,9 @@ public:
      */
     bool set_processor_config(AudioProcessorConfig config);
 
-    // Uses the open processor's microphone path when its agent encoder is suspended.
+    // Keep the raw microphone path open while the agent releases its encoder.
+    bool open_voice_capture();
+    void close_voice_capture();
     bool read_voice_pcm(int16_t *samples, size_t count, int16_t *reference = nullptr);
 
     /**

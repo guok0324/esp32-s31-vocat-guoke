@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include "modules/storage/storage_manager.hpp"
 
 namespace media_decoder {
 
@@ -34,6 +35,7 @@ struct MjpgStream {
 
     std::string path;
     FILE *file = nullptr;
+    storage::SdAccess sd{false};
     uint8_t *jpeg = nullptr;
     std::array<uint16_t *, 2> frames{};
     std::array<uint8_t, 8192> block{};
