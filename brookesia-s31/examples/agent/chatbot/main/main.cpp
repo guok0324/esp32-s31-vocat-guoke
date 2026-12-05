@@ -140,12 +140,15 @@ void poll_shell_touch(void *)
     static int64_t release_threshold = 0;
     static int64_t idle_q8 = 0;
     static int64_t noise_q8 = 0;
+    static int64_t previous_sample_q8 = 0;
     static unsigned settling = 0;
     const auto now = esp_timer_get_time();
     uint32_t smooth[TOUCH_SAMPLE_CFG_NUM]{};
     if (touch_channel_read_data(s_shell_electrode, TOUCH_CHAN_DATA_TYPE_SMOOTH, smooth) != ESP_OK || !smooth[0]) return;
 
     const auto sample_q8 = int64_t(smooth[0]) * 256;
+    const auto sample_change = std::abs(sample_q8 - previous_sample_q8);
+    previous_sample_q8 = sample_q8;
     constexpr unsigned settling_samples = 600000 / kShellPollUs;
     if (settling < settling_samples) {
         if (!settling) idle_q8 = sample_q8;
@@ -155,15 +158,14 @@ void poll_shell_touch(void *)
         if (++settling == settling_samples) ESP_LOGI("VoCatIO", "Shell touch calibrated: idle=%lld noise=%lld", idle_q8 / 256, noise_q8 / 256);
         return;
     }
-    // Slow idle tracking also detects presses smaller than the peripheral's hardware benchmark threshold.
+    // The VoCat pad measured roughly 400 counts of startup drift and over 1200 on touch.
     const auto delta = sample_q8 - idle_q8;
-    const auto press = std::max({int64_t(4 * 256), idle_q8 / 256, 6 * noise_q8});
+    const auto press = std::max(idle_q8 / 32, 6 * noise_q8);
     const bool active = delta >= (touched ? release_threshold : press);
-    if (!touched && !edge_us && !first_tap_us && delta < press / 2) {
-        // Track slow drift without treating the start of a brush as background noise.
+    if (!touched && !edge_us && !first_tap_us && !active) {
         const auto idle_delta = std::max(delta, -press / 2);
         idle_q8 += idle_delta / 320;
-        noise_q8 += (std::abs(idle_delta) - noise_q8) / 320;
+        noise_q8 += (std::min(sample_change, press / 2) - noise_q8) / 320;
     }
     if (active == touched) {
         edge_us = 0;
