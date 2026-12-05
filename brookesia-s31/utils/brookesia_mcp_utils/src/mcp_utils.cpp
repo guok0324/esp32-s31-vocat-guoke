@@ -386,6 +386,13 @@ std::string ToolRegistry::add_custom_tool(CustomTool &&tool)
             "Failed to call custom function '%1%'", tool_name
         );
 
+        if (!result.success && !result.error_message.empty()) {
+            const auto response = boost::json::serialize(boost::json::object{
+                {"ok", false}, {"error", result.error_message},
+            });
+            return esp_mcp_value_create_string(response.c_str());
+        }
+
         // Convert result to MCP value
         return function_result_to_mcp_value(result);
     };

@@ -10,6 +10,11 @@
 #include "brookesia/service_manager/event/registry.hpp"
 #include "brookesia/service_manager/service/manager.hpp"
 
+bool ai_agents_conversation_active();
+bool ai_agents_is_speaking();
+bool ai_agents_interrupt_speaking();
+void ai_agents_refresh_bt_emote_banner();
+
 class AI_Agents {
 public:
     struct Config {

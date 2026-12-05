@@ -289,6 +289,7 @@ public:
         uint64_t target_ms = 0;
     };
     TimerSnapshot snapshot() const;
+    void control(const std::string &action, uint32_t seconds);
 
 private:
     void build_ui();

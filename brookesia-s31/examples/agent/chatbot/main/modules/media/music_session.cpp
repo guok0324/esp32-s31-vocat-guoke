@@ -401,7 +401,7 @@ SearchResponse MusicSession::search_sync(const std::string &raw_query, const std
         const auto wcfg = watch_config::get();
         const std::string api_key = watch_config::effective_music_api_key();
         if (api_key.empty()) {
-            resp.error = "未配置在线音乐";
+            resp.error = "请在 VoCat 控制台的设备设置中配置在线音乐密钥。本地音乐可继续使用。";
             return resp;
         }
         const std::string sep = (wcfg.music_api_url.find('?') == std::string::npos) ? "?" : "&";

@@ -291,8 +291,10 @@ void ScreenAlarm::build_ui()
     make_ed_action(220, 72, "保存", t.accent, t.accent_fg, [](lv_event_t *e) {
         auto *self = static_cast<ScreenAlarm *>(lv_event_get_user_data(e));
         if (!self) return;
-        self->editing_.enabled = true;
-        watch_alarm::AlarmManager::get_instance().upsert_alarm(self->editing_);
+        if (!watch_alarm::AlarmManager::get_instance().upsert_alarm(self->editing_)) {
+            watch_alarm::AlarmManager::get_instance().push_notification("保存失败", "闹钟未保存，请检查数量后重试", "系统");
+            return;
+        }
         self->close_editor();
         self->rebuild_list();
     });

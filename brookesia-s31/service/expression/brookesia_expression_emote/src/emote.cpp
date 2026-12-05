@@ -61,6 +61,7 @@ struct MusicOverlay {
     uint16_t *pixels = nullptr;
     gfx_image_dsc_t descriptor{};
     std::atomic<bool> requested{false};
+    bool swap16 = false;
     int64_t phase_us = 0;
     int64_t last_tick_us = 0;
     int64_t blend_us = 0;
@@ -108,13 +109,16 @@ struct MusicOverlay {
             descriptor.header.stride = Width * sizeof(uint16_t);
             descriptor.data_size = Pixels * 3;
             descriptor.data = reinterpret_cast<const uint8_t *>(pixels);
-            gfx_obj_set_pos(image, 0, 110);
+            gfx_obj_set_pos(image, 0, 90);
         }
         const bool new_frame = frame != displayed_frame;
         if (new_frame && !clip.decode(frame, {pixels, Pixels})) {
             clear_frame();
             gfx_timer_pause(timer);
             return;
+        }
+        if (new_frame && swap16) {
+            for (size_t i = 0; i < Pixels; ++i) pixels[i] = __builtin_bswap16(pixels[i]);
         }
         if (new_frame || opa != displayed_opa) {
             if (displayed_frame == UINT32_MAX || opa != displayed_opa) {
@@ -195,6 +199,7 @@ bool Emote::set_music_clip(std::span<const uint8_t> clip)
     if (!s_music.clip.set_source(clip) || s_music.clip.width() != MusicOverlay::Width ||
             s_music.clip.height() != MusicOverlay::Height) return false;
     s_music.native = native;
+    s_music.swap16 = native_swap_color_bytes_;
     s_music.timer = gfx_timer_create(native->gfx_handle,
         [](void *overlay) { static_cast<MusicOverlay *>(overlay)->update(); }, 50, &s_music);
     if (!s_music.timer) return false;
@@ -843,23 +848,10 @@ std::expected<void, std::string> Emote::function_set_event_msg(const std::string
     }
 
     auto *native = get_native_handle(native_handle_);
-    auto *clock = native->def_objects[EMOTE_DEF_OBJ_LABEL_CLOCK].obj;
-    auto *toast = native->def_objects[EMOTE_DEF_OBJ_LABEL_TOAST].obj;
     const bool music = event == BROOKESIA_DESCRIBE_TO_STR(AssetMessageType::Music);
-    if (clock && toast && (music || music_clock_position_saved_)) {
-        gfx_emote_lock(native->gfx_handle);
-        if (music && !music_clock_position_saved_) {
-            gfx_obj_get_pos(clock, &music_clock_x_, &music_clock_y_);
-            gfx_obj_align_to(clock, toast, GFX_ALIGN_OUT_BOTTOM_MID, 0, 0);
-            music_clock_position_saved_ = true;
-        } else if (!music) {
-            gfx_obj_set_pos(clock, music_clock_x_, music_clock_y_);
-            music_clock_position_saved_ = false;
-        }
-        gfx_emote_unlock(native->gfx_handle);
-    }
     auto set_result = emote_set_event_msg(native, native_event.c_str(), message.c_str());
-    if (set_result == ESP_OK && music) {
+    if (set_result == ESP_OK && music && !s_music.requested.load()) {
+        // The remote-view and binding banners share this native message type.
         set_result = emote_set_label_clock(native);
     }
     if (set_result != ESP_OK) {

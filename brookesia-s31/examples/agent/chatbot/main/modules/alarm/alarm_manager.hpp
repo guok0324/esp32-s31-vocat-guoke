@@ -48,6 +48,7 @@ public:
 
     /* Initialize NVS state and start the 1 Hz alarm check timer. Safe to call once at boot. */
     void init();
+    void prepare_sound();
 
     std::vector<AlarmItem> list_alarms() const;
     /* Add or update an alarm. Returns assigned alarm id (>0) or 0 on failure (full). */
@@ -62,8 +63,8 @@ public:
 
     bool is_ringing() const;
     std::optional<AlarmItem> ringing_alarm() const;
-    void dismiss_ringing();
-    void snooze_ringing(int snooze_minutes = 5);
+    bool dismiss_ringing();
+    bool snooze_ringing(int snooze_minutes = 5);
 
     /* General watch notifications (Web Console push, timer finished, system alerts). */
     uint32_t push_notification(const std::string &title, const std::string &body, const std::string &source = "系统");

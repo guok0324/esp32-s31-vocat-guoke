@@ -120,9 +120,6 @@ private:
     std::expected<void, std::string> function_insert_animation(const std::string &animation, double duration_ms);
     std::expected<void, std::string> function_stop_animation();
     std::expected<void, std::string> function_wait_animation_frame_done(double timeout_ms);
-    bool music_clock_position_saved_ = false;
-    int16_t music_clock_x_ = 0;
-    int16_t music_clock_y_ = 0;
 
     std::expected<void, std::string> function_set_event_msg(const std::string &event, const std::string &message);
     std::expected<void, std::string> function_hide_event_message();

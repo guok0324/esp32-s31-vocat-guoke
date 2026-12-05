@@ -119,6 +119,7 @@ public:
     bool open_app(const std::string &app_id, std::string &active_app, std::string &error, bool keep_agent_awake = false,
                   std::function<void()> on_open = {});
     void show_music_player(bool bluetooth);
+    bool show_captured_photo(std::shared_ptr<uint16_t> pixels);
     void show_music_search(std::string query, const media::TrackItem *track, std::string error);
     void open_notifications_for_alert();
     void show_camera_status(const std::string &text, uint32_t auto_hide_ms = 0);
@@ -129,6 +130,7 @@ public:
     bool booting() const { return boot_splash_active_.load() || boot_handoff_pending_.load() || factory_warning_pending_.load(); }
     void open_binding_or_update(bool binding);
     TimerSnapshot timer_snapshot() const;
+    bool control_timer(const std::string &action, uint32_t seconds);
     std::string current_screen_name() const;
 
     void notify_scroll_activity();

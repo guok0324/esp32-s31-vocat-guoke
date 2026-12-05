@@ -41,6 +41,11 @@ constexpr const char *TAG = "AlarmMgr";
 constexpr const char *kNvsNamespace = "watch_alarm";
 constexpr const char *kNvsBlobKey = "items_v1";
 constexpr size_t kMaxNotifications = 8;
+constexpr char kAlarmTone[] = "/littlefs/xiaozhi/vocat_alarm.mp3";
+constexpr char kTemporaryTone[] = "/littlefs/xiaozhi/.vocat_alarm.tmp";
+extern const uint8_t alarm_tone_start[] asm("_binary_vocat_alarm_mp3_start");
+extern const uint8_t alarm_tone_end[] asm("_binary_vocat_alarm_mp3_end");
+std::atomic_bool s_alarm_tone_ready{false};
 
 #pragma pack(push, 1)
 struct PackedAlarm {
@@ -186,6 +191,26 @@ void AlarmManager::init()
     ESP_LOGI(TAG, "AlarmManager initialized (%u alarms loaded)", static_cast<unsigned>(s_alarms.size()));
 }
 
+void AlarmManager::prepare_sound()
+{
+    s_alarm_tone_ready.store(watch_config::run_on_internal_stack([] {
+        const auto size = static_cast<size_t>(alarm_tone_end - alarm_tone_start);
+        if (FILE *old = fopen(kAlarmTone, "rb")) {
+            fseek(old, 0, SEEK_END);
+            const auto length = ftell(old);
+            fclose(old);
+            if (length == static_cast<long>(size)) return true;
+        }
+        FILE *file = fopen(kTemporaryTone, "wb");
+        if (!file) return false;
+        const bool written = fwrite(alarm_tone_start, 1, size, file) == size;
+        const bool closed = fclose(file) == 0;
+        if (written && closed && rename(kTemporaryTone, kAlarmTone) == 0) return true;
+        remove(kTemporaryTone);
+        return false;
+    }));
+}
+
 void AlarmManager::load_from_nvs()
 {
     ScheduleBlob state{};
@@ -268,6 +293,7 @@ uint8_t AlarmManager::upsert_alarm(AlarmItem item)
                 return existing.id;
             }
         }
+        return 0;
     }
     if (s_alarms.size() >= kMaxAlarms) {
         return 0;
@@ -467,7 +493,8 @@ void AlarmManager::trigger_alarm_ring(const AlarmItem &item)
         cfg.loop_interval_ms = 1000;
         AudioPlaybackHelper::call_function_async(
             AudioPlaybackHelper::FunctionId::Play,
-            std::string("file://littlefs/xiaozhi/0.mp3"),
+            s_alarm_tone_ready.load() ? std::string("file://littlefs/xiaozhi/vocat_alarm.mp3") :
+                std::string("file://littlefs/xiaozhi/0.mp3"),
             BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object());
     }
 
@@ -492,51 +519,54 @@ void AlarmManager::show_ring_overlay(const AlarmItem &item)
         lv_obj_remove_style_all(s_ring_overlay);
         lv_obj_set_size(s_ring_overlay, 360, 360);
         lv_obj_set_pos(s_ring_overlay, 0, 0);
-        lv_obj_set_style_bg_color(s_ring_overlay, lv_color_hex(0x02060B), 0);
+        lv_obj_set_style_bg_color(s_ring_overlay, lv_color_hex(0x0B1421), 0);
         lv_obj_set_style_bg_opa(s_ring_overlay, LV_OPA_COVER, 0);
         lv_obj_add_flag(s_ring_overlay, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_remove_flag(s_ring_overlay, LV_OBJ_FLAG_SCROLLABLE);
-        watch_ui::attach_ambient_blue_bg(s_ring_overlay);
+        constexpr uint32_t amber = 0xF5BA64;
 
         lv_obj_t *ico = lv_label_create(s_ring_overlay);
         lv_obj_set_style_text_font(ico, &font_icons_28, 0);
-        lv_obj_set_style_text_color(ico, lv_color_hex(watch_ui::C_AMBER), 0);
+        lv_obj_set_style_text_color(ico, lv_color_hex(amber), 0);
         lv_label_set_text(ico, WI_CLOCK);
-        lv_obj_align(ico, LV_ALIGN_TOP_MID, 0, 48);
+        lv_obj_align(ico, LV_ALIGN_TOP_MID, 0, 63);
 
         char tbuf[16];
         std::snprintf(tbuf, sizeof(tbuf), "%02u:%02u", item.hour, item.minute);
         lv_obj_t *time_lbl = lv_label_create(s_ring_overlay);
         lv_obj_set_style_text_font(time_lbl, &font_ui_28, 0);
-        lv_obj_set_style_text_color(time_lbl, lv_color_white(), 0);
+        lv_obj_set_style_text_color(time_lbl, lv_color_hex(0xF7F4ED), 0);
         lv_label_set_text(time_lbl, tbuf);
-        lv_obj_align(time_lbl, LV_ALIGN_TOP_MID, 0, 94);
+        lv_obj_align(time_lbl, LV_ALIGN_TOP_MID, 0, 105);
 
         lv_obj_t *name_lbl = lv_label_create(s_ring_overlay);
         lv_obj_set_style_text_font(name_lbl, &font_ui_20, 0);
-        lv_obj_set_style_text_color(name_lbl, lv_color_hex(watch_ui::blueos::C_TEXT_MUTED), 0);
+        lv_obj_set_style_text_color(name_lbl, lv_color_hex(0xA8B7CB), 0);
+        lv_obj_set_width(name_lbl, 226);
+        lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(name_lbl, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(name_lbl, item.label.c_str());
-        lv_obj_align(name_lbl, LV_ALIGN_TOP_MID, 0, 140);
+        lv_obj_align(name_lbl, LV_ALIGN_TOP_MID, 0, 153);
 
-        auto make_ring_btn = [&](int x, int w, const char *txt, uint32_t bg, lv_event_cb_t cb) {
+        auto make_ring_btn = [&](int x, const char *txt, uint32_t bg, uint32_t fg, lv_event_cb_t cb) {
             lv_obj_t *btn = lv_obj_create(s_ring_overlay);
             watch_ui::style_card(btn, bg, 26, watch_ui::blueos::C_GLASS_RIM);
             watch_ui::attach_press_style(btn, watch_ui::blueos::C_GLASS_PRESS);
-            lv_obj_set_size(btn, w, 52);
-            lv_obj_set_pos(btn, x, 224);
+            lv_obj_set_size(btn, 112, 50);
+            lv_obj_set_pos(btn, x, 225);
             lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_event_cb(btn, cb, LV_EVENT_SHORT_CLICKED, this);
             lv_obj_t *l = lv_label_create(btn);
             lv_obj_set_style_text_font(l, &font_ui_20, 0);
-            lv_obj_set_style_text_color(l, lv_color_white(), 0);
+            lv_obj_set_style_text_color(l, lv_color_hex(fg), 0);
             lv_label_set_text(l, txt);
             lv_obj_center(l);
         };
 
-        make_ring_btn(46, 126, "稍后5分", watch_ui::blueos::C_GLASS_CARD, [](lv_event_t *e) {
+        make_ring_btn(62, "稍后 5 分", 0x253249, 0xF7F4ED, [](lv_event_t *e) {
             static_cast<AlarmManager *>(lv_event_get_user_data(e))->snooze_ringing(5);
         });
-        make_ring_btn(188, 126, "关闭", watch_ui::blueos::C_MUTE_RED, [](lv_event_t *e) {
+        make_ring_btn(186, "关闭", amber, 0x0B1421, [](lv_event_t *e) {
             static_cast<AlarmManager *>(lv_event_get_user_data(e))->dismiss_ringing();
         });
         lv_obj_invalidate(s_ring_overlay);
@@ -568,15 +598,15 @@ std::optional<AlarmItem> AlarmManager::ringing_alarm() const
     return s_ringing_item;
 }
 
-void AlarmManager::dismiss_ringing()
+bool AlarmManager::dismiss_ringing()
 {
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        if (!s_ringing) return;
+        if (!s_ringing) return false;
         s_due.erase(s_due.begin());
         if (!save_to_nvs_locked()) {
             s_due.insert(s_due.begin(), s_ringing_item);
-            return;
+            return false;
         }
         s_ringing = false;
     }
@@ -587,14 +617,15 @@ void AlarmManager::dismiss_ringing()
     Display::get_instance().send_display_task([this]() {
         hide_ring_overlay();
     });
+    return true;
 }
 
-void AlarmManager::snooze_ringing(int snooze_minutes)
+bool AlarmManager::snooze_ringing(int snooze_minutes)
 {
     AlarmItem item{};
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        if (!s_ringing) return;
+        if (!s_ringing) return false;
         item = s_ringing_item;
         const auto previous_time = s_snooze_target_epoch_sec;
         const auto previous_item = s_snooze_item;
@@ -611,7 +642,7 @@ void AlarmManager::snooze_ringing(int snooze_minutes)
             s_due.insert(s_due.begin(), s_ringing_item);
             s_snooze_item = previous_item;
             s_snooze_target_epoch_sec = previous_time;
-            return;
+            return false;
         }
         s_ringing = false;
     }
@@ -622,6 +653,7 @@ void AlarmManager::snooze_ringing(int snooze_minutes)
     Display::get_instance().send_display_task([this]() {
         hide_ring_overlay();
     });
+    return true;
 }
 
 uint32_t AlarmManager::push_notification(const std::string &title, const std::string &body, const std::string &source)

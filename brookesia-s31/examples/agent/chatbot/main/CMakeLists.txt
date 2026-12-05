@@ -21,6 +21,13 @@ idf_component_register(
     EMBED_TXTFILES ${EMBEDDED_FILES}
 )
 
+target_add_binary_data(${COMPONENT_LIB} "../littlefs/xiaozhi/vocat_alarm.mp3" BINARY)
+
+# Bound VoCat's app image size without changing audio and display pipeline optimization.
+if(CONFIG_ESP_BOARD_ESP32_S31_VOCAT)
+    set_source_files_properties(modules/ai_agents.cpp PROPERTIES COMPILE_OPTIONS "-Os")
+endif()
+
 if(CONFIG_BROOKESIA_HAL_ADAPTOR_DISPLAY_LCD_PANEL_H_RES EQUAL 360 AND
         CONFIG_BROOKESIA_HAL_ADAPTOR_DISPLAY_LCD_PANEL_V_RES EQUAL 360)
     target_add_binary_data(${COMPONENT_LIB} "animation_assets/vocat_boot_frames.bin" BINARY)

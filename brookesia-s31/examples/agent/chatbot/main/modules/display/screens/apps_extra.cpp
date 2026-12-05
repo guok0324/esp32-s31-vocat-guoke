@@ -202,6 +202,24 @@ void ScreenTimer::set_mode(bool countdown)
     update_ui();
 }
 
+void ScreenTimer::control(const std::string &action, uint32_t seconds)
+{
+    if (action == "start") {
+        set_mode(true);
+        target_ms_ = uint64_t(seconds) * 1000;
+        toggle_running();
+    } else if (action == "pause" && is_running_) {
+        toggle_running();
+    } else if (action == "resume" && !is_running_ && !finished_) {
+        toggle_running();
+    } else if (action == "reset") {
+        const auto target = target_ms_;
+        set_mode(is_countdown_);
+        target_ms_ = target;
+        update_ui();
+    }
+}
+
 void ScreenTimer::cycle_preset()
 {
     if (is_running_) {

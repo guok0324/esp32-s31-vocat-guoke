@@ -677,6 +677,10 @@ bool XiaoZhi::on_interrupt_speaking()
     BROOKESIA_CHECK_ESP_ERR_RETURN(ret, false, "Failed to abort speaking");
 
     reset_interrupted_speaking();
+    if (get_chat_mode() == ChatMode::HalfDuplex) {
+        set_speaking(false);
+        set_listening(true);
+    }
     BROOKESIA_LOGI("Interrupted XiaoZhi speaking");
 
     return true;

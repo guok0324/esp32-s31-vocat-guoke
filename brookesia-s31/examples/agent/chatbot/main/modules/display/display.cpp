@@ -2751,7 +2751,8 @@ void Display::force_lvgl_overlay(bool enable)
 Display::TimerSnapshot Display::timer_snapshot() const
 {
     TimerSnapshot out{};
-    if (!screen_timer_) return out;
+    if (!screen_timer_ || esp_lv_adapter_lock(100) != ESP_OK) return out;
+    lib_utils::FunctionGuard unlock_guard([]() { esp_lv_adapter_unlock(); });
     const auto ts = screen_timer_->snapshot();
     out.is_countdown = ts.is_countdown;
     out.running = ts.running;
@@ -2759,6 +2760,17 @@ Display::TimerSnapshot Display::timer_snapshot() const
     out.remaining_ms = ts.remaining_ms;
     out.target_ms = ts.target_ms;
     return out;
+}
+
+bool Display::control_timer(const std::string &action, uint32_t seconds)
+{
+    if (!screen_timer_) return false;
+    if (action != "start") {
+        return send_display_task([this, action, seconds] { screen_timer_->control(action, seconds); });
+    }
+    std::string active, error;
+    return open_app("timer", active, error, true,
+        [this, action, seconds] { screen_timer_->control(action, seconds); });
 }
 
 std::string Display::current_screen_name() const
@@ -2888,7 +2900,10 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
             if (keep_agent_awake) {
                 suppress_next_agent_sleep_.store(true, std::memory_order_release);
             }
-            (void)ui_state_machine_->trigger_action(BROOKESIA_DESCRIBE_TO_STR(act), inline_transition);
+            (void)ui_state_machine_->trigger_action(BROOKESIA_DESCRIBE_TO_STR(act), inline_transition || keep_agent_awake);
+            if (keep_agent_awake) {
+                suppress_next_agent_sleep_.store(false, std::memory_order_release);
+            }
         };
 
         std::string st = ui_state_machine_->get_current_state();
@@ -2994,9 +3009,14 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
 void Display::show_music_player(bool bluetooth)
 {
     std::string active, error;
-    open_app("music", active, error, true, [this, bluetooth] {
+    open_app("music", active, error, false, [this, bluetooth] {
         screen_music_->show_player(bluetooth);
     });
+}
+
+bool Display::show_captured_photo(std::shared_ptr<uint16_t> pixels)
+{
+    return send_display_task([this, pixels = std::move(pixels)] { screen_camera_->show_captured_photo(pixels.get()); });
 }
 
 void Display::show_music_search(std::string query, const media::TrackItem *track, std::string error)

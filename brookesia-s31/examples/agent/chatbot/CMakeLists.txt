@@ -19,7 +19,7 @@ if(CMAKE_HOST_WIN32)
     set(CONFIGDEP_ENABLE 0 CACHE BOOL "Disable esp-idf-configdep for Windows AUX path compatibility" FORCE)
 endif()
 
-set(PROJECT_VER "4.1.0-beta.2")
+set(PROJECT_VER "4.1.1")
 project(example_agent_chatbot)
 
 # LVGL's QR encoder exports the same symbols used by the Emote QR wrapper.

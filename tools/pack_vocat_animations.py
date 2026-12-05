@@ -47,6 +47,10 @@ def export_frames(preview, browser):
         raise ValueError("Missing embedded sprite atlas")
     art = source[source.index("    const handoff ="):source.index("    function stopAnimation()")]
     art = art.replace("      drawMusicCaption(time);", "")
+    art = art.replace("pen.strokeStyle = '#e5f4ff';", "pen.strokeStyle = '#ffffff';")
+    art = art.replace("pen.globalAlpha = .66 + .34 * lift;", "pen.globalAlpha = 1;")
+    art = art.replace("pen.fillStyle = pen.strokeStyle = '#e9d9fb';",
+                      "pen.fillStyle = pen.strokeStyle = '#e7c6ef';")
     # The LCD comes on with the first frame already transferred. Give it a visible, soft glow
     # even at t=0, while retaining the timing and the original expression at the end.
     art = art.replace("progress(time, 90, 715) * (1 - progress(time, 1650, 2375))",
@@ -117,10 +121,11 @@ def palette_for(frames):
     return palette + [0] * (256 - len(palette)), mapping
 
 
-def write_clip(path, frames, height, exact_frames=()):
+def write_clip(path, frames, height, exact_frames=(), indexed=False):
     assert frames and all(len(frame) == 360 * height * 2 for frame in frames)
     palette_data = b""
-    if exact_frames:
+    indexed = indexed or bool(exact_frames)
+    if indexed:
         palette, mapping = palette_for(frame for i, frame in enumerate(frames) if i not in exact_frames)
         palette_data = struct.pack("<256H", *palette)
         frames = [frame if i in exact_frames else bytes(mapping[rgb] for rgb, in struct.iter_unpack("<H", frame))
@@ -131,7 +136,7 @@ def write_clip(path, frames, height, exact_frames=()):
         offsets.append(offsets[-1] + len(frame))
     for i in exact_frames:
         offsets[i] |= 1 << 31
-    path.write_bytes(struct.pack("<4H", 360, height, len(frames), bool(exact_frames))
+    path.write_bytes(struct.pack("<4H", 360, height, len(frames), indexed)
                      + struct.pack(f"<{len(offsets)}I", *offsets) + palette_data + b"".join(compressed))
     print(f"{path.name}: {len(frames)} frames, {path.stat().st_size:,} bytes")
 
@@ -141,9 +146,11 @@ if __name__ == "__main__":
     parser.add_argument("preview", type=Path)
     parser.add_argument("--browser", required=True, type=Path, help="Path to an Edge or Chromium executable")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--music-only", action="store_true")
     args = parser.parse_args()
     frames = export_frames(args.preview, args.browser)
     args.output.mkdir(parents=True, exist_ok=True)
     # Keep the first glow and all three face transitions at full RGB565 precision.
-    write_clip(args.output / "vocat_boot_frames.bin", frames["boot"], 360, exact_frames=(0, *range(48, 72)))
-    write_clip(args.output / "vocat_music_frames.bin", frames["music"], 160)
+    if not args.music_only:
+        write_clip(args.output / "vocat_boot_frames.bin", frames["boot"], 360, exact_frames=(0, *range(48, 72)))
+    write_clip(args.output / "vocat_music_frames.bin", frames["music"], 160, indexed=True)

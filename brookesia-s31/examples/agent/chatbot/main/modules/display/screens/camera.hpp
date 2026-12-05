@@ -16,6 +16,7 @@
 
 class ScreenCamera : public esp_brookesia::lib_utils::StateBase {
 public:
+    void show_captured_photo(const uint16_t *pixels);
     ScreenCamera();
     ~ScreenCamera();
 

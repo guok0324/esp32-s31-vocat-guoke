@@ -82,6 +82,7 @@ constexpr int kPhotoH = camera_capture::kOutHeight;
 constexpr const char *kOrientNames[4] = {"原图", "左右翻转", "上下翻转", "旋转180"};
 
 lv_timer_t *s_frame_timer = nullptr;
+lv_timer_t *s_photo_review_timer = nullptr;
 lv_timer_t *s_status_hide_timer = nullptr;
 uint16_t *s_view_buffer = nullptr;
 std::mutex s_view_buffer_mutex;
@@ -94,6 +95,7 @@ int s_last_y_begin = -1;
 int s_last_y_end = -1;
 int s_orientation = 1;   /* 0=none 1=mirror_x 2=mirror_y 3=180 */
 bool s_is_active = false;
+bool s_photo_review = false;
 std::atomic<uint32_t> s_preview_generation{0};
 
 std::atomic<bool> s_capture_busy{false};
@@ -663,7 +665,7 @@ void ScreenCamera::on_frame_timer(lv_timer_t *timer)
 {
     if (watch_intercom::foreground_call()) return;
     auto *self = static_cast<ScreenCamera *>(lv_timer_get_user_data(timer));
-    if (!s_is_active || self == nullptr || self->image_ == nullptr || s_view_buffer == nullptr) {
+    if (!s_is_active || s_photo_review || self == nullptr || self->image_ == nullptr || s_view_buffer == nullptr) {
         return;
     }
 
@@ -792,12 +794,43 @@ bool ScreenCamera::on_enter(const std::string &from_state, const std::string &ac
     return true;
 }
 
+void ScreenCamera::show_captured_photo(const uint16_t *pixels)
+{
+    if (!s_is_active || !s_view_buffer || !pixels || !image_) return;
+    s_photo_review = true;
+    if (s_frame_timer) lv_timer_pause(s_frame_timer);
+    {
+        std::lock_guard lock(s_view_buffer_mutex);
+        memcpy(s_view_buffer, pixels, camera_capture::kFrameBytes);
+    }
+    lv_obj_invalidate(image_);
+    show_status(nullptr, 0);
+    auto &display = Display::get_instance();
+    display.send_camera_task(camera_capture::stop);
+    if (s_photo_review_timer) lv_timer_delete(s_photo_review_timer);
+    s_photo_review_timer = lv_timer_create([](lv_timer_t *) {
+        s_photo_review_timer = nullptr;
+        std::string active, error;
+        Display::get_instance().open_app("emote", active, error, true);
+    }, 1000, nullptr);
+    if (s_photo_review_timer) lv_timer_set_repeat_count(s_photo_review_timer, 1);
+    else {
+        std::string active, error;
+        display.open_app("emote", active, error, true);
+    }
+}
+
 bool ScreenCamera::on_exit(const std::string &to_state, const std::string &action)
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
     BROOKESIA_LOGI("Exiting '%1%' to '%2%' with action '%3%'", get_name(), to_state, action);
 
     s_is_active = false;
+    s_photo_review = false;
+    if (s_photo_review_timer) {
+        lv_timer_delete(s_photo_review_timer);
+        s_photo_review_timer = nullptr;
+    }
     s_preview_generation.fetch_add(1, std::memory_order_relaxed);
     stop_recording_if_active();
     if (s_frame_timer != nullptr) {
