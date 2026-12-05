@@ -7,34 +7,30 @@ inline constexpr const char kWebConsoleHtml[] = R"HTML(<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>小智手表 S31 总控中心</title>
+<title>喵伴局域网控制台</title>
 <style>
 :root{
-  --bg:#090d16;--bg2:#101829;--card:rgba(20,29,48,.78);--card-hi:rgba(30,44,72,.86);
-  --border:rgba(130,170,255,.16);--text:#eef4ff;--sub:#90a4c8;
-  --accent:#38bdf8;--accent2:#818cf8;--green:#34d399;--amber:#fbbf24;--red:#f87171;
-  --radius:16px;--shadow:0 12px 32px rgba(0,0,0,.38);
+  color-scheme:light;
+  --bg:#edf3f7;--card:#fff;--card-hi:#f0f6fa;--border:#d4e1eb;
+  --text:#142e41;--sub:#4f6678;--accent:#146495;--accent2:#407d98;
+  --green:#137452;--amber:#94600a;--red:#a82e43;
+  --radius:14px;--shadow:0 4px 14px #183b5710;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 body{
   font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  background:radial-gradient(1200px 600px at 10% -10%,rgba(56,189,248,.16),transparent 60%),
-             radial-gradient(900px 500px at 95% 0%,rgba(129,140,248,.18),transparent 55%),
-             linear-gradient(180deg,var(--bg),#060910);
-  color:var(--text);min-height:100vh;padding:18px 16px 42px;line-height:1.5;
+  background:var(--bg);color:var(--text);min-height:100vh;padding:24px 16px 42px;line-height:1.5;
 }
 .wrap{max-width:1120px;margin:0 auto}
 header{
   display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;
-  padding:16px 20px;border-radius:20px;background:var(--card);border:1px solid var(--border);
-  backdrop-filter:blur(14px);box-shadow:var(--shadow);margin-bottom:18px;
+  padding:18px 20px;border-radius:var(--radius);background:var(--card);border:1px solid var(--border);
+  box-shadow:var(--shadow);margin-bottom:16px;
 }
 .brand{display:flex;align-items:center;gap:12px}
 .orb{
-  width:42px;height:42px;border-radius:14px;
-  background:linear-gradient(135deg,var(--accent),var(--accent2));
-  display:grid;place-items:center;font-weight:800;font-size:18px;color:#050b16;
-  box-shadow:0 6px 20px rgba(56,189,248,.35);
+  width:44px;height:44px;border-radius:50%;background:#14537a;
+  display:grid;place-items:center;font-weight:750;font-size:13px;color:#fff;flex-shrink:0;
 }
 .brand h1{font-size:18px;font-weight:700;letter-spacing:.3px}
 .brand p{font-size:12px;color:var(--sub)}
@@ -47,30 +43,28 @@ header{
 .dot.warn{background:var(--amber);box-shadow:0 0 8px var(--amber)}
 .dot.off{background:var(--red);box-shadow:none}
 nav.tabs{
-  display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px;
+  display:flex;gap:4px;overflow-x:auto;margin-bottom:18px;padding:4px;
+  border:1px solid var(--border);border-radius:12px;background:#f8fbfd;
 }
 .tab{
-  padding:10px 18px;border-radius:12px;border:1px solid var(--border);background:var(--card);
-  color:var(--sub);cursor:pointer;font-size:14px;font-weight:600;transition:.18s;
+  padding:9px 15px;border-radius:8px;border:1px solid transparent;background:transparent;
+  color:var(--sub);cursor:pointer;font-size:14px;font-weight:600;white-space:nowrap;
 }
 .tab:hover{color:var(--text);background:var(--card-hi)}
 .tab.active{
-  color:#04111d;border-color:transparent;
-  background:linear-gradient(135deg,var(--accent),#60a5fa);
-  box-shadow:0 6px 20px rgba(56,189,248,.28);
+  color:#fff;background:var(--accent);
 }
 .pane{display:none}
-.pane.active{display:block;animation:fade .18s ease}
-@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.pane.active{display:block}
 .grid{display:grid;gap:14px}
-.g4{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
-.g2{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+.g4{grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))}
+.g2{grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))}
 .card{
   background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
-  padding:18px;backdrop-filter:blur(12px);box-shadow:var(--shadow);
+  padding:18px;min-width:0;box-shadow:var(--shadow);
 }
 .card h2{font-size:15px;font-weight:700;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:8px}
-.card h3{font-size:13px;color:var(--sub);font-weight:600;margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px}
+.card h3{font-size:13px;color:var(--sub);font-weight:600;margin-bottom:6px}
 .big{font-size:26px;font-weight:800;letter-spacing:-.3px}
 .sub{font-size:12px;color:var(--sub);margin-top:4px}
 .bar{height:7px;border-radius:999px;background:rgba(148,163,184,.16);overflow:hidden;margin-top:10px}
@@ -86,16 +80,16 @@ nav.tabs{
   cursor:pointer;transition:.16s;display:inline-flex;align-items:center;gap:6px;
 }
 .btn:hover{background:rgba(56,189,248,.26);border-color:rgba(56,189,248,.45)}
-.btn.primary{background:linear-gradient(135deg,var(--accent),#60a5fa);color:#04111d;border-color:transparent}
+.btn.primary{background:var(--accent);color:#fff;border-color:transparent}
 .btn.primary:hover{filter:brightness(1.08)}
-.btn.green{background:rgba(52,211,153,.16);border-color:rgba(52,211,153,.35);color:#6ee7b7}
-.btn.danger{background:rgba(248,113,113,.15);border-color:rgba(248,113,113,.38);color:#fca5a5}
+.btn.green{background:#e7f5ed;border-color:#bcdcc9;color:var(--green)}
+.btn.danger{background:#fff0f1;border-color:#ebc5cc;color:var(--red)}
 .btn.ghost{background:rgba(148,163,184,.1);color:var(--text)}
 .btn.sm{padding:6px 11px;font-size:12px;border-radius:9px}
 .btn:disabled{opacity:.45;cursor:not-allowed}
 .app-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:9px}
 .app-btn{
-  padding:11px 8px;border-radius:12px;border:1px solid var(--border);background:rgba(15,23,42,.65);
+  padding:11px 8px;border-radius:10px;border:1px solid var(--border);background:var(--card-hi);
   color:var(--text);cursor:pointer;font-size:13px;font-weight:600;text-align:center;transition:.16s;
 }
 .app-btn:hover{background:rgba(56,189,248,.18);border-color:rgba(56,189,248,.45);transform:translateY(-1px)}
@@ -104,15 +98,16 @@ nav.tabs{
 .slider-row input[type=range]{flex:1;accent-color:var(--accent);height:6px}
 .slider-row span{min-width:44px;text-align:right;font-weight:700;font-size:13px}
 input[type=text],input[type=password],input[type=number],select{
-  background:rgba(8,13,24,.82);border:1px solid var(--border);border-radius:10px;
+  background:#fff;border:1px solid #a9bdcc;border-radius:10px;
   color:var(--text);padding:9px 12px;font-size:13px;outline:none;width:100%;
 }
 input:focus,select:focus{border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .field{margin-bottom:12px}
 .field label{display:block;font-size:12px;color:var(--sub);margin-bottom:5px}
 .cam-box{
   position:relative;width:100%;max-width:440px;aspect-ratio:1/1;margin:0 auto;
-  border-radius:20px;overflow:hidden;background:#03060c;border:1px solid var(--border);
+  border-radius:16px;overflow:hidden;background:#e2edf4;border:1px solid var(--border);
   display:grid;place-items:center;
 }
 .cam-box img{width:100%;height:100%;object-fit:contain;display:none}
@@ -120,7 +115,7 @@ input:focus,select:focus{border-color:var(--accent)}
 .list{display:flex;flex-direction:column;gap:8px;max-height:420px;overflow:auto;padding-right:4px}
 .item{
   display:flex;align-items:center;justify-content:space-between;gap:10px;
-  padding:10px 12px;border-radius:12px;background:rgba(10,16,29,.72);border:1px solid var(--border);
+  padding:10px 12px;border-radius:10px;background:#f8fbfd;border:1px solid var(--border);
 }
 .item .meta{min-width:0;flex:1}
 .item .name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -132,24 +127,38 @@ input:focus,select:focus{border-color:var(--accent)}
 .dropzone.drag{background:rgba(56,189,248,.16);border-color:var(--accent)}
 .toast{
   position:fixed;right:18px;bottom:18px;z-index:99;padding:11px 16px;border-radius:12px;
-  background:rgba(15,23,42,.95);border:1px solid rgba(56,189,248,.45);color:var(--text);
+  background:#fff;border:1px solid #a1bfd3;color:var(--text);
   font-size:13px;box-shadow:var(--shadow);opacity:0;transform:translateY(12px);
-  transition:.2s;pointer-events:none;max-width:340px;
+  transition:.2s;pointer-events:none;max-width:min(340px,calc(100vw - 36px));
 }
 .toast.show{opacity:1;transform:none}
 .modal{
-  position:fixed;inset:0;z-index:90;background:rgba(3,6,14,.82);backdrop-filter:blur(8px);
+  position:fixed;inset:0;z-index:90;background:#18394e73;
   display:none;align-items:center;justify-content:center;padding:16px;
 }
 .modal.open{display:flex}
 .modal-card{
-  width:100%;max-width:640px;background:#0e1627;border:1px solid var(--border);
+  width:100%;max-width:640px;background:#fff;border:1px solid var(--border);
   border-radius:18px;padding:18px;box-shadow:var(--shadow);
 }
 .modal-body{margin-top:12px;text-align:center}
 .modal-body img,.modal-body video{max-width:100%;max-height:60vh;border-radius:12px;background:#000}
 .modal-body audio{width:100%;margin:12px 0}
-@media(max-width:640px){.g2{grid-template-columns:1fr}}
+.weather-summary{background:#e4f1fa}
+.file-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(228px, .48fr);gap:18px}
+.file-layout h2{margin-bottom:8px}
+.path-label{font:13px ui-monospace,monospace;color:var(--sub);overflow-wrap:anywhere}
+.dropzone{width:100%;color:var(--accent);font:inherit;font-weight:700}
+.upload-results{list-style:none;margin-top:10px;max-height:260px;overflow:auto}
+.upload-results li{padding:8px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere;font-size:13px}
+.upload-results [data-state=saved]{color:var(--green)}
+.upload-results [data-state=error]{color:var(--red)}
+@media(max-width:680px){
+  .file-layout,.g2{grid-template-columns:1fr}body{padding:12px 10px 32px}.card{padding:14px}
+  nav.tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.tab{padding:8px 4px}
+  .file-layout aside{order:-1}.item{flex-wrap:wrap}.tab,.btn{min-height:40px}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
 <body>
@@ -158,7 +167,7 @@ input:focus,select:focus{border-color:var(--accent)}
     <div class="brand">
       <div class="orb">S31</div>
       <div>
-        <h1>小智手表总控中心</h1>
+        <h1>喵伴局域网控制台</h1>
         <p id="hdrSub">正在连接设备...</p>
       </div>
     </div>
@@ -171,13 +180,13 @@ input:focus,select:focus{border-color:var(--accent)}
     </div>
   </header>
 
-  <nav class="tabs">
-    <button class="tab active" data-tab="dash">总览与总控</button>
+  <nav class="tabs" aria-label="控制台导航">
+    <button class="tab active" data-tab="dash" aria-current="page">设备总览</button>
     <button class="tab" data-tab="weather">天气与提醒</button>
     <button class="tab" data-tab="cam">实时相机</button>
     <button class="tab" data-tab="music">音乐遥控</button>
-    <button class="tab" data-tab="files">文件与媒体中心</button>
-    <button class="tab" data-tab="cfg">参数设置</button>
+    <button class="tab" data-tab="files">SD 卡文件</button>
+    <button class="tab" data-tab="cfg">设备设置</button>
   </nav>
 
   <!-- TAB 1: DASHBOARD -->
@@ -286,12 +295,12 @@ input:focus,select:focus{border-color:var(--accent)}
   <!-- TAB: WEATHER, ALARMS & NOTIFICATIONS VISUALIZATION -->
   <section id="pane-weather" class="pane">
     <div class="grid g2">
-      <div class="card" style="background:linear-gradient(155deg,rgba(45,112,208,.48),rgba(20,38,70,.85))">
+      <div class="card weather-summary">
         <h2>彩云天气实况 <span class="row"><span class="pill" id="wCityBadge">--</span><button class="btn sm primary" onclick="refreshWeather(true)">立即刷新</button></span></h2>
         <div class="row between" style="align-items:flex-end">
           <div>
             <div class="big" style="font-size:42px;line-height:1.1" id="wTemp">--°C</div>
-            <div class="sub" style="font-size:14px;color:#dbeeff" id="wDesc">正在获取彩云天气...</div>
+            <div class="sub" id="wDesc">正在获取彩云天气...</div>
           </div>
           <div style="text-align:right">
             <div class="pill" id="wAqi">AQI --</div>
@@ -464,25 +473,26 @@ input:focus,select:focus{border-color:var(--accent)}
   <!-- TAB 4: FILES & MEDIA -->
   <section id="pane-files" class="pane">
     <div class="card">
-      <h2>文件与媒体中心 <span class="sub" id="fPathLabel">/sdcard</span></h2>
+      <div class="row between"><h2>SD 卡文件</h2><span class="path-label" id="fPathLabel">/sdcard</span></div>
       <div class="row">
         <button class="btn sm ghost" onclick="loadDir('/sdcard')">根目录</button>
-        <button class="btn sm ghost" onclick="loadDir('/sdcard/music')">音乐 /music</button>
-        <button class="btn sm ghost" onclick="loadDir('/sdcard/photos')">相册 /photos</button>
-        <button class="btn sm ghost" onclick="loadDir('/sdcard/records')">录像 /records</button>
-        <button class="btn sm" onclick="mkFolder()">+ 新建文件夹</button>
-        <button class="btn sm ghost" onclick="loadDir(curDir)">刷新列表</button>
+        <button class="btn sm ghost" onclick="loadDir('/sdcard/music')">音乐</button>
+        <button class="btn sm ghost" onclick="loadDir('/sdcard/photos')">相册</button>
+        <button class="btn sm ghost" onclick="loadDir('/sdcard/records')">录像</button>
+        <button class="btn sm" onclick="mkFolder()">新建文件夹</button>
+        <button class="btn sm ghost" onclick="loadDir(curDir,true)">刷新目录</button>
       </div>
-
-      <div class="dropzone mt" id="dropzone" onclick="q('fileInput').click()">
-        <input type="file" id="fileInput" multiple style="display:none" onchange="uploadFiles(this.files)">
-        <div style="font-weight:700;font-size:14px">点击选择或拖拽任意文件到此处上传至 <span id="upDirText">/sdcard</span></div>
-        <div class="sub">支持音频 (MP3/WAV/FLAC/AAC/OGG)、图片 (JPG/PNG)、视频 (MP4/MJPEG) 及任意文档 · 流式分块写入 SD 卡</div>
-        <div class="bar mt" id="upBarWrap" style="display:none"><i id="upBar" style="width:0%"></i></div>
-        <div class="sub" id="upStatus"></div>
+      <div class="file-layout mt">
+        <div class="list" id="fileList" aria-label="目录内容"></div>
+        <aside aria-label="上传至 SD 卡">
+          <input type="file" id="fileInput" multiple hidden onchange="uploadFiles(this.files)">
+          <button type="button" class="dropzone" id="dropzone" onclick="q('fileInput').click()">选择或拖入文件</button>
+          <p class="sub">写入 <span id="upDirText">/sdcard</span></p>
+          <div class="bar mt" id="upBarWrap" style="display:none"><i id="upBar" style="width:0%"></i></div>
+          <div class="sub" id="upStatus" role="status"></div>
+          <ul id="upResults" class="upload-results" aria-label="每个文件的写入结果"></ul>
+        </aside>
       </div>
-
-      <div class="list mt" id="fileList"></div>
     </div>
   </section>
 
@@ -591,7 +601,7 @@ async function api(url,opt){
   if(r.status===401){location.reload();throw new Error('局域网会话已过期');}
   const txt=await r.text();
   let j=null; try{j=JSON.parse(txt);}catch{}
-  if(!r.ok) throw new Error((j&&j.error)||txt||('HTTP '+r.status));
+  if(!r.ok||j?.ok===false) throw new Error(j?.error||j?.message||('HTTP '+r.status));
   return j||{ok:true};
 }
 function fmtSize(n){
@@ -606,7 +616,11 @@ function fmtUp(s){
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 
 function switchTab(name){
-  document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
+  document.querySelectorAll('.tab').forEach(b=>{
+    b.classList.toggle('active',b.dataset.tab===name);
+    if(b.dataset.tab===name) b.setAttribute('aria-current','page');
+    else b.removeAttribute('aria-current');
+  });
   document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('active',p.id==='pane-'+name));
   if(name!=='cam' && streaming) stopStream();
   if(name==='weather') { loadWeather(); loadNotifications(); loadAlarms(); }
@@ -616,9 +630,12 @@ function switchTab(name){
 }
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
 
+let statusRequest=0;
 async function refreshStatus(){
+  const request=++statusRequest;
   try{
     const s=await api('/api/status');
+    if(request!==statusRequest) return;
     q('dotNet').className='dot';
     q('bIp').textContent=s.ip||'--';
     if(q('bWeather')) q('bWeather').textContent=(s.weather&&s.weather.valid)?`${s.weather.city} ${s.weather.temp}°C ${s.weather.skycon_cn}`:'天气 --';
@@ -656,7 +673,7 @@ async function refreshStatus(){
     const fpsTxt=(s.stream_fps&&s.stream_fps>0)?` · ${s.stream_fps.toFixed(1)} fps`:'';
     q('camState').textContent=s.stream_active?('推流中'+fpsTxt):(s.camera_leases?'相机占用':'空闲');
   }catch(e){
-    q('dotNet').className='dot off';
+    if(request===statusRequest) q('dotNet').className='dot off';
   }
 }
 
@@ -807,17 +824,21 @@ async function probeBmi270(){
   }catch(e){ q('bmiOut').textContent='查询失败: '+e.message; }
 }
 
-async function loadDir(dir){
-  curDir=dir||'/sdcard';
+let dirRequest=0;
+async function loadDir(dir,quiet=false){
+  const requested=dir||'/sdcard';
+  const request=++dirRequest;
+  curDir=requested;
   q('fPathLabel').textContent=curDir;
   q('upDirText').textContent=curDir;
-  q('fileList').innerHTML='<div class="sub">加载中...</div>';
+  if(!quiet) q('fileList').innerHTML='<div class="sub">加载中...</div>';
   try{
-    const r=await api('/api/files/list?dir='+encodeURIComponent(curDir));
+    const r=await api('/api/files/list?dir='+encodeURIComponent(requested),{cache:'no-store'});
+    if(request!==dirRequest) return;
     let html='';
     if(curDir!=='/sdcard'){
       const parent=curDir.replace(/\/[^\/]+$/,'')||'/sdcard';
-      html+=`<div class="item"><div class="meta"><div class="name">📁 .. (返回上级)</div></div><button class="btn sm ghost" onclick="loadDir('${esc(parent)}')">进入</button></div>`;
+      html+=`<div class="item"><div class="meta"><div class="name">上一级目录</div></div><button class="btn sm ghost" data-file-open="${esc(parent)}">返回</button></div>`;
     }
     if(!r.entries || !r.entries.length){
       html+='<div class="sub" style="padding:12px">当前目录为空</div>';
@@ -828,8 +849,8 @@ async function loadDir(dir){
           html+=`<div class="item">
             <div class="meta"><div class="name">📁 ${esc(it.name)}</div><div class="desc">文件夹</div></div>
             <div class="row">
-              <button class="btn sm" onclick="loadDir('${esc(full)}')">打开</button>
-              <button class="btn sm danger" onclick="delPath('${esc(full)}')">删除</button>
+              <button class="btn sm" data-file-open="${esc(full)}">打开</button>
+              <button class="btn sm danger" data-file-delete="${esc(full)}">删除</button>
             </div></div>`;
         } else {
           const ext=(it.name.split('.').pop()||'').toLowerCase();
@@ -841,16 +862,28 @@ async function loadDir(dir){
           html+=`<div class="item">
             <div class="meta"><div class="name">${icon} ${esc(it.name)}</div><div class="desc">${fmtSize(it.size||0)}</div></div>
             <div class="row">
-              ${(isAud||isImg||isVid)?`<button class="btn sm" onclick="previewFile('${esc(full)}','${esc(it.name)}','${isAud?'aud':isImg?'img':'vid'}')">预览</button>`:''}
+              ${(isAud||isImg||isVid)?`<button class="btn sm" data-file-preview="${esc(full)}" data-name="${esc(it.name)}" data-kind="${isAud?'aud':isImg?'img':'vid'}">预览</button>`:''}
               <a class="btn sm ghost" style="text-decoration:none" href="${rawUrl}&download=1">下载</a>
-              <button class="btn sm danger" onclick="delPath('${esc(full)}')">删除</button>
+              <button class="btn sm danger" data-file-delete="${esc(full)}">删除</button>
             </div></div>`;
         }
       }
     }
     q('fileList').innerHTML=html;
-  }catch(e){ q('fileList').innerHTML=`<div class="sub">读取失败: ${esc(e.message)}</div>`; }
+  }catch(e){
+    if(request!==dirRequest) return;
+    if(quiet) toast('目录刷新失败：'+e.message);
+    else q('fileList').innerHTML=`<div class="sub">读取失败：${esc(e.message)}</div>`;
+  }
 }
+q('fileList').addEventListener('click',e=>{
+  const button=e.target.closest('button');
+  if(!button) return;
+  const {fileOpen,fileDelete,filePreview,name,kind}=button.dataset;
+  if(fileOpen) loadDir(fileOpen);
+  if(fileDelete) delPath(fileDelete);
+  if(filePreview) previewFile(filePreview,name,kind);
+});
 function previewFile(path,name,kind){
   const url='/api/files/raw?path='+encodeURIComponent(path);
   q('modalTitle').textContent=name;
@@ -866,18 +899,20 @@ function previewFile(path,name,kind){
 }
 function closeModal(){ q('modalBody').innerHTML=''; q('modal').classList.remove('open'); }
 async function mkFolder(){
+  const dir=curDir;
   const name=prompt('输入新文件夹名称（仅限当前目录）：');
   if(!name||!name.trim()) return;
   try{
-    await api('/api/files/mkdir',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dir:curDir,name:name.trim()})});
-    toast('文件夹已创建'); loadDir(curDir);
+    await api('/api/files/mkdir',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dir,name:name.trim()})});
+    toast('文件夹已创建'); if(curDir===dir) loadDir(dir,true);
   }catch(e){toast('创建失败: '+e.message);}
 }
 async function delPath(path){
+  const dir=curDir;
   if(!confirm('确定要删除 '+path+' 吗？')) return;
   try{
     await api('/api/files/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path})});
-    toast('已删除'); loadDir(curDir);
+    toast('已删除'); if(curDir===dir) loadDir(dir,true);
   }catch(e){toast('删除失败: '+e.message);}
 }
 let uploadingFiles=false;
@@ -887,24 +922,37 @@ async function uploadFiles(fileList){
   const dir=curDir;
   let saved=0;
   uploadingFiles=true;
+  q('dropzone').disabled=true;
+  const rows=files.map(file=>{
+    const li=document.createElement('li');
+    li.textContent=`${file.name} · 等待上传`;
+    return li;
+  });
+  q('upResults').replaceChildren(...rows);
   q('upBarWrap').style.display='block';
   try{
     for(let i=0;i<files.length;i++){
       const f=files[i];
+      const row=rows[i];
+      const expectedPath=`${dir}/${f.name}`;
       q('upStatus').textContent=`正在上传 (${i+1}/${files.length}): ${f.name} (${fmtSize(f.size)})...`;
       q('upBar').style.width='0%';
       try{
-        await new Promise((res,rej)=>{
+        const receipt=await new Promise((res,rej)=>{
           const xhr=new XMLHttpRequest();
           xhr.open('POST',`/api/files/upload?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(f.name)}`);
+          xhr.timeout=0;
           xhr.responseType='json';
           xhr.upload.onprogress=e=>{
             if(e.lengthComputable) q('upBar').style.width=Math.round(e.loaded*100/e.total)+'%';
           };
-          xhr.upload.onload=()=>{q('upStatus').textContent=`等待桌宠写入 MicroSD · ${f.name}`;};
+          xhr.upload.onload=()=>{
+            row.textContent=`${f.name} · 等待桌宠确认写入`;
+            q('upStatus').textContent=`等待桌宠写入 MicroSD · ${f.name}`;
+          };
           xhr.onload=()=>{
             const result=xhr.response;
-            if(xhr.status>=200 && xhr.status<300 && result?.ok && result.size===f.size && result.path) res();
+            if(xhr.status>=200 && xhr.status<300 && result?.ok && result.size===f.size && result.path===expectedPath) res(result);
             else rej(new Error(xhr.status===401?'配对已过期，请刷新页面重新配对。':
               result?.error||'桌宠未确认写入（HTTP '+xhr.status+'）'));
           };
@@ -912,16 +960,26 @@ async function uploadFiles(fileList){
           xhr.send(f);
         });
         saved++;
-      }catch(e){toast(`${f.name} · ${e.message}`);}
+        row.dataset.state='saved';
+        row.textContent=`${f.name} · 已写入 ${fmtSize(f.size)}`;
+        if(Number.isFinite(receipt.receive_ms)&&Number.isFinite(receipt.write_ms)) {
+          row.title=`接收 ${(receipt.receive_ms/1000).toFixed(2)} 秒，写卡 ${(receipt.write_ms/1000).toFixed(2)} 秒`;
+        }
+        if(curDir===dir) await loadDir(dir,true);
+      }catch(e){
+        row.dataset.state='error';
+        row.textContent=`${f.name} · ${e.message}`;
+        toast(row.textContent);
+      }
     }
     const result=saved===files.length?`已写入 MicroSD · ${saved} 个文件`:
       `成功 ${saved} 个，未确认写入 ${files.length-saved} 个`;
     q('upStatus').textContent=result;
     if(saved) toast(result);
-    if(curDir===dir) loadDir(dir);
     refreshStatus();
   }finally{
     uploadingFiles=false;
+    q('dropzone').disabled=false;
     q('fileInput').value='';
   }
 }
@@ -1148,7 +1206,14 @@ async function delAlarm(id){
   try{ await api('/api/alarms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delete',id})}); toast('闹钟已删除'); loadAlarms(); refreshStatus(); }
   catch(e){toast('删除失败: '+e.message);}
 }
-function refreshAll(){ refreshStatus(); refreshMusic(); loadSdTracks(false); loadConfig(); loadAlarms(); loadWeather(); loadNotifications(); }
+function refreshAll(){
+  refreshStatus();
+  const tab=document.querySelector('.tab.active')?.dataset.tab;
+  if(tab==='files') loadDir(curDir,true);
+  if(tab==='weather'){loadWeather();loadNotifications();loadAlarms();}
+  if(tab==='music'){refreshMusic();loadSdTracks(false);}
+  if(tab==='cfg') loadConfig();
+}
 refreshAll();
 setInterval(refreshStatus, 4000);
 </script>

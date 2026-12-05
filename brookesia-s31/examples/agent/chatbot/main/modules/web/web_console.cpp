@@ -59,7 +59,7 @@ constexpr const char *TAG = "WebConsole";
 constexpr uint16_t kControlPort = 80;
 constexpr uint16_t kStreamPort = 81;
 constexpr size_t kChunkBytes = 4096;
-constexpr size_t kUploadChunkBytes = 16 * 1024;
+constexpr size_t kUploadChunkBytes = 64 * 1024;
 constexpr size_t kMaxJsonBodyBytes = 4096;
 constexpr size_t kMaxListEntries = 128;
 constexpr uint64_t kUploadFreeMarginBytes = 4ULL * 1024ULL * 1024ULL; // 4 MB safety reserve
@@ -284,12 +284,14 @@ esp_err_t handle_index(httpd_req_t *req)
     if (!valid_host(req)) return send_error_json(req, "403 Forbidden", "Use the watch IP address");
     static constexpr const char *pair_page = R"html(<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>喵伴局域网管理</title>
-<style>body{font:16px system-ui;background:#14151a;color:#eee;margin:10vh auto;padding:24px;max-width:380px}
-input,button{font:inherit;padding:.6em;margin:.3em .3em .3em 0;border-radius:8px;border:1px solid #777}
-input{width:7em}button{background:#92e7cb;color:#14231d}</style>
-<h1>局域网管理</h1><p>输入桌宠弹窗上的六位配对码。也可以从「设置 → 局域网管理」查看。</p>
-<form><input name="code" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code" required aria-label="配对码">
-<button>连接</button><button type="button" id="showCode">在桌宠上显示</button><p role="status"></p></form>
+<style>*{box-sizing:border-box}body{font:16px/1.6 system-ui;background:#edf3f7;color:#142e41;margin:8vh auto;padding:16px;max-width:480px}
+main{background:#fff;border:1px solid #d4e1eb;border-radius:16px;padding:clamp(16px,5vw,30px)}h1{margin-top:0}
+label{display:block;font-weight:650}input,button{font:inherit;padding:.55em .8em;margin:.35em .3em .2em 0;border-radius:8px;border:1px solid #a9bdcc}
+input{width:100%;letter-spacing:.15em}button{background:#146495;color:#fff;cursor:pointer}button+button{background:#f0f6fa;color:#142e41}
+:focus-visible{outline:2px solid #146495;outline-offset:3px}[role=status]{color:#4f6678}</style>
+<main><h1>连接喵伴</h1><p>输入桌宠显示的配对码。也可以在桌宠的「设置 → 局域网管理」里查看。</p>
+<form><label for="pairCode">六位配对码</label><input id="pairCode" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
+<button>连接</button><button type="button" id="showCode">在桌宠上显示</button><p role="status"></p></form></main>
 <script>const f=document.querySelector('form'),st=f.querySelector('[role=status]');
 async function showCode(){try{const r=await fetch('/api/local/pairing-prompt',{method:'POST',mode:'same-origin'});
 st.textContent=r.ok?'请查看桌宠屏幕。':'请在桌宠设置中打开局域网管理，或稍后重试。'}
@@ -1445,6 +1447,8 @@ esp_err_t handle_files_upload(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "ok", true);
     cJSON_AddStringToObject(root, "path", target.c_str());
     cJSON_AddNumberToObject(root, "size", static_cast<double>(req->content_len));
+    cJSON_AddNumberToObject(root, "receive_ms", static_cast<double>(receive_us) / 1000);
+    cJSON_AddNumberToObject(root, "write_ms", static_cast<double>(write_us) / 1000);
     return send_json(req, root);
 }
 

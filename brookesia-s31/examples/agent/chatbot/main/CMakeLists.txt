@@ -11,7 +11,7 @@ endif()
 
 set(BOARD_REQUIREMENTS "")
 if(CONFIG_ESP_BOARD_ESP32_S31_VOCAT)
-    list(APPEND BOARD_REQUIREMENTS esp_driver_touch_sens)
+    list(APPEND BOARD_REQUIREMENTS esp_driver_touch_sens esp_driver_usb_serial_jtag esp_hal_usb)
 endif()
 
 idf_component_register(
@@ -26,6 +26,7 @@ target_add_binary_data(${COMPONENT_LIB} "../littlefs/xiaozhi/vocat_alarm.mp3" BI
 # Bound VoCat's app image size without changing audio and display pipeline optimization.
 if(CONFIG_ESP_BOARD_ESP32_S31_VOCAT)
     set_source_files_properties(modules/ai_agents.cpp PROPERTIES COMPILE_OPTIONS "-Os")
+    set_source_files_properties(modules/storage/usb_transfer.cpp PROPERTIES COMPILE_OPTIONS "-Os")
 endif()
 
 if(CONFIG_BROOKESIA_HAL_ADAPTOR_DISPLAY_LCD_PANEL_H_RES EQUAL 360 AND

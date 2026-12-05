@@ -134,6 +134,7 @@ private:
     lv_obj_t *label_bt_value_ = nullptr;
     lv_obj_t *label_sound_value_ = nullptr;
     lv_obj_t *label_display_value_ = nullptr;
+    lv_obj_t *label_shell_calibration_ = nullptr;
     lv_obj_t *label_ota_value_ = nullptr;
     lv_obj_t *theme_cards_[3]{};
     lv_obj_t *theme_checks_[3]{};

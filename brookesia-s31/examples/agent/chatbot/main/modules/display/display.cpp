@@ -571,6 +571,9 @@ bool Display::start_canvas_boot_splash()
     boot_overlay_ = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(boot_overlay_);
     lv_obj_set_size(boot_overlay_, 360, 360);
+    lv_obj_set_pos(boot_overlay_, 0, 0);
+    lv_obj_set_style_bg_color(boot_overlay_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(boot_overlay_, LV_OPA_COVER, 0);
     lv_obj_add_flag(boot_overlay_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(boot_overlay_, LV_OBJ_FLAG_SCROLLABLE);
     frames->descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;

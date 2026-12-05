@@ -51,10 +51,22 @@ def export_frames(preview, browser):
     art = art.replace("pen.globalAlpha = .66 + .34 * lift;", "pen.globalAlpha = 1;")
     art = art.replace("pen.fillStyle = pen.strokeStyle = '#e9d9fb';",
                       "pen.fillStyle = pen.strokeStyle = '#e7c6ef';")
-    # The LCD comes on with the first frame already transferred. Give it a visible, soft glow
-    # even at t=0, while retaining the timing and the original expression at the end.
+    # Keep the opening legible on the round LCD and preserve all original face handoffs.
+    art = art.replace('const begin = warm ? 185 : 80;', 'const begin = warm ? 120 : 0;')
+    art = art.replace('const open = progress(time, begin, begin + 560, easeOut);',
+                      'const open = (warm ? 0 : .24) + (warm ? 1 : .76) * progress(time, begin, begin + 480, easeOut);')
+    art = art.replace('progress(time, begin, begin + 410) *',
+                      '(warm ? progress(time, begin, begin + 290) : .78 + .22 * progress(time, 0, 300)) *')
+    art = art.replace('(warm ? 29 : 41) * taper', '(warm ? 47 : 58) * taper')
+    art = art.replace("['#4e215800', '#a465b454', '#e5a1d4aa', '#ffdbd0e6', '#cd8ac380', '#5c2b6600']",
+                      "['#411942', '#9f4f96', '#db7bb5', '#ffd4cf', '#a75caa', '#4b245f']")
+    art = art.replace("['#19396900', '#526cca5c', '#78bbe0a5', '#aaf2fff4', '#7760ca8c', '#2c3b8300']",
+                      "['#122c65', '#295eac', '#49b9e5', '#cdfbff', '#5375d7', '#24356d']")
+    art = art.replace('opacity * (warm ? .72 : .87)', 'opacity')
+    art = art.replace('pen.shadowBlur = 24;', 'pen.shadowBlur = 9;')
+    art = art.replace('const bloom = .24 + .76 *', 'const bloom = .52 + .48 *')
     art = art.replace("progress(time, 90, 715) * (1 - progress(time, 1650, 2375))",
-                      "(.26 + .74 * progress(time, 0, 680)) * (1 - progress(time, 1650, 2375))")
+                      "(.14 + .52 * progress(time, 0, 680)) * (1 - progress(time, 1650, 2375))")
     with tempfile.TemporaryDirectory() as tmp:
         document = Path(tmp) / "frames.html"
         document.write_text(
@@ -146,11 +158,14 @@ if __name__ == "__main__":
     parser.add_argument("preview", type=Path)
     parser.add_argument("--browser", required=True, type=Path, help="Path to an Edge or Chromium executable")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--music-only", action="store_true")
+    clips = parser.add_mutually_exclusive_group()
+    clips.add_argument("--music-only", action="store_true")
+    clips.add_argument("--boot-only", action="store_true")
     args = parser.parse_args()
     frames = export_frames(args.preview, args.browser)
     args.output.mkdir(parents=True, exist_ok=True)
     # Keep the first glow and all three face transitions at full RGB565 precision.
     if not args.music_only:
         write_clip(args.output / "vocat_boot_frames.bin", frames["boot"], 360, exact_frames=(0, *range(48, 72)))
-    write_clip(args.output / "vocat_music_frames.bin", frames["music"], 160, indexed=True)
+    if not args.boot_only:
+        write_clip(args.output / "vocat_music_frames.bin", frames["music"], 160, indexed=True)

@@ -782,6 +782,16 @@ void ScreenSettings::build_ui()
 
     create_group_title(list, "系统");
     card = create_card(list);
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+    create_row(card, ICON_INFO, "头顶触摸校准", C_CYAN, [](lv_event_t *event) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        extern void vocat_shell_request_calibration();
+        vocat_shell_request_calibration();
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
+        lv_label_set_text(self->label_shell_calibration_, "请松手");
+    }, this, &label_shell_calibration_);
+    create_separator(card);
+#endif
     create_row(card, ICON_DISPLAY, "系统更新", C_GREEN, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) {
             return;
@@ -1524,6 +1534,12 @@ void ScreenSettings::show_page(Page page)
 
 void ScreenSettings::refresh_cloud_and_about()
 {
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+    if (label_shell_calibration_) {
+        extern bool vocat_shell_calibrating();
+        lv_label_set_text(label_shell_calibration_, vocat_shell_calibrating() ? "请松手" : "就绪");
+    }
+#endif
     const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
     const auto &t = watch_ui::theme();
 

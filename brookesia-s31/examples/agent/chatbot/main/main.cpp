@@ -48,6 +48,7 @@
 #include "brookesia/expression_emote/emote.hpp"
 #include "brookesia/service_helper.hpp"
 #include "modules/cloud/intercom.hpp"
+#include "modules/storage/usb_transfer.hpp"
 
 bool ai_agents_is_any_music_playing();
 
@@ -57,6 +58,8 @@ touch_sensor_handle_t s_shell_controller = nullptr;
 std::atomic<int64_t> s_shell_reaction_started_us{0};
 std::atomic<int64_t> s_shell_activity_us{0};
 std::atomic_bool s_shell_sleeping{false};
+enum class ShellCalibration { Idle, Requested, Collecting };
+std::atomic<ShellCalibration> s_shell_calibration{ShellCalibration::Idle};
 // These looping clips are stored at 20 FPS in anim_icon.
 constexpr int64_t kLovingCycleUs = 43 * 50000LL;
 constexpr int64_t kShockedCycleUs = 35 * 50000LL;
@@ -64,6 +67,7 @@ constexpr int64_t kConfusedCycleUs = 78 * 50000LL;
 constexpr int64_t kShellPollUs = 10000;
 constexpr int64_t kDoubleTapUs = 400000;
 constexpr int64_t kPettingHoldUs = 500000;
+constexpr int64_t kShellStuckHoldUs = 7 * kLovingCycleUs;
 constexpr int64_t kEmoteIdleUs = 60000000;
 
 constexpr int64_t shell_reaction_end(int64_t started, int64_t released)
@@ -85,6 +89,26 @@ bool shell_on_emote()
 bool can_show_shell_reaction()
 {
     return shell_on_emote() && !ai_agents_is_speaking();
+}
+
+void finish_shell_reaction()
+{
+    using Emote = esp_brookesia::service::helper::ExpressionEmote;
+    int64_t started = s_shell_reaction_started_us.load();
+    if (started <= 0 || !s_shell_reaction_started_us.compare_exchange_strong(started, -1)) return;
+    if (!Display::get_instance().send_display_task([started] {
+            if (!can_show_shell_reaction()) {
+                s_shell_reaction_started_us.store(0);
+                return;
+            }
+            if (!Emote::call_function_async(Emote::FunctionId::SetEmoji, "neutral",
+                    [started](esp_brookesia::service::FunctionResult &&result) {
+                        s_shell_reaction_started_us.store(result.success ? 0 : started);
+                        if (result.success && ai_agents_is_any_music_playing()) ai_agents_refresh_bt_emote_banner();
+                    })) {
+                s_shell_reaction_started_us.store(started);
+            }
+        })) s_shell_reaction_started_us.store(started);
 }
 
 void play_shell_reaction(const char *face)
@@ -135,12 +159,12 @@ void update_shell_idle(int64_t now)
 
 void poll_shell_touch(void *)
 {
-    using Emote = esp_brookesia::service::helper::ExpressionEmote;
     static int64_t edge_us = 0;
     static bool touched = false;
     static bool petting = false;
     static bool began_speaking = false;
     static int64_t pressed_us = 0;
+    static int64_t contact_us = 0;
     static int64_t first_tap_us = 0;
     static int64_t released_us = 0;
     static int64_t reaction_cycle_us = kLovingCycleUs;
@@ -150,7 +174,16 @@ void poll_shell_touch(void *)
     static int64_t previous_sample_q8 = 0;
     static unsigned settling = 0;
     static unsigned invalid_samples = 0;
+    static bool waiting_for_release = false;
     const auto now = esp_timer_get_time();
+    auto requested = ShellCalibration::Requested;
+    if (s_shell_calibration.compare_exchange_strong(requested, ShellCalibration::Collecting)) {
+        settling = invalid_samples = 0;
+        waiting_for_release = touched = petting = false;
+        pressed_us = first_tap_us = edge_us = 0;
+        finish_shell_reaction();
+        ESP_LOGI("VoCatIO", "Shell touch manual calibration requested");
+    }
     uint32_t smooth[TOUCH_SAMPLE_CFG_NUM]{};
     constexpr unsigned settling_samples = 600000 / kShellPollUs;
     if (touch_channel_read_data(s_shell_electrode, TOUCH_CHAN_DATA_TYPE_SMOOTH, smooth) != ESP_OK ||
@@ -159,16 +192,15 @@ void poll_shell_touch(void *)
         edge_us = pressed_us = first_tap_us = 0;
         if (petting) released_us = now;
         touched = petting = false;
+        if (invalid_samples == 0) finish_shell_reaction();
         if (++invalid_samples == settling_samples) {
             auto err = touch_sensor_stop_continuous_scanning(s_shell_controller);
             if (err == ESP_OK) err = touch_sensor_disable(s_shell_controller);
             if (err == ESP_OK) err = touch_sensor_enable(s_shell_controller);
             if (err == ESP_OK) err = touch_sensor_start_continuous_scanning(s_shell_controller);
             ESP_LOGW("VoCatIO", "Touch scan recovery: %s", esp_err_to_name(err));
-            if (s_shell_reaction_started_us.exchange(0) && can_show_shell_reaction()) {
-                Emote::call_function_async(Emote::FunctionId::SetEmoji, "neutral");
-            }
         }
+        finish_shell_reaction();
         update_shell_idle(now);
         return;
     }
@@ -177,6 +209,16 @@ void poll_shell_touch(void *)
     const auto sample_q8 = int64_t(smooth[0]) * 256;
     const auto sample_change = std::abs(sample_q8 - previous_sample_q8);
     previous_sample_q8 = sample_q8;
+    if (waiting_for_release) {
+        if (sample_q8 - idle_q8 < release_threshold) {
+            waiting_for_release = false;
+            settling = 0;
+            ESP_LOGI("VoCatIO", "Shell touch released after recovery: sample=%lu", (unsigned long)smooth[0]);
+        }
+        finish_shell_reaction();
+        update_shell_idle(now);
+        return;
+    }
     if (settling < settling_samples) {
         if (!settling || sample_change > sample_q8 / 32) {
             idle_q8 = sample_q8;
@@ -186,7 +228,11 @@ void poll_shell_touch(void *)
         const auto drift = sample_q8 - idle_q8;
         idle_q8 += drift / 4;
         noise_q8 += (std::abs(drift) - noise_q8) / 4;
-        if (++settling == settling_samples) ESP_LOGI("VoCatIO", "Shell touch calibrated: idle=%lld noise=%lld", idle_q8 / 256, noise_q8 / 256);
+        if (++settling == settling_samples) {
+            auto collecting = ShellCalibration::Collecting;
+            s_shell_calibration.compare_exchange_strong(collecting, ShellCalibration::Idle);
+            ESP_LOGI("VoCatIO", "Shell touch calibrated: idle=%lld noise=%lld", idle_q8 / 256, noise_q8 / 256);
+        }
         return;
     }
     // The VoCat pad measured roughly 400 counts of startup drift and over 1200 on touch.
@@ -195,6 +241,17 @@ void poll_shell_touch(void *)
     if (!touched && delta < -press) {
         settling = 0;
         edge_us = pressed_us = first_tap_us = 0;
+        finish_shell_reaction();
+        ESP_LOGI("VoCatIO", "Shell touch recalibrating: sample=%lu idle=%lld", (unsigned long)smooth[0], idle_q8 / 256);
+        return;
+    }
+    if (touched && now - contact_us >= kShellStuckHoldUs) {
+        waiting_for_release = true;
+        touched = petting = false;
+        pressed_us = first_tap_us = edge_us = 0;
+        ESP_LOGW("VoCatIO", "Shell touch held too long: sample=%lu idle=%lld release=%lld",
+                 (unsigned long)smooth[0], idle_q8 / 256, release_threshold / 256);
+        finish_shell_reaction();
         return;
     }
     const bool active = delta >= (touched ? release_threshold : press);
@@ -209,7 +266,10 @@ void poll_shell_touch(void *)
         edge_us = now;
     } else {
         touched = active;
+        ESP_LOGI("VoCatIO", "Shell touch %s: sample=%lu idle=%lld press=%lld release=%lld",
+                 touched ? "down" : "up", (unsigned long)smooth[0], idle_q8 / 256, press / 256, release_threshold / 256);
         if (touched) {
+            contact_us = edge_us;
             release_threshold = press / 2;
             began_speaking = ai_agents_is_speaking();
             pressed_us = shell_on_emote() && (began_speaking ||
@@ -257,18 +317,11 @@ void poll_shell_touch(void *)
         reaction_cycle_us = kShockedCycleUs;
         play_shell_reaction("shocked");
     }
-    auto started = s_shell_reaction_started_us.load();
+    const auto started = s_shell_reaction_started_us.load();
     if (started > 0 && !petting &&
         now >= (reaction_cycle_us == kLovingCycleUs ? shell_reaction_end(started, released_us) : started + reaction_cycle_us)) {
         s_shell_activity_us.store(now);
-        if (s_shell_reaction_started_us.compare_exchange_strong(started, -1) &&
-            !Display::get_instance().send_display_task([] {
-                if (can_show_shell_reaction()) {
-                    Emote::call_function_async(Emote::FunctionId::SetEmoji, "neutral");
-                }
-                s_shell_reaction_started_us.store(0);
-                if (ai_agents_is_any_music_playing()) ai_agents_refresh_bt_emote_banner();
-            })) s_shell_reaction_started_us.store(started);
+        finish_shell_reaction();
     }
     if (!touched && !first_tap_us && !s_shell_reaction_started_us.load()) update_shell_idle(now);
 }
@@ -321,6 +374,16 @@ esp_err_t start_shell_touch()
 bool vocat_shell_reaction_active()
 {
     return s_shell_reaction_started_us.load() != 0;
+}
+
+void vocat_shell_request_calibration()
+{
+    s_shell_calibration.store(ShellCalibration::Requested);
+}
+
+bool vocat_shell_calibrating()
+{
+    return s_shell_calibration.load() != ShellCalibration::Idle;
 }
 
 void vocat_shell_screen_activity()
@@ -409,6 +472,11 @@ static bool factory_components_present()
 
 extern "C" void app_main(void)
 {
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+    // Hold BL low before the LCD and PWM drivers take ownership of GPIO46.
+    gpio_set_level(GPIO_NUM_46, 0);
+    gpio_set_direction(GPIO_NUM_46, GPIO_MODE_OUTPUT);
+#endif
     reset_residual_dma_peripherals_if_soft_boot();
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
     gpio_set_level(GPIO_NUM_11, 1);
@@ -532,6 +600,7 @@ extern "C" void app_main(void)
             return true;
         }, 2000);
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+        usb_transfer::start_detection();
         if (factory_ready) {
             const auto touch_result = start_shell_touch();
             ESP_LOGI("VoCatIO", "Shell PAD1/GPIO6: %s", esp_err_to_name(touch_result));

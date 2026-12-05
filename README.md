@@ -46,6 +46,19 @@
 
 固件中心显示稳定版和测试版当前可下载的固件。首次安装可以跟随图文教程完成联网和绑定。 [固件中心](https://vocat.yqreal.top/console?tab=firmware) · [嘉立创硬件复刻](https://oshwhub.com/esp-college/project_fqjutmff)
 
+### 通过电脑 USB 管理 SD 卡
+
+支持此功能的固件可使用原来的 Type‑C 数据口。插入 SD 卡并用数据线连接电脑，然后运行下列任一命令。工具会自动开启文件会话，退出或拔掉数据线后恢复串口日志。先关闭占用同一端口的串口监视器或网页刷机。用 Windows 时将 `COM20` 换成设备管理器显示的端口。
+
+```powershell
+python -m pip install pyserial
+python tools/vocat_usb_files.py --port COM20 list /sdcard/music
+python tools/vocat_usb_files.py --port COM20 put /sdcard/music 'D:\Music\01.mp3' 'D:\Music\02.mp3'
+python tools/vocat_usb_files.py --port COM20 get /sdcard/music/01.mp3
+```
+
+USB 工具会校验完整文件，目标存在时保留原文件。局域网控制台的「SD 卡文件」同样支持多文件上传，并会在每个文件确认写入后刷新目录。
+
 ---
 
 ## 🧭 新手开荒全教程（从空白主板到完整体验）
@@ -100,6 +113,12 @@
 | 局域网配对码 | 手机与手表在同一网络时，用于局域网管理登录 |
 
 手表还会在连上云端后自动检查更新，随后每 6 小时检查。发现可用版本时，从通知中心点更新提示可进入系统更新，或点「忽略此版本」。在 VoCat 控制台 **更新与刷机** 可切换该设备的稳定版或测试版订阅。
+
+稳定版源码和两种刷机包同步发布在 [GitHub Releases](https://github.com/guok0324/esp32-s31-vocat-guoke/releases/latest)。空白板使用 `full.bin`，已有安装的设备可使用 `app.bin` 更新主程序。
+
+### 用 USB 管理 SD 卡
+
+从 4.1.2 起，使用 USB 数据线连接喵伴，在桌面版 Chrome 或 Edge 打开 [VoCat 控制台](https://vocat.yqreal.top/console?tab=usb_files) 的「USB 文件传输」，再选择设备串口。插有 SD 卡时可浏览目录、上传和下载文件，并查看进度。文件在浏览器和喵伴之间通过 USB 传输。关闭该页面或断开后，串口可继续用于调试或刷机。
 
 ### 一次配置天气与音乐
 - 本开源固件**不含任何硬编码个人 Key**，请按下方指南分别获取免费/个人 Key，在**云端控制台 → 主题与密钥**或**局域网总控台（`http://<手表IP>`）**填入保存即可解锁完整天气与在线听歌功能！
