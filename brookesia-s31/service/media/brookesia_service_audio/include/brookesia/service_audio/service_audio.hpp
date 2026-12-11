@@ -338,7 +338,7 @@ private:
     void stop_encoder();
     bool start_encoder_fetch_task(const AudioEncoderDynamicConfig &config);
     void stop_encoder_fetch_task();
-    bool encoder_fetch_task(uint32_t fetch_data_size, uint32_t fetch_interval_ms);
+    bool encoder_fetch_task(const std::shared_ptr<uint8_t> &buffer, uint32_t fetch_data_size);
     void on_afe_event(AudioAFE_Event event);
     void on_recorder_input_data(const uint8_t *data, size_t size);
     void publish_afe_event(AudioAFE_Event event);
@@ -353,7 +353,7 @@ private:
     lib_utils::TaskSchedulerTaskId encoder_fetch_task_id_ = 0;
     AudioEncoderDynamicConfig encoder_config_{};
     std::mutex encoder_state_mutex_;
-    std::vector<uint8_t> encoder_fetch_buffer_;
+    std::shared_ptr<uint8_t> encoder_fetch_buffer_;
     DataSignal encoded_data_signal_;
     DataSignal recorder_data_signal_;
     using AfeEventSignal = esp_brookesia::lib_utils::signal<void(AudioAFE_Event event)>;

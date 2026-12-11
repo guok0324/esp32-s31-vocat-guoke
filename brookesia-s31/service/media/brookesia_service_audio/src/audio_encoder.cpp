@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "private/audio_impl.hpp"
+#include <new>
+#if defined(CONFIG_IDF_TARGET_ESP32S31)
+#include "esp_heap_caps.h"
+#endif
 
 namespace esp_brookesia::service {
 
@@ -269,19 +273,37 @@ bool AudioEncoder::start_encoder_fetch_task(const AudioEncoderDynamicConfig &con
     auto scheduler = get_task_scheduler();
     BROOKESIA_CHECK_NULL_RETURN(scheduler, false, "Task scheduler is not available");
 
+    const uint32_t fetch_data_size = config.fetch_data_size;
+    if (fetch_data_size == 0) return false;
+#if defined(CONFIG_IDF_TARGET_ESP32S31)
+    auto *data = static_cast<uint8_t *>(heap_caps_malloc(fetch_data_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!data) {
+        BROOKESIA_LOGE("No internal memory for encoded audio fetch buffer");
+        return false;
+    }
+    std::shared_ptr<uint8_t> buffer(data, heap_caps_free);
+#else
+    auto *data = new (std::nothrow) uint8_t[fetch_data_size];
+    if (!data) return false;
+    std::shared_ptr<uint8_t> buffer(data, std::default_delete<uint8_t[]>());
+#endif
     {
         std::lock_guard lock(encoder_state_mutex_);
-        encoder_fetch_buffer_.resize(config.fetch_data_size);
+        encoder_fetch_buffer_ = buffer;
     }
 
-    auto task = [this, fetch_data_size = config.fetch_data_size, fetch_interval_ms = config.fetch_interval_ms]() {
-        return encoder_fetch_task(fetch_data_size, fetch_interval_ms);
+    auto task = [this, buffer, fetch_data_size]() {
+        return encoder_fetch_task(buffer, fetch_data_size);
     };
     auto result = scheduler->post_periodic(
                       task, static_cast<int>(std::max<uint32_t>(1, config.fetch_interval_ms)),
                       &encoder_fetch_task_id_, get_call_task_group()
                   );
-    BROOKESIA_CHECK_FALSE_RETURN(result, false, "Failed to schedule encoder fetch task");
+    if (!result) {
+        stop_encoder_fetch_task();
+        BROOKESIA_LOGE("Failed to schedule encoder fetch task");
+        return false;
+    }
 
     return true;
 }
@@ -299,19 +321,12 @@ void AudioEncoder::stop_encoder_fetch_task()
         encoder_fetch_task_id_ = 0;
     }
     std::lock_guard lock(encoder_state_mutex_);
-    encoder_fetch_buffer_.clear();
+    encoder_fetch_buffer_.reset();
 }
 
 
-bool AudioEncoder::encoder_fetch_task(uint32_t fetch_data_size, uint32_t fetch_interval_ms)
+bool AudioEncoder::encoder_fetch_task(const std::shared_ptr<uint8_t> &buffer, uint32_t fetch_data_size)
 {
-    if (fetch_data_size == 0) {
-        BROOKESIA_LOGE("Invalid encoder fetch data size");
-        return false;
-    }
-
-    (void)fetch_interval_ms;
-
     // Snapshot the encoder interface under the state lock, then run the blocking read WITHOUT
     // holding encoder_state_mutex_. Holding the lock across read_encoded_data() deadlocks with the
     // AFE event path: on_afe_event()/schedule_wake_end() block acquiring encoder_state_mutex_ from
@@ -320,24 +335,28 @@ bool AudioEncoder::encoder_fetch_task(uint32_t fetch_data_size, uint32_t fetch_i
     std::shared_ptr<hal::audio::EncoderIface> iface;
     {
         std::lock_guard lock(encoder_state_mutex_);
-        if (!encoder_iface_ || !encoder_iface_->is_started()) {
+        if (encoder_fetch_buffer_ != buffer || !encoder_iface_ || !encoder_iface_->is_started()) {
             return false;
         }
         iface = encoder_iface_.get();
     }
 
-    std::vector<uint8_t> data(fetch_data_size);
-    int ret_size = iface->read_encoded_data(data.data(), data.size());
+    const int ret_size = iface->read_encoded_data(buffer.get(), fetch_data_size);
     if (ret_size <= 0) {
         if (ret_size < 0) {
             BROOKESIA_LOGW("Failed to read encoded data");
         }
         return true;
     }
-    data.resize(static_cast<size_t>(ret_size));
-
-    RawBuffer buffer(data.data(), data.size());
-    encoded_data_signal_(buffer);
+    if (static_cast<uint32_t>(ret_size) > fetch_data_size) {
+        BROOKESIA_LOGE("Encoder returned more data than requested");
+        return false;
+    }
+    {
+        std::lock_guard lock(encoder_state_mutex_);
+        if (encoder_fetch_buffer_ != buffer) return false;
+    }
+    encoded_data_signal_(RawBuffer(buffer.get(), static_cast<size_t>(ret_size)));
     return true;
 }
 
