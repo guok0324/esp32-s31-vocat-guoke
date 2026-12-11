@@ -30,6 +30,8 @@
 #include "brookesia/lib_utils/thread_config.hpp"
 #include "brookesia/hal_interface/lifecycle.h"
 
+extern "C" void vocat_lcd_record_error(int operation, int result) __attribute__((weak));
+
 #if CONFIG_SOC_LCD_RGB_SUPPORTED
 #include "esp_lcd_panel_rgb.h"
 #endif
@@ -318,7 +320,12 @@ bool LcdDisplayPanelImpl::draw_bitmap(uint32_t x1, uint32_t y1, uint32_t x2, uin
 
     BROOKESIA_CHECK_FALSE_RETURN(is_valid_internal(), false, "LCD is not initialized");
 
-    return submit_draw_bitmap_locked(x1, y1, x2, y2, data);
+    const bool submitted = submit_draw_bitmap_locked(x1, y1, x2, y2, data);
+    if (!submitted) {
+        // LCD IO can fail after queuing some chunks of the borrowed pixel buffer.
+        drain_spi_transfers_locked();
+    }
+    return submitted;
 }
 
 bool LcdDisplayPanelImpl::submit_draw_bitmap_locked(
@@ -333,6 +340,7 @@ bool LcdDisplayPanelImpl::submit_draw_bitmap_locked(
 
     auto ret = esp_lcd_panel_draw_bitmap(get_panel_handle(handles_), x1, y1, x2, y2, data);
     if (ret != ESP_OK) {
+        if (vocat_lcd_record_error) vocat_lcd_record_error(1, ret);
         portENTER_CRITICAL(&event_lock_);
         if (submitted_draw_seq_ == draw_seq) {
             submitted_draw_seq_ = draw_seq - 1;
@@ -378,6 +386,7 @@ bool LcdDisplayPanelImpl::draw_bitmap_sync(
             if (submit_draw_bitmap_locked(x1, y1, x2, y2, data)) {
                 success = xSemaphoreTake(sync_done_, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
                 if (!success) {
+                    if (vocat_lcd_record_error) vocat_lcd_record_error(2, ESP_ERR_TIMEOUT);
                     BROOKESIA_LOGE("Timed out waiting for LCD draw completion");
                 }
             }

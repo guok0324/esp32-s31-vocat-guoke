@@ -28,6 +28,7 @@
 
 #include "esp_bt.h"
 #include "esp_gap_bt_api.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_bt_audio.h"
 #include "esp_bt_audio_classic.h"
@@ -37,12 +38,19 @@
 #include "esp_bt_audio_playback.h"
 #include "esp_bt_audio_stream.h"
 #include "esp_bt_audio_vol.h"
+#if CONFIG_BT_AVRCP_ENABLED
+#include "esp_avrc_api.h"
+#endif
 #include "brookesia/hal_interface/interfaces/audio/codec_player.hpp"
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+#include "esp_gmf_asrc.h"
+#endif
 #include "esp_gmf_audio_dec.h"
 #include "esp_gmf_bit_cvt.h"
 #include "esp_gmf_ch_cvt.h"
 #include "esp_gmf_err.h"
 #include "esp_gmf_element.h"
+#include "esp_gmf_io.h"
 #include "esp_gmf_io_bt.h"
 #include "esp_gmf_port.h"
 #include "esp_gmf_pipeline.h"
@@ -52,6 +60,8 @@
 #include "esp_audio_dec_default.h"
 #include "esp_audio_simple_dec_default.h"
 #include "esp_sbc_dec.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_HIFI_48K_MODE
 #   define BROOKESIA_A2DP_OUTPUT_RATE 48000
@@ -254,6 +264,7 @@ public:
             return false;
         }
         local_paused_ = true;
+        local_pause_guard_until_us_ = esp_timer_get_time() + 1200000LL;
         set_pcm_paused_locked(true);
         if (callbacks_.on_playback_status_changed) callbacks_.on_playback_status_changed(bluetooth::PlaybackStatus::Paused);
         return true;
@@ -270,6 +281,7 @@ public:
             return false;
         }
         local_paused_ = false;
+        local_pause_guard_until_us_ = 0;
         set_pcm_paused_locked(false);
         if (pipeline_running_ && callbacks_.on_playback_status_changed) {
             callbacks_.on_playback_status_changed(bluetooth::PlaybackStatus::Playing);
@@ -363,7 +375,9 @@ private:
             pcm_paused_.store(true);
             pcm_reported_.store(false);
         }
-        if (pipeline_running_ && player_) player_->set_playback_silenced(paused);
+        if (player_ && (!paused || pipeline_running_)) {
+            player_->set_playback_silenced(paused);
+        }
         if (!paused) pcm_paused_.store(false);
     }
 
@@ -395,9 +409,21 @@ private:
                 esp_gmf_pool_register_element(pool_, element, nullptr) != ESP_GMF_ERR_OK) {
             return false;
         }
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+        // AUTO uses the S31 ASRC for supported streams and falls back to software
+        // when hardware setup fails. The same element prepares the shared DAC format.
+        esp_asrc_cfg_t conversion = DEFAULT_ESP_GMF_ASRC_CONFIG();
+        conversion.dest_info.sample_rate = BROOKESIA_A2DP_OUTPUT_RATE;
+        conversion.dest_info.channel = BROOKESIA_A2DP_OUTPUT_CHANNELS;
+        conversion.dest_info.bits_per_sample = BROOKESIA_A2DP_OUTPUT_BITS;
+        conversion.timeout_ms = 30;
+        if (esp_gmf_asrc_init(&conversion, &element) != ESP_GMF_ERR_OK ||
+                esp_gmf_pool_register_element(pool_, element, nullptr) != ESP_GMF_ERR_OK) {
+            return false;
+        }
+        const char *elements[] = {"aud_dec", "aud_asrc"};
+#else
         esp_ae_rate_cvt_cfg_t rate = DEFAULT_ESP_GMF_RATE_CVT_CONFIG();
-        /* Highest anti-aliasing quality (3) eliminates aliasing/wind-hiss when resampling 44.1/48 kHz
-           A2DP streams to ES8389's shared-clock output rate, while PERF_TYPE_MEMORY saves internal SRAM. */
         rate.complexity = 3;
         rate.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_MEMORY;
         if (esp_gmf_rate_cvt_init(&rate, &element) != ESP_GMF_ERR_OK ||
@@ -414,6 +440,8 @@ private:
                 esp_gmf_pool_register_element(pool_, element, nullptr) != ESP_GMF_ERR_OK) {
             return false;
         }
+        const char *elements[] = {"aud_dec", "aud_rate_cvt", "aud_ch_cvt", "aud_bit_cvt"};
+#endif
 
         esp_gmf_io_handle_t io = nullptr;
         bt_io_cfg_t bt = ESP_GMF_BT_IO_CFG_DEFAULT();
@@ -422,12 +450,24 @@ private:
                 esp_gmf_pool_register_io(pool_, io, nullptr) != ESP_GMF_ERR_OK) {
             return false;
         }
-        const char *elements[] = {"aud_dec", "aud_rate_cvt", "aud_ch_cvt", "aud_bit_cvt"};
         if (esp_gmf_pool_new_pipeline(
-                    pool_, "io_bt", elements, sizeof(elements) / sizeof(elements[0]), nullptr, &pipeline_) !=
+                    pool_, "io_bt", elements, std::size(elements), nullptr, &pipeline_) !=
                 ESP_GMF_ERR_OK) {
             return false;
         }
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+        auto *decoder_input = ESP_GMF_ELEMENT_GET_IN_PORT(ESP_GMF_PIPELINE_GET_FIRST_ELEMENT(pipeline_));
+        if (!decoder_input) return false;
+        // Keep an empty stream interruptible. When packets are queued, leave a tick
+        // for the display and idle tasks between packets instead of running at priority 14 indefinitely.
+        esp_gmf_port_set_wait_ticks(decoder_input, pdMS_TO_TICKS(20));
+        decoder_input->ops.acquire = +[](void *io, esp_gmf_payload_t *payload, uint32_t wanted, int wait_ticks) {
+            const auto started = xTaskGetTickCount();
+            const auto result = esp_gmf_io_acquire_read(io, payload, wanted, wait_ticks);
+            if (result == ESP_GMF_IO_OK && xTaskGetTickCount() == started) vTaskDelay(1);
+            return result;
+        };
+#endif
         // Keep codec format, volume and writes with the shared audio output owner.
         const auto acquire = +[](void *, esp_gmf_payload_t *, uint32_t, int) -> esp_gmf_err_io_t {
             return ESP_GMF_IO_OK;
@@ -437,7 +477,8 @@ private:
             if (sink->pcm_paused_.load() || block->valid_size == 0) return ESP_GMF_IO_OK;
             if (!sink->player_->write_data(block->buf, block->valid_size)) return ESP_GMF_IO_FAIL;
             if (!sink->pcm_paused_.load() && !sink->pcm_reported_.exchange(true)) {
-                ESP_LOGI("HalBtA2dp", "A2DP PCM reached shared DAC output");
+                sink->player_->set_playback_silenced(false);
+                ESP_LOGI("HalBtA2dp", "A2DP PCM reached shared DAC output (CPU %d)", xPortGetCoreID());
             }
             return ESP_GMF_IO_OK;
         };
@@ -451,17 +492,23 @@ private:
         port.wait_ticks = portMAX_DELAY;
         esp_gmf_port_handle_t output = nullptr;
         if (esp_gmf_port_init(&port, &output) != ESP_GMF_ERR_OK || esp_gmf_pipeline_reg_el_port(
-                pipeline_, "aud_bit_cvt", ESP_GMF_IO_DIR_WRITER, output) != ESP_GMF_ERR_OK) {
+                pipeline_, elements[std::size(elements) - 1], ESP_GMF_IO_DIR_WRITER, output) != ESP_GMF_ERR_OK) {
             if (output) esp_gmf_port_deinit(output);
             return false;
         }
         esp_gmf_task_cfg_t task = DEFAULT_ESP_GMF_TASK_CONFIG();
         task.thread.stack = 8192;
-        /* Priority 14 on Core 1 keeps A2DP decode+resample+I2S write above LVGL (8) / swdraw (7) / AFE (5)
-           and off Core 0 where BT controller & Wi-Fi ISRs run. PSRAM stack saves 8 KB internal SRAM
-           (no Flash/NVS access occurs on bt2codec_task). */
+        // Keep PCM delivery below the radio/network/mixer tasks' priority. The decode worker
+        // uses a PSRAM stack because it does not access Flash or NVS.
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+        // Leave Core 1 for LVGL and the PIE speech front end. Core 0 absorbs A2DP SBC + HW ASRC
+        // (verified 0 PIE instructions in libesp_audio_codec / libespressif__esp_asrc).
+        task.thread.prio = 12;
+        task.thread.core = 0;
+#else
         task.thread.prio = 14;
         task.thread.core = 1;
+#endif
         task.thread.stack_in_ext = true;
         task.name = "bt2codec_task";
         if (esp_gmf_task_init(&task, &task_) != ESP_GMF_ERR_OK ||
@@ -524,14 +571,18 @@ private:
 
     void stop_pipeline_locked()
     {
+        local_paused_ = false;
+        local_pause_guard_until_us_ = 0;
         if (pipeline_ == nullptr || !pipeline_running_) {
+            if (player_) player_->set_playback_silenced(false);
             return;
         }
         set_pcm_paused_locked(true);
         pipeline_running_ = false;
-        local_paused_ = false;
         (void)esp_gmf_pipeline_stop(pipeline_);
         (void)esp_gmf_pipeline_reset(pipeline_);
+        // Release shared DAC PA silence once A2DP writer stops so XiaoZhi/local/next BT audio is never left muted.
+        if (player_) player_->set_playback_silenced(false);
     }
 
     void stop_locked()
@@ -567,11 +618,15 @@ private:
 
     void prepare_stream_locked(esp_bt_audio_stream_handle_t stream)
     {
-        /* Lazy decoder: pool + GMF task (8 KB internal stack) exist only while a peer streams. */
-        if (pipeline_ == nullptr && !init_output_locked()) {
-            destroy_output_locked();
-            emit_error_locked("A2DP decoder pipeline is unavailable");
-            return;
+        if (pipeline_ == nullptr) {
+            constexpr auto internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+            ESP_LOGI("HalBtA2dp", "Preparing A2DP decoder (internal free %zu B, largest %zu B)",
+                     heap_caps_get_free_size(internal), heap_caps_get_largest_free_block(internal));
+            if (!init_output_locked()) {
+                destroy_output_locked();
+                emit_error_locked("A2DP decoder pipeline is unavailable");
+                return;
+            }
         }
         esp_bt_audio_stream_codec_info_t info = {};
         if (esp_bt_audio_stream_get_codec_info(stream, &info) != ESP_OK) {
@@ -594,6 +649,7 @@ private:
             emit_error_locked("Failed to configure A2DP frame decoder");
             return;
         }
+#if !CONFIG_ESP_BOARD_ESP32_S31_VOCAT
         esp_gmf_element_handle_t element = nullptr;
         if (esp_gmf_pipeline_get_el_by_name(pipeline_, "aud_rate_cvt", &element) == ESP_GMF_ERR_OK) {
             (void)esp_gmf_rate_cvt_set_dest_rate(element, BROOKESIA_A2DP_OUTPUT_RATE);
@@ -604,6 +660,7 @@ private:
         if (esp_gmf_pipeline_get_el_by_name(pipeline_, "aud_bit_cvt", &element) == ESP_GMF_ERR_OK) {
             (void)esp_gmf_bit_cvt_set_dest_bits(element, BROOKESIA_A2DP_OUTPUT_BITS);
         }
+#endif
         (void)esp_gmf_pipeline_loading_jobs(pipeline_);
         stream_ = stream;
     }
@@ -663,30 +720,61 @@ private:
             case ESP_BT_AUDIO_STREAM_STATE_ALLOCATED:
                 prepare_stream_locked(stream->stream_handle);
                 break;
-            case ESP_BT_AUDIO_STREAM_STATE_STARTED:
+            case ESP_BT_AUDIO_STREAM_STATE_STARTED: {
                 clear_peer_a2dp_link_policy(peer_address_.data());
-                if (pipeline_ != nullptr) {
+                const int64_t now_us = esp_timer_get_time();
+                if (local_paused_ && now_us >= local_pause_guard_until_us_) {
+                    local_paused_ = false;
+                    local_pause_guard_until_us_ = 0;
+                }
+                if (pipeline_ == nullptr && stream->stream_handle != nullptr) {
+                    prepare_stream_locked(stream->stream_handle);
+                }
+                if (pipeline_ != nullptr && !pipeline_running_) {
                     if (stream_ != nullptr) {
                         (void)esp_gmf_io_bt_set_stream(
                             ESP_GMF_PIPELINE_GET_IN_INSTANCE(pipeline_), stream_);
                         (void)esp_gmf_pipeline_loading_jobs(pipeline_);
                     }
                     set_pcm_paused_locked(local_paused_);
-                    const auto run_result = esp_gmf_pipeline_run(pipeline_);
+                    auto run_result = esp_gmf_pipeline_run(pipeline_);
+                    if (run_result != ESP_GMF_ERR_OK && stream->stream_handle != nullptr) {
+                        ESP_LOGW("HalBtA2dp", "A2DP pipeline run failed (%d), rebuilding once", (int)run_result);
+                        destroy_output_locked();
+                        prepare_stream_locked(stream->stream_handle);
+                        if (pipeline_ != nullptr) {
+                            run_result = esp_gmf_pipeline_run(pipeline_);
+                        }
+                    }
                     pipeline_running_ = run_result == ESP_GMF_ERR_OK;
                     if (pipeline_running_) set_pcm_paused_locked(local_paused_);
                     else emit_error_locked("Failed to start A2DP decoder pipeline");
+                } else if (pipeline_running_) {
+                    set_pcm_paused_locked(local_paused_);
                 }
                 if (!pipeline_running_) break;
+                stream_started_us_ = now_us;
+                zero_pos_streak_ = 0;
                 request_track_metadata();
                 notify_stream_locked(bluetooth::StreamState::Started);
+                if (!local_paused_) {
+                    notify_playback_locked(ESP_BT_AUDIO_PLAYBACK_STATUS_PLAYING);
+                }
+#if CONFIG_BT_AVRCP_ENABLED
+                (void)esp_avrc_ct_send_get_play_status_cmd(15);
+#endif
                 break;
+            }
             case ESP_BT_AUDIO_STREAM_STATE_STOPPED:
                 // Bluedroid re-enables Sniff/role-switch policy while handling
                 // stream suspension, so clear it again after that transition.
                 clear_peer_a2dp_link_policy(peer_address_.data());
                 stop_pipeline_locked();
                 notify_stream_locked(bluetooth::StreamState::Stopped);
+                notify_playback_locked(ESP_BT_AUDIO_PLAYBACK_STATUS_PAUSED);
+#if CONFIG_BT_AVRCP_ENABLED
+                (void)esp_avrc_ct_send_get_play_status_cmd(15);
+#endif
                 break;
             case ESP_BT_AUDIO_STREAM_STATE_RELEASED:
                 clear_peer_a2dp_link_policy(peer_address_.data());
@@ -702,17 +790,28 @@ private:
             if (status->event == ESP_BT_AUDIO_PLAYBACK_EVENT_PLAY_STATUS_CHANGE) {
                 notify_playback_locked(status->evt_param.play_status);
             } else if (status->event == ESP_BT_AUDIO_PLAYBACK_EVENT_TRACK_CHANGE) {
-                metadata_ = {};
-                if (callbacks_.on_metadata_changed) callbacks_.on_metadata_changed(metadata_);
+                // Phones often re-emit TRACK_CHANGE on Play/Resume for the same song.
+                // Keep existing metadata/position until TITLE proves it actually changed.
+                track_change_pending_ = true;
+                zero_pos_streak_ = 0;
                 request_track_metadata();
+#if CONFIG_BT_AVRCP_ENABLED
+                (void)esp_avrc_ct_send_get_play_status_cmd(15);
+#endif
             } else if (status->event == ESP_BT_AUDIO_PLAYBACK_EVENT_PLAY_POS_CHANGED && peer_ &&
                        status->evt_param.position != UINT32_MAX) {
                 const auto now = esp_timer_get_time();
-                const int64_t jump = static_cast<int64_t>(status->evt_param.position) - metadata_.position_ms;
-                if (!metadata_.position_time_us || jump < -1000 || jump > (now - metadata_.position_time_us) / 1000 + 2000) {
-                    ESP_LOGI("HalBtA2dp", "Phone playback position: %lu ms", (unsigned long)status->evt_param.position);
+                const uint32_t pos = status->evt_param.position;
+                if (pos < 500 && metadata_.position_ms > 3000 && !track_change_pending_ &&
+                        (now - stream_started_us_) < 2000000LL && ++zero_pos_streak_ < 2) {
+                    break;
                 }
-                metadata_.position_ms = status->evt_param.position;
+                zero_pos_streak_ = 0;
+                const int64_t jump = static_cast<int64_t>(pos) - metadata_.position_ms;
+                if (!metadata_.position_time_us || jump < -1000 || jump > (now - metadata_.position_time_us) / 1000 + 2000) {
+                    ESP_LOGI("HalBtA2dp", "Phone playback position: %lu ms", (unsigned long)pos);
+                }
+                metadata_.position_ms = pos;
                 metadata_.position_time_us = now;
                 if (callbacks_.on_metadata_changed) callbacks_.on_metadata_changed(metadata_);
             }
@@ -728,7 +827,18 @@ private:
                 value.pop_back();
             }
             switch (metadata->type) {
-            case ESP_BT_AUDIO_PLAYBACK_METADATA_TITLE: metadata_.title = value; break;
+            case ESP_BT_AUDIO_PLAYBACK_METADATA_TITLE:
+                if (value != metadata_.title) {
+                    metadata_.artist.clear();
+                    metadata_.album.clear();
+                    metadata_.duration_ms = 0;
+                    metadata_.position_ms = 0;
+                    metadata_.position_time_us = 0;
+                    zero_pos_streak_ = 0;
+                }
+                track_change_pending_ = false;
+                metadata_.title = value;
+                break;
             case ESP_BT_AUDIO_PLAYBACK_METADATA_ARTIST: metadata_.artist = value; break;
             case ESP_BT_AUDIO_PLAYBACK_METADATA_ALBUM: metadata_.album = value; break;
             case ESP_BT_AUDIO_PLAYBACK_METADATA_PLAYING_TIME:
@@ -792,10 +902,13 @@ private:
         default: break;
         }
         if (mapped == bluetooth::PlaybackStatus::Playing) {
-            if (local_paused_) return;
+            if (local_paused_ && esp_timer_get_time() < local_pause_guard_until_us_) return;
+            local_paused_ = false;
+            local_pause_guard_until_us_ = 0;
             set_pcm_paused_locked(false);
         } else if (mapped == bluetooth::PlaybackStatus::Paused || mapped == bluetooth::PlaybackStatus::Stopped) {
             local_paused_ = false;
+            local_pause_guard_until_us_ = 0;
             set_pcm_paused_locked(true);
         }
         auto callback = callbacks_.on_playback_status_changed;
@@ -816,6 +929,10 @@ private:
     std::atomic<bool> pcm_paused_{false};
     std::atomic<bool> pcm_reported_{false};
     bool local_paused_ = false;
+    int64_t local_pause_guard_until_us_ = 0;
+    int64_t stream_started_us_ = 0;
+    bool track_change_pending_ = false;
+    uint8_t zero_pos_streak_ = 0;
     esp_gmf_pool_handle_t pool_ = nullptr;
     esp_gmf_pipeline_handle_t pipeline_ = nullptr;
     esp_gmf_task_handle_t task_ = nullptr;

@@ -5,6 +5,8 @@
  */
 #pragma once
 
+#include <string_view>
+
 #include "brookesia/lib_utils/describe_helpers.hpp"
 
 enum class DisplayScreen {
@@ -24,6 +26,9 @@ enum class DisplayScreen {
     Alarm,
     Weather,
     Game,
+    Memo,
+    Woodfish,
+    Netease,
     About,
     Max,
 };
@@ -52,9 +57,14 @@ enum class DisplayAction {
     OpenAlarm,
     OpenWeather,
     OpenGame,
+    OpenMemo,
+    OpenWoodfish,
+    OpenNetease,
     OpenAbout,
     BackToEmote,
     BackToLauncher,
+    BackToMusic,
+    BackToNetease,
     BackToCamera,
     BackToControlCenter,
     BackToNotifications,
@@ -64,13 +74,14 @@ enum class DisplayAction {
 
 BROOKESIA_DESCRIBE_ENUM(
     DisplayScreen, Emote, ControlCenter, Notifications, MinusOne, Settings, Launcher, Camera, Album, Wifi, WifiList,
-    Music, Files, Timer, Alarm, Weather, Game, About, Max
+    Music, Files, Timer, Alarm, Weather, Game, Memo, Woodfish, Netease, About, Max
 )
 BROOKESIA_DESCRIBE_ENUM(
     DisplayAction, ScrollLeft, ScrollRight, ScrollUp, ScrollDown, EdgeScrollLeft, EdgeScrollRight, EdgeScrollUp,
     EdgeScrollDown, OpenControlCenter, OpenNotifications, OpenMinusOne, OpenSettings, OpenCamera, OpenAlbum,
     OpenWifi, OpenWifiList, OpenWifiInfo, OpenMusic, OpenFiles, OpenTimer, OpenAlarm, OpenWeather, OpenGame,
-    OpenAbout, BackToEmote, BackToLauncher, BackToCamera, BackToControlCenter, BackToNotifications, BackToMinusOne, Max
+    OpenMemo, OpenWoodfish, OpenNetease, OpenAbout, BackToEmote, BackToLauncher, BackToMusic, BackToNetease,
+    BackToCamera, BackToControlCenter, BackToNotifications, BackToMinusOne, Max
 )
 
 #include <cmath>
@@ -184,7 +195,7 @@ inline void slide_in_y(lv_obj_t *target, int32_t offset_y = 18, uint32_t ms = 16
         lv_obj_set_style_translate_y(static_cast<lv_obj_t *>(var), v, 0);
     });
     lv_anim_set_values(&a, offset_y, 0);
-    lv_anim_start(&a);
+    if (!lv_anim_start(&a)) lv_obj_set_style_translate_y(target, 0, 0);
 }
 
 inline void slide_in_x(lv_obj_t *target, int32_t offset_x = 24, uint32_t ms = 160)
@@ -202,7 +213,27 @@ inline void slide_in_x(lv_obj_t *target, int32_t offset_x = 24, uint32_t ms = 16
         lv_obj_set_style_translate_x(static_cast<lv_obj_t *>(var), v, 0);
     });
     lv_anim_set_values(&a, offset_x, 0);
-    lv_anim_start(&a);
+    if (!lv_anim_start(&a)) lv_obj_set_style_translate_x(target, 0, 0);
+}
+
+/* Opaque full-screen panel slide (restores LVGL 9 opaque occlusion culling vs translate_x). */
+inline void slide_in_panel_x(lv_obj_t *panel, int32_t offset_x = 24, uint32_t ms = 130)
+{
+    if (panel == nullptr) {
+        return;
+    }
+    lv_anim_delete(panel, nullptr);
+    lv_obj_set_x(panel, offset_x);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, panel);
+    lv_anim_set_time(&a, ms);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&a, [](void *var, int32_t v) {
+        lv_obj_set_x(static_cast<lv_obj_t *>(var), v);
+    });
+    lv_anim_set_values(&a, offset_x, 0);
+    if (!lv_anim_start(&a)) lv_obj_set_x(panel, 0);
 }
 
 /* Map CJK/fullwidth punctuation & check target LVGL font glyph coverage so song titles

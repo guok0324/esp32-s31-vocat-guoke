@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@ enum class MusicSource : uint8_t {
     Local,
     Online,
     Bluetooth,
+    Netease,
 };
 
 enum class PlayStatus : uint8_t {
@@ -45,6 +47,7 @@ struct SearchResponse {
     uint32_t request_id = 0;
     std::string error;
     std::vector<TrackItem> candidates;
+    bool unique_local_match = false;
 };
 
 struct MusicSnapshot {
@@ -76,6 +79,10 @@ struct MusicSnapshot {
     bool can_download = false;
     bool visible_in_notifications = false; /* True while playing/buffering, or paused <= 10 min */
     int64_t paused_age_ms = 0;
+    uint32_t session_epoch = 0;
+    int64_t netease_song_id = 0;
+    bool netease_liked = false;
+    std::string current_lyric;
     std::string last_error;
     DownloadStatus download{};
 };
@@ -102,17 +109,25 @@ struct DownloadJobResult {
 };
 
 const char *music_source_name(MusicSource src);
+std::string music_title_key(const std::string &title);
 const char *play_status_name(PlayStatus st);
 
 class MusicSession {
 public:
     static MusicSession &get_instance();
+    static bool is_indexed_sd_track(const std::string &path);
 
     bool has_online_api_key() const;
+
+    /* Resolve direct vs cloud-proxied streaming URL for online playback (downloads stay direct). */
+    std::string resolve_online_stream_url(const std::string &upstream_url, bool *out_proxied = nullptr) const;
+    void arm_proxy_fallback(const std::string &proxy_url, const std::string &direct_url);
+    void clear_proxy_fallback();
 
     /* Scans SD (/sdcard/music, /sdcard) and built-in LittleFS audio tracks.
        Safe to call from storage/background threads; updates the shared catalog. */
     std::vector<TrackItem> scan_local_tracks(size_t max_sd = 48);
+    std::vector<TrackItem> scan_netease_local_tracks(size_t max_sd = 64);
     std::vector<TrackItem> cached_local_tracks() const;
 
     /* Synchronous search across "local", "online", or "auto".
@@ -120,7 +135,10 @@ public:
     SearchResponse search_sync(const std::string &query, const std::string &source = "auto");
 
     /* Play a validated track_id from the session catalog. */
-    PlayCommandResult play_track_id(const std::string &track_id, bool open_ui = false);
+    PlayCommandResult play_track_id(const std::string &track_id, bool open_ui = false,
+                                    std::vector<std::string> local_queue = {});
+    PlayCommandResult resume_native();
+    bool has_local_queue() const;
 
     /* Play by search query ("local", "online", "auto"). Auto-plays single/exact match,
        or returns status="choose" with candidates when ambiguous. */
@@ -144,6 +162,8 @@ public:
                        const std::string &title, const std::string &artist,
                        const std::string &album, uint32_t duration_ms, uint32_t elapsed_ms);
     void note_user_action();
+    void note_netease_meta(int64_t song_id, bool liked, const std::string &lyric_line);
+    void set_netease_controller(std::function<bool(const std::string &action)> fn);
 
     std::optional<TrackItem> find_track_by_id(const std::string &track_id) const;
     std::optional<TrackItem> find_track_by_url(const std::string &url) const;
@@ -151,7 +171,7 @@ public:
 private:
     MusicSession() = default;
     void remember_track_locked(const TrackItem &item);
-    PlayCommandResult step_local_track(int delta);
+    PlayCommandResult step_local_track(int delta, bool from_saved = false);
 };
 
 }  // namespace media

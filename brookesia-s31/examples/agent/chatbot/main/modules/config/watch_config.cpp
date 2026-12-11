@@ -56,6 +56,10 @@ void sanitize(Config &c)
     if (c.music_platform.empty() || c.music_platform.size() > 16) {
         c.music_platform = "wy";
     }
+    c.last_music_url = trim_copy(c.last_music_url);
+    if (c.last_music_url.size() > 224) {
+        c.last_music_url.resize(224);
+    }
     c.caiyun_api_token = trim_copy(c.caiyun_api_token);
     if (c.caiyun_api_token.size() > 96) {
         c.caiyun_api_token.resize(96);
@@ -70,6 +74,20 @@ void sanitize(Config &c)
     }
     if (c.ota_channel != "beta") {
         c.ota_channel = "stable";
+    }
+    {
+        std::string clean_bt;
+        clean_bt.reserve(std::min<size_t>(c.bt_name.size(), 31));
+        for (unsigned char ch : trim_copy(c.bt_name)) {
+            if (ch >= 0x20 && ch <= 0x7E) {
+                clean_bt.push_back(static_cast<char>(ch));
+                if (clean_bt.size() >= 31) break;
+            }
+        }
+        c.bt_name = trim_copy(clean_bt);
+        if (c.bt_name.empty()) {
+            c.bt_name = "ESP-VoCat-S31";
+        }
     }
 }
 
@@ -107,13 +125,22 @@ bool write_to_nvs_on_internal_stack(const Config &snapshot)
     check_set("m_url", nvs_set_str(h, "m_url", snapshot.music_api_url.c_str()));
     check_set("m_key", nvs_set_str(h, "m_key", snapshot.music_api_key.c_str()));
     check_set("m_plat", nvs_set_str(h, "m_plat", snapshot.music_platform.c_str()));
+    check_set("m_app", nvs_set_u8(h, "m_app", static_cast<uint8_t>(snapshot.default_music_app)));
+    check_set("ne_hq", nvs_set_u8(h, "ne_hq", snapshot.netease_high_quality));
+    check_set("m_last", nvs_set_str(h, "m_last", snapshot.last_music_url.c_str()));
     check_set("cy_tok", nvs_set_str(h, "cy_tok", snapshot.caiyun_api_token.c_str()));
     check_set("cam_q", nvs_set_i32(h, "cam_q", snapshot.cam_quality));
     check_set("cam_fps", nvs_set_i32(h, "cam_fps", snapshot.cam_stream_fps));
     check_set("cam_ori", nvs_set_i32(h, "cam_ori", snapshot.cam_orientation));
     check_set("monitor_page", nvs_set_u8(h, "monitor_page", snapshot.monitor_auto_open));
+    check_set("monitor_allow", nvs_set_u8(h, "monitor_allow", snapshot.remote_monitor_allowed));
     check_set("cam_fs", nvs_set_u8(h, "cam_fs", snapshot.cam_fullscreen ? 1 : 0));
     check_set("web_cam", nvs_set_u8(h, "web_cam", snapshot.web_stream_enabled ? 1 : 0));
+    check_set("cc_ring", nvs_set_u8(h, "cc_ring", snapshot.cc_batt_ring ? 1 : 0));
+    check_set("bt_en", nvs_set_u8(h, "bt_en", snapshot.bt_enabled ? 1 : 0));
+    check_set("bt_name", nvs_set_str(h, "bt_name", snapshot.bt_name.c_str()));
+    check_set("wf_cnt", nvs_set_u32(h, "wf_cnt", snapshot.woodfish_count));
+    check_set("wf_mute", nvs_set_u8(h, "wf_mute", snapshot.woodfish_muted ? 1 : 0));
     check_set("ui_thm", nvs_set_i32(h, "ui_thm", snapshot.ui_theme));
     check_set("cld_sec", nvs_set_str(h, "cld_sec", snapshot.cloud_secret.c_str()));
     check_set("ota_ch", nvs_set_str(h, "ota_ch", snapshot.ota_channel.c_str()));
@@ -191,17 +218,18 @@ bool run_on_internal_stack_impl(const std::function<bool()> &fn)
     }
 
     if (ensure_nvs_worker()) {
-        StaticSemaphore_t sem_buf{};
         NvsJob job{};
         job.fn = &fn;
-        job.done = xSemaphoreCreateBinaryStatic(&sem_buf);
+        // FreeRTOS places the queue control block in SRAM, even for PSRAM callers.
+        job.done = xSemaphoreCreateBinary();
+        if (!job.done) return false;
         NvsJob *ptr = &job;
         if (xQueueSend(s_nvs_queue, &ptr, pdMS_TO_TICKS(3000)) == pdTRUE) {
             // The worker borrows this job and the caller's captures until it signals completion.
             xSemaphoreTake(job.done, portMAX_DELAY);
-            return job.ok;
         }
-        return false;
+        vSemaphoreDelete(job.done);
+        return job.ok;
     }
 
     struct HeapJob {
@@ -266,6 +294,13 @@ void init()
             loaded.music_api_url = read_nvs_str(h, "m_url", loaded.music_api_url);
             loaded.music_api_key = read_nvs_str(h, "m_key", loaded.music_api_key);
             loaded.music_platform = read_nvs_str(h, "m_plat", loaded.music_platform);
+            uint8_t app = 0;
+            if (nvs_get_u8(h, "m_app", &app) == ESP_OK && app <= static_cast<uint8_t>(MusicApp::Netease)) {
+                loaded.default_music_app = static_cast<MusicApp>(app);
+            }
+            uint8_t high_quality = 0;
+            if (nvs_get_u8(h, "ne_hq", &high_quality) == ESP_OK) loaded.netease_high_quality = high_quality != 0;
+            loaded.last_music_url = read_nvs_str(h, "m_last", "");
             loaded.caiyun_api_token = read_nvs_str(h, "cy_tok", loaded.caiyun_api_token);
             loaded.cloud_secret = read_nvs_str(h, "cld_sec", loaded.cloud_secret);
             loaded.ota_channel = read_nvs_str(h, "ota_ch", loaded.ota_channel);
@@ -277,8 +312,14 @@ void init()
             if (nvs_get_i32(h, "ui_thm", &iv) == ESP_OK) loaded.ui_theme = iv;
             uint8_t uv = 0;
             if (nvs_get_u8(h, "monitor_page", &uv) == ESP_OK) loaded.monitor_auto_open = uv != 0;
+            if (nvs_get_u8(h, "monitor_allow", &uv) == ESP_OK) loaded.remote_monitor_allowed = uv != 0;
             if (nvs_get_u8(h, "cam_fs", &uv) == ESP_OK) loaded.cam_fullscreen = (uv != 0);
             if (nvs_get_u8(h, "web_cam", &uv) == ESP_OK) loaded.web_stream_enabled = (uv != 0);
+            if (nvs_get_u8(h, "cc_ring", &uv) == ESP_OK) loaded.cc_batt_ring = (uv != 0);
+            if (nvs_get_u8(h, "bt_en", &uv) == ESP_OK) loaded.bt_enabled = (uv != 0);
+            loaded.bt_name = read_nvs_str(h, "bt_name", loaded.bt_name);
+            (void)nvs_get_u32(h, "wf_cnt", &loaded.woodfish_count);
+            if (nvs_get_u8(h, "wf_mute", &uv) == ESP_OK) loaded.woodfish_muted = (uv != 0);
             (void)nvs_get_i32(h, "unbind_gen", &loaded.pending_unbind_generation);
             if (nvs_get_u8(h, "cld_gde", &uv) == ESP_OK) loaded.cloud_guide_seen = (uv != 0);
             nvs_get_u32(h, "cfg_rev", &loaded.revision);
@@ -341,6 +382,17 @@ Config get()
 {
     std::lock_guard<std::mutex> lock(s_mu);
     return s_cfg;
+}
+
+bool remote_monitor_allowed()
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    return s_cfg.remote_monitor_allowed;
+}
+
+const char *music_app_label(MusicApp app)
+{
+    return app == MusicApp::Netease ? "网易云" : app == MusicApp::Music ? "音乐" : "未设置";
 }
 
 std::string effective_music_api_key()

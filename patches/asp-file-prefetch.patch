@@ -54,3 +54,27 @@ diff --git a/managed_components/espressif__esp_audio_simple_player/src/audio_sim
  #endif  /* CONFIG_ESP_AUDIO_SIMPLE_PLAYER_FILE_EN */
  
  #ifdef CONFIG_ESP_AUDIO_SIMPLE_PLAYER_EMBED_FLASH_EN
+diff --git a/managed_components/espressif__gmf_io/esp_gmf_io_file.c b/managed_components/espressif__gmf_io/esp_gmf_io_file.c
+--- a/managed_components/espressif__gmf_io/esp_gmf_io_file.c
++++ b/managed_components/espressif__gmf_io/esp_gmf_io_file.c
+@@ -134,4 +134,4 @@
+     ESP_LOGD(TAG, "Read len: %zu-%ld", rlen, wanted_size);
+-    if (rlen == 0 && ferror(file_io->file)) {
+-        ESP_LOGE(TAG, "The error is happened in reading data, error msg: %s", strerror(errno));
++    if (ferror(file_io->file)) {
++        ESP_LOGE(TAG, "File read failed: %s", strerror(errno));
+         return ESP_GMF_IO_FAIL;
+@@ -139,10 +139,5 @@
+     pload->valid_size = rlen;
+-    if (rlen < wanted_size) {
+-        rlen = fread(pload->buf + rlen, 1, (wanted_size - rlen), file_io->file);
+-        if (rlen == 0) {
+-            pload->is_done = true;
+-            ESP_LOGI(TAG, "No more data, ret: %zu", rlen);
+-            return ESP_GMF_IO_OK;
+-        }
+-        pload->valid_size += rlen;
++    pload->is_done = feof(file_io->file) != 0;
++    if (pload->is_done) {
++        ESP_LOGI(TAG, "Reached end of audio file");
+     }

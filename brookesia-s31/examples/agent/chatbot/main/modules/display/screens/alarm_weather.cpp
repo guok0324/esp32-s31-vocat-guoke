@@ -181,11 +181,14 @@ void ScreenAlarm::build_ui()
     lv_obj_remove_flag(editor_view_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(editor_view_, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t *ed_title = lv_label_create(editor_view_);
-    lv_obj_set_style_text_font(ed_title, &font_ui_20, 0);
-    lv_obj_set_style_text_color(ed_title, col(t.text), 0);
-    lv_label_set_text(ed_title, "设置闹钟");
-    lv_obj_align(ed_title, LV_ALIGN_TOP_MID, 0, 34);
+    ed_title_label_ = lv_label_create(editor_view_);
+    lv_obj_set_style_text_font(ed_title_label_, &font_ui_20, 0);
+    lv_obj_set_style_text_color(ed_title_label_, col(t.text), 0);
+    lv_obj_set_width(ed_title_label_, 180);
+    lv_label_set_long_mode(ed_title_label_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(ed_title_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(ed_title_label_, "设置闹钟");
+    lv_obj_align(ed_title_label_, LV_ALIGN_TOP_MID, 0, 34);
 
     auto make_step_btn = [&](int x, int y, const char *sym, int delta_h, int delta_m) {
         lv_obj_t *b = lv_obj_create(editor_view_);
@@ -434,6 +437,10 @@ void ScreenAlarm::handle_back()
 void ScreenAlarm::update_editor_labels()
 {
     char buf[16];
+    if (ed_title_label_) {
+        const bool has_custom = !editing_.label.empty() && editing_.label != "闹钟";
+        lv_label_set_text(ed_title_label_, has_custom ? editing_.label.c_str() : "设置闹钟");
+    }
     if (ed_hour_label_) {
         std::snprintf(buf, sizeof(buf), "%02u", editing_.hour);
         lv_label_set_text(ed_hour_label_, buf);
@@ -459,7 +466,6 @@ bool ScreenAlarm::on_enter(const std::string &, const std::string &)
     if (panel_) watch_ui::apply_screen_bg(panel_);
     close_editor();
     rebuild_list();
-    watch_ui::slide_in_x(panel_, 24, 140);
     lv_screen_load(root_);
 
     BROOKESIA_CHECK_FALSE_RETURN(
@@ -1115,7 +1121,6 @@ bool ScreenWeather::on_enter(const std::string &, const std::string &)
     watch_weather::WeatherService::get_instance().request_refresh(false);
     last_rendered_update_us_ = -1;
     refresh_weather_ui();
-    watch_ui::slide_in_x(panel_, 24, 140);
     lv_screen_load(root_);
 
     if (!refresh_timer_) {

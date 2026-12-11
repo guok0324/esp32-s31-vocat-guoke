@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: CC0-1.0
  */
 #include "storage_manager.hpp"
+#include "modules/alarm/alarm_manager.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/media/music_session.hpp"
 #include <unistd.h>
@@ -23,7 +24,9 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_private/esp_cache_private.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "driver/gpio.h"
@@ -119,6 +122,14 @@ bool normalize_user_sd_path(const std::string &raw, std::string &out)
     return true;
 }
 
+uint8_t *allocate_sd_io_buffer(size_t size)
+{
+    constexpr auto caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    size_t alignment = 0;
+    if (esp_cache_get_alignment(caps, &alignment) != ESP_OK) return nullptr;
+    return static_cast<uint8_t *>(heap_caps_aligned_alloc(std::max(alignment, alignof(void *)), size, caps));
+}
+
 PublishResult publish_new_file(const std::string &temporary, const std::string &target, size_t expected_bytes)
 {
     std::lock_guard<std::mutex> lock(s_publish_mutex);
@@ -161,6 +172,78 @@ int delete_user_path(const std::string &raw, std::string &error)
     }
     if (!strncasecmp(path.c_str(), "/sdcard/music/", 14) || path.find('/', 8) == std::string::npos)
         music.scan_local_tracks();
+    return 200;
+}
+
+int rename_user_path(const std::string &raw, const std::string &name, std::string &error)
+{
+    SdAccess sd;
+    if (!sd) { error = "SD卡未就绪"; return 503; }
+    std::string path;
+    if (!normalize_user_sd_path(raw, path) || name.empty() || name.find_first_of("/\\:*?\"<>|") != std::string::npos) {
+        error = "文件名或路径无效";
+        return 400;
+    }
+    for (const char *system_dir : {"/sdcard", "/sdcard/music", "/sdcard/music/netease", "/sdcard/photos", "/sdcard/records"}) {
+        if (strcasecmp(path.c_str(), system_dir) == 0) {
+            error = "系统媒体目录禁止重命名";
+            return 403;
+        }
+    }
+    std::string target;
+    if (!normalize_user_sd_path(path.substr(0, path.rfind('/') + 1) + name, target)) {
+        error = "文件名无效";
+        return 400;
+    }
+    const auto is_partial = [](const std::string &p) {
+        return p.size() >= 5 && strcasecmp(p.c_str() + p.size() - 5, ".part") == 0;
+    };
+    if (is_partial(path) || is_partial(target)) { error = "临时文件禁止重命名"; return 409; }
+
+    auto &music = media::MusicSession::get_instance();
+    const auto player = music.snapshot(false);
+    const auto url = "file://" + path.substr(1);
+    if (player.state != media::PlayStatus::Idle && player.state != media::PlayStatus::Error &&
+        (strcasecmp(player.url.c_str(), url.c_str()) == 0 ||
+         (player.url.size() > url.size() && player.url[url.size()] == '/' &&
+          strncasecmp(player.url.c_str(), url.c_str(), url.size()) == 0))) {
+        error = "请先停止播放再重命名";
+        return 409;
+    }
+    {
+        std::lock_guard lock(s_publish_mutex);
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0) { error = "目标不存在"; return 404; }
+        if (path == target) return 200;
+        const auto existing = [](const std::string &p) {
+            struct stat info{};
+            return stat(p.c_str(), &info) == 0;
+        };
+        const bool case_only = strcasecmp(path.c_str(), target.c_str()) == 0;
+        const bool downloaded = path.starts_with("/sdcard/music/netease/") &&
+                                media::MusicSession::is_indexed_sd_track(path);
+        const std::string info_path = downloaded ? path + ".json" : std::string{};
+        const bool has_info = downloaded && existing(info_path);
+        if (!case_only && (existing(target) || (has_info && existing(target + ".json")))) {
+            error = "同名文件或文件夹已存在";
+            return 409;
+        }
+        const auto move = [&](const std::string &from, const std::string &to) {
+            if (!case_only) return rename(from.c_str(), to.c_str()) == 0;
+            const std::string temp = from + ".rename.part";
+            if (existing(temp) || rename(from.c_str(), temp.c_str()) != 0) return false;
+            if (rename(temp.c_str(), to.c_str()) == 0) return true;
+            if (rename(temp.c_str(), from.c_str()) != 0) ESP_LOGE(TAG, "Unable to restore case-only rename: %s", from.c_str());
+            return false;
+        };
+        if (!move(path, target)) { error = "重命名失败"; return 409; }
+        if (has_info && !move(info_path, target + ".json")) {
+            if (!move(target, path)) ESP_LOGE(TAG, "Unable to roll back media rename: %s", path.c_str());
+            error = "歌词文件同步改名失败";
+            return 409;
+        }
+    }
+    music.scan_local_tracks();
     return 200;
 }
 
@@ -263,13 +346,14 @@ bool mount()
     ensure_dir(kSdRecords);
     s_sd_ready.store(true, std::memory_order_release);
     ++s_sd_generation;
-    ESP_LOGI(TAG, "SD card mounted at %s (%llu MB)", kMountPoint,
-             static_cast<unsigned long long>(s_card->csd.capacity) / 2048ULL);
+    const uint64_t cap_mb = static_cast<uint64_t>(s_card->csd.capacity) / 2048ULL;
+    ESP_LOGI(TAG, "SD card mounted at %s (%llu MB)", kMountPoint, static_cast<unsigned long long>(cap_mb));
     return true;
 }
 
 void poll_card()
 {
+    bool just_removed = false;
     {
         std::lock_guard lock(s_mount_mutex);
         if (s_card && sd_ready()) {
@@ -281,6 +365,7 @@ void poll_card()
             s_sd_ready.store(false, std::memory_order_release);
             ++s_sd_generation;
             s_status_failures = 0;
+            just_removed = true;
             ESP_LOGW(TAG, "SD no longer responds, waiting for open files");
         }
         if (s_card) {
@@ -291,6 +376,9 @@ void poll_card()
             s_card = nullptr;
             s_last_mount_us = -1;
         }
+    }
+    if (just_removed) {
+        watch_alarm::AlarmManager::get_instance().push_notification("SD 卡已移除", "外部存储已断开，请重新插卡", "存储");
     }
     mount();
 }

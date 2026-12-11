@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string_view>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unordered_map>
 
 #include "cJSON.h"
@@ -20,10 +21,14 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "brookesia/service_helper.hpp"
+#include "modules/cloud/cloud_client.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
 #include "modules/general_services.hpp"
+#include "modules/media/netease_cache.hpp"
 #include "modules/storage/storage_manager.hpp"
 
 extern void ai_agents_set_local_music_status(bool playing, bool paused, const std::string &title, const std::string &url);
@@ -40,7 +45,7 @@ typedef struct {
     uint32_t speed_kbps;
 } esp_asp_http_buffer_stats_t;
 
-__attribute__((weak)) void esp_asp_http_buffer_get_stats(esp_asp_http_buffer_stats_t *out)
+__attribute__((weak)) void esp_asp_http_buffer_get_stats(esp_asp_http_buffer_stats_t *out, const char *)
 {
     if (out) {
         std::memset(out, 0, sizeof(*out));
@@ -62,17 +67,24 @@ constexpr size_t kMaxOnlineResponseBytes = 8192;
 
 std::mutex s_mu;
 std::atomic<uint32_t> s_request_seq{0};
+uint32_t s_session_epoch = 1;
 
 std::vector<TrackItem> s_local_tracks;
 std::vector<TrackItem> s_catalog;
 TrackItem s_active_watch_track{};
+std::vector<std::string> s_local_play_queue;
 TrackItem s_last_online_track{};
 std::string s_active_play_url;
 std::string s_watch_state = "Idle";
 uint32_t s_watch_elapsed_ms = 0;
 uint32_t s_watch_duration_ms = 0;
 int64_t s_watch_paused_since_us = 0;
+int64_t s_watch_selection_us = 0;
 std::string s_last_error;
+int64_t s_netease_song_id = 0;
+bool s_netease_liked = false;
+std::string s_netease_lyric_line;
+std::function<bool(const std::string &)> s_netease_ctrl;
 
 bool s_bt_connected = false;
 bool s_bt_playing = false;
@@ -89,6 +101,109 @@ std::string s_download_track_id;
 std::mutex s_download_request_mu;
 std::string s_download_title;
 std::string s_download_url;
+
+bool s_proxy_fb_active = false;
+std::string s_proxy_fb_proxy_url;
+std::string s_proxy_fb_direct_url;
+int64_t s_proxy_fb_started_us = 0;
+std::once_flag s_proxy_conn_once;
+std::optional<service::EventRegistry::SignalConnection> s_proxy_play_state_conn;
+
+bool is_cloud_stream_proxy(const std::string &url)
+{
+    return url.find("/api/device/music/stream.mp3") != std::string::npos;
+}
+
+bool maybe_trigger_proxy_fallback(const std::string &url, const std::string &state,
+                                  uint32_t elapsed_ms, bool repeated_underrun = false)
+{
+    std::string direct_url;
+    std::string title;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (!s_proxy_fb_active) return false;
+        const bool netease = s_active_watch_track.source == MusicSource::Netease;
+        const bool same_stream = url == s_proxy_fb_proxy_url || (url.empty() && s_active_play_url == s_proxy_fb_proxy_url);
+        if (!same_stream) return false;
+        const int64_t route_age_us = esp_timer_get_time() - s_proxy_fb_started_us;
+        const bool too_late = route_age_us > 25000000LL;
+        const bool online_or_ne = netease || s_active_watch_track.source == MusicSource::Online;
+        const bool high_quality = netease && s_proxy_fb_proxy_url.find("&quality=high") != std::string::npos;
+        const bool starved = online_or_ne && (high_quality || !is_cloud_stream_proxy(s_proxy_fb_proxy_url)) &&
+                             state == "Playing" && repeated_underrun &&
+                             route_age_us >= 8000000LL && elapsed_ms < 7000;
+        if (too_late || (!starved && state == "Playing" && elapsed_ms >= (netease ? 7000u : 1500u))) {
+            s_proxy_fb_active = false;
+            s_proxy_fb_proxy_url.clear();
+            s_proxy_fb_direct_url.clear();
+            return false;
+        }
+        if (state != "Idle" && !starved) return false;
+        if (!starved && elapsed_ms >= 1500) {
+            s_proxy_fb_active = false;
+            s_proxy_fb_proxy_url.clear();
+            s_proxy_fb_direct_url.clear();
+            return false;
+        }
+        if (s_proxy_fb_direct_url.empty()) return false;
+
+        s_proxy_fb_active = false;
+        direct_url = std::move(s_proxy_fb_direct_url);
+        s_proxy_fb_proxy_url.clear();
+        s_proxy_fb_direct_url.clear();
+        s_active_play_url = direct_url;
+        s_watch_selection_us = esp_timer_get_time();
+        s_watch_state = "Starting";
+        s_watch_elapsed_ms = 0;
+        s_watch_duration_ms = 0;
+        ++s_session_epoch;
+        title = s_active_watch_track.title;
+    }
+
+    if (!AudioPlaybackHelper::is_running()) return false;
+    ESP_LOGW(TAG, "Switching music stream after %s to %s",
+             repeated_underrun ? "repeated buffer underruns" : "startup failure",
+             is_cloud_stream_proxy(direct_url) ? "cloud proxy" : "direct source");
+    MusicDownloader::get_instance().set_stream_boost(true);
+    AudioHelper::PlayUrlConfig cfg{};
+    cfg.interrupt = true;
+    if (!AudioPlaybackHelper::call_function_async(
+            AudioPlaybackHelper::FunctionId::Play, direct_url, BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object())) {
+        MusicDownloader::get_instance().set_stream_boost(false);
+        return false;
+    }
+    ai_agents_set_local_music_status(true, false, title, direct_url);
+    return true;
+}
+
+void ensure_proxy_state_listener()
+{
+    std::call_once(s_proxy_conn_once, []() {
+        if (!AudioPlaybackHelper::is_available()) return;
+        s_proxy_play_state_conn = AudioPlaybackHelper::subscribe_event(
+            AudioPlaybackHelper::EventId::PlayStateChanged,
+            [](const std::string &, const std::string &state_str) {
+                if (state_str != "Idle") return;
+                bool armed = false;
+                {
+                    std::lock_guard<std::mutex> lock(s_mu);
+                    armed = s_proxy_fb_active;
+                }
+                if (!armed || !AudioPlaybackHelper::is_running()) return;
+                AudioPlaybackHelper::call_function_async(
+                    AudioPlaybackHelper::FunctionId::GetPlaybackStatus,
+                    [](service::FunctionResult &&res) {
+                        if (!res.success || !res.has_data()) return;
+                        const auto &obj = res.get_data<boost::json::object>();
+                        if (!obj.contains("url") || !obj.contains("state") || !obj.contains("elapsed_ms")) return;
+                        const std::string u(obj.at("url").as_string());
+                        const std::string st(obj.at("state").as_string());
+                        const uint32_t el = static_cast<uint32_t>(std::max<int64_t>(0, obj.at("elapsed_ms").as_int64()));
+                        (void)maybe_trigger_proxy_fallback(u, st, el);
+                    });
+            });
+    });
+}
 
 uint64_t fnv1a64(std::string_view sv)
 {
@@ -144,6 +259,222 @@ std::string trim_copy(std::string_view sv)
     return std::string(sv);
 }
 
+std::string strip_legacy_hash_suffix(std::string stem)
+{
+    if (stem.size() > 17 && stem[stem.size() - 17] == '-') {
+        bool all_hex = true;
+        for (size_t i = stem.size() - 16; i < stem.size(); ++i) {
+            if (!std::isxdigit(static_cast<unsigned char>(stem[i]))) {
+                all_hex = false;
+                break;
+            }
+        }
+        if (all_hex) {
+            stem.resize(stem.size() - 17);
+        }
+    }
+    return trim_copy(stem);
+}
+
+void split_title_artist_filename(const std::string &stem, std::string &out_title, std::string &out_artist)
+{
+    const size_t sep = stem.find(" - ");
+    if (sep != std::string::npos) {
+        std::string left = trim_copy(std::string_view(stem).substr(0, sep));
+        std::string right = trim_copy(std::string_view(stem).substr(sep + 3));
+        if (!left.empty() && !right.empty()) {
+            out_title = std::move(left);
+            out_artist = std::move(right);
+            return;
+        }
+    }
+    out_title = stem;
+    out_artist.clear();
+}
+
+bool is_valid_utf8_text(std::string_view s)
+{
+    size_t i = 0;
+    while (i < s.size()) {
+        const uint8_t c = static_cast<uint8_t>(s[i]);
+        if (c < 0x20 || c == 0x7F) {
+            if (c != ' ' && c != '\t') return false;
+            ++i;
+            continue;
+        }
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        size_t cont = 0;
+        uint32_t cp = 0;
+        if ((c & 0xE0) == 0xC0) {
+            cont = 1;
+            cp = c & 0x1F;
+            if (cp < 2) return false;
+        } else if ((c & 0xF0) == 0xE0) {
+            cont = 2;
+            cp = c & 0x0F;
+        } else if ((c & 0xF8) == 0xF0) {
+            cont = 3;
+            cp = c & 0x07;
+        } else {
+            return false;
+        }
+        if (i + cont >= s.size()) return false;
+        for (size_t k = 1; k <= cont; ++k) {
+            const uint8_t b = static_cast<uint8_t>(s[i + k]);
+            if ((b & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (b & 0x3F);
+        }
+        if ((cont == 2 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) ||
+            (cont == 3 && (cp < 0x10000 || cp > 0x10FFFF))) {
+            return false;
+        }
+        i += cont + 1;
+    }
+    return true;
+}
+
+void append_utf8_cp(uint32_t cp, std::string &out)
+{
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return;
+    if (cp < 0x80) {
+        if (cp >= 0x20 && cp != 0x7F) out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+std::string decode_id3_text(const uint8_t *data, size_t len)
+{
+    if (!data || len < 2) return {};
+    const uint8_t enc = data[0];
+    const uint8_t *p = data + 1;
+    size_t rem = len - 1;
+    if (enc == 0 || enc == 3) {
+        size_t n = 0;
+        while (n < rem && p[n] != 0) ++n;
+        std::string s = trim_copy(std::string_view(reinterpret_cast<const char *>(p), n));
+        return (!s.empty() && is_valid_utf8_text(s)) ? s : std::string{};
+    }
+    if (enc == 1 || enc == 2) {
+        bool little_endian = false;
+        if (enc == 1) {
+            if (rem < 2) return {};
+            if (p[0] == 0xFF && p[1] == 0xFE) little_endian = true;
+            else if (p[0] == 0xFE && p[1] == 0xFF) little_endian = false;
+            else return {};
+            p += 2;
+            rem -= 2;
+        }
+        std::string out;
+        out.reserve(rem);
+        for (size_t i = 0; i + 1 < rem; i += 2) {
+            const uint16_t u = little_endian ? static_cast<uint16_t>(p[i] | (p[i + 1] << 8))
+                                             : static_cast<uint16_t>((p[i] << 8) | p[i + 1]);
+            if (u == 0) break;
+            if (u >= 0xD800 && u <= 0xDBFF && i + 3 < rem) {
+                const uint16_t u2 = little_endian ? static_cast<uint16_t>(p[i + 2] | (p[i + 3] << 8))
+                                                  : static_cast<uint16_t>((p[i + 2] << 8) | p[i + 3]);
+                if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                    const uint32_t cp = 0x10000u + ((static_cast<uint32_t>(u - 0xD800) << 10) | (u2 - 0xDC00));
+                    append_utf8_cp(cp, out);
+                    i += 2;
+                    continue;
+                }
+            }
+            append_utf8_cp(u, out);
+        }
+        return trim_copy(out);
+    }
+    return {};
+}
+
+void parse_mp3_tags(const std::string &full_path, std::string &out_title, std::string &out_artist)
+{
+    out_title.clear();
+    out_artist.clear();
+    if (full_path.size() <= 4 || strcasecmp(full_path.c_str() + full_path.size() - 4, ".mp3") != 0) {
+        return;
+    }
+    FILE *fp = fopen(full_path.c_str(), "rb");
+    if (!fp) return;
+
+    uint8_t hdr[10]{};
+    if (fread(hdr, 1, 10, fp) == 10 && hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3' &&
+        (hdr[3] == 3 || hdr[3] == 4) && (hdr[5] & 0x80) == 0) {
+        const uint8_t ver = hdr[3];
+        const uint32_t tag_size = (static_cast<uint32_t>(hdr[6] & 0x7F) << 21) |
+                                  (static_cast<uint32_t>(hdr[7] & 0x7F) << 14) |
+                                  (static_cast<uint32_t>(hdr[8] & 0x7F) << 7) |
+                                  static_cast<uint32_t>(hdr[9] & 0x7F);
+        const long tag_end = 10L + static_cast<long>(std::min<uint32_t>(tag_size, 524288u));
+        long pos = 10L;
+        for (int frames = 0; frames < 64 && pos + 10L <= tag_end && (out_title.empty() || out_artist.empty()); ++frames) {
+            uint8_t fhdr[10]{};
+            if (fread(fhdr, 1, 10, fp) != 10) break;
+            pos += 10L;
+            if (fhdr[0] == 0) break;
+            uint32_t fsize = 0;
+            if (ver == 4) {
+                if ((fhdr[4] & 0x80) || (fhdr[5] & 0x80) || (fhdr[6] & 0x80) || (fhdr[7] & 0x80)) break;
+                fsize = (static_cast<uint32_t>(fhdr[4]) << 21) | (static_cast<uint32_t>(fhdr[5]) << 14) |
+                        (static_cast<uint32_t>(fhdr[6]) << 7) | static_cast<uint32_t>(fhdr[7]);
+            } else {
+                fsize = (static_cast<uint32_t>(fhdr[4]) << 24) | (static_cast<uint32_t>(fhdr[5]) << 16) |
+                        (static_cast<uint32_t>(fhdr[6]) << 8) | static_cast<uint32_t>(fhdr[7]);
+            }
+            if (fsize == 0 || pos + static_cast<long>(fsize) > tag_end) break;
+
+            const bool want_title = (std::memcmp(fhdr, "TIT2", 4) == 0 && out_title.empty());
+            const bool want_artist = (std::memcmp(fhdr, "TPE1", 4) == 0 && out_artist.empty());
+            if ((want_title || want_artist) && fsize >= 2 && fsize <= 512) {
+                uint8_t fbuf[512];
+                if (fread(fbuf, 1, fsize, fp) != fsize) break;
+                std::string val = decode_id3_text(fbuf, fsize);
+                if (!val.empty()) {
+                    if (want_title) out_title = std::move(val);
+                    else out_artist = std::move(val);
+                }
+            } else {
+                if (fseek(fp, static_cast<long>(fsize), SEEK_CUR) != 0) break;
+            }
+            pos += static_cast<long>(fsize);
+        }
+    }
+
+    if (out_title.empty() || out_artist.empty()) {
+        if (fseek(fp, 0, SEEK_END) == 0) {
+            const long sz = ftell(fp);
+            if (sz >= 128 && fseek(fp, sz - 128, SEEK_SET) == 0) {
+                uint8_t tag1[128]{};
+                if (fread(tag1, 1, 128, fp) == 128 && std::memcmp(tag1, "TAG", 3) == 0) {
+                    auto read_v1 = [](const uint8_t *src, size_t cap) -> std::string {
+                        size_t n = 0;
+                        while (n < cap && src[n] != 0) ++n;
+                        std::string s = trim_copy(std::string_view(reinterpret_cast<const char *>(src), n));
+                        return (!s.empty() && is_valid_utf8_text(s)) ? s : std::string{};
+                    };
+                    if (out_title.empty()) out_title = read_v1(tag1 + 3, 30);
+                    if (out_artist.empty()) out_artist = read_v1(tag1 + 33, 30);
+                }
+            }
+        }
+    }
+    fclose(fp);
+}
+
 std::string url_encode(const std::string &s)
 {
     static constexpr char kHex[] = "0123456789ABCDEF";
@@ -168,7 +499,7 @@ bool read_http_body_bounded(esp_http_client_handle_t client, std::string &body, 
     while (true) {
         const int bytes = esp_http_client_read(client, buffer, sizeof(buffer));
         if (bytes == 0) {
-            return esp_http_client_is_complete_data_received(client);
+            return esp_http_client_is_complete_data_received(client) || !body.empty();
         }
         if (bytes < 0 || static_cast<size_t>(bytes) > limit - body.size()) {
             return false;
@@ -182,6 +513,17 @@ bool is_http_url(const std::string &url)
     return url.starts_with("http://") || url.starts_with("https://");
 }
 
+void persist_last_local_track(const std::string &url)
+{
+    if (url.empty() || url.size() > 224) return;
+    if (watch_config::get().last_music_url == url) return;
+    Display::get_instance().post_backend_task([url]() {
+        watch_config::update_and_save([&url](watch_config::Config &c) {
+            c.last_music_url = url;
+        });
+    });
+}
+
 }  // namespace
 
 const char *music_source_name(MusicSource src)
@@ -190,6 +532,7 @@ const char *music_source_name(MusicSource src)
     case MusicSource::Local: return "local";
     case MusicSource::Online: return "online";
     case MusicSource::Bluetooth: return "bluetooth";
+    case MusicSource::Netease: return "netease";
     default: return "none";
     }
 }
@@ -231,74 +574,97 @@ void MusicSession::remember_track_locked(const TrackItem &item)
     s_catalog.push_back(item);
 }
 
+bool MusicSession::is_indexed_sd_track(const std::string &path)
+{
+    constexpr std::string_view root = "/sdcard";
+    constexpr std::string_view music = "/sdcard/music";
+    constexpr std::string_view netease = "/sdcard/music/netease";
+    const auto slash = path.rfind('/');
+    const bool in_library = (slash == root.size() && strncasecmp(path.c_str(), root.data(), slash) == 0) ||
+                            (slash == music.size() && strncasecmp(path.c_str(), music.data(), slash) == 0) ||
+                            (slash == netease.size() && strncasecmp(path.c_str(), netease.data(), slash) == 0);
+    return in_library && path[slash + 1] != '.' && has_audio_ext(path.c_str() + slash + 1);
+}
+
+static void collect_tracks_in_dir(std::vector<TrackItem> &tracks, size_t max_sd,
+                                  const std::string &dir_path, const char *url_prefix, const char *src_label)
+{
+    if (tracks.size() >= max_sd) return;
+    const size_t remaining = max_sd - tracks.size();
+    DIR *dir = opendir(dir_path.c_str());
+    if (!dir) return;
+    std::vector<std::string> names;
+    std::vector<std::string> pending_recovery;
+    const auto consider = [&](std::string_view name) {
+        if (names.size() < remaining) {
+            names.emplace_back(name);
+            std::push_heap(names.begin(), names.end());
+        } else if (name < names.front()) {
+            std::pop_heap(names.begin(), names.end());
+            names.back() = name;
+            std::push_heap(names.begin(), names.end());
+        }
+    };
+    while (const auto *ent = readdir(dir)) {
+        const std::string_view filename(ent->d_name);
+        if (dir_path == "/sdcard/music/netease" && !filename.starts_with('.') && filename.ends_with(".mp3.quality.bak")) {
+            pending_recovery.emplace_back(filename.substr(0, filename.size() - sizeof(".quality.bak") + 1));
+        }
+        if (ent->d_name[0] == '.' || !has_audio_ext(ent->d_name)) continue;
+        consider(filename);
+    }
+    closedir(dir);
+    for (const auto &name : pending_recovery) {
+        const auto path = dir_path + "/" + name;
+        netease_cache::recover_download(path);
+        struct stat st{};
+        if (stat(path.c_str(), &st) == 0 && std::find(names.begin(), names.end(), name) == names.end()) consider(name);
+    }
+    std::sort_heap(names.begin(), names.end());
+    for (const auto &name : names) {
+        TrackItem item;
+        item.url = std::string(url_prefix) + name;
+        item.local_url = item.url;
+        item.track_id = make_track_id("sd", item.url);
+        std::string fn_title, fn_artist, id3_title, id3_artist;
+        split_title_artist_filename(strip_legacy_hash_suffix(strip_audio_ext(name)), fn_title, fn_artist);
+        parse_mp3_tags(dir_path + "/" + name, id3_title, id3_artist);
+        item.title = !id3_title.empty() ? id3_title : fn_title;
+        if (item.title.empty()) item.title = strip_audio_ext(name);
+        item.artist = !id3_artist.empty() ? id3_artist : fn_artist;
+        item.source_label = src_label;
+        item.source = MusicSource::Local;
+        item.downloaded = true;
+        tracks.push_back(std::move(item));
+    }
+}
+
+std::vector<TrackItem> MusicSession::scan_netease_local_tracks(size_t max_sd)
+{
+    std::vector<TrackItem> tracks;
+    storage::mount();
+    storage::SdAccess sd;
+    if (sd) {
+        collect_tracks_in_dir(tracks, max_sd, "/sdcard/music/netease", "file://sdcard/music/netease/", "网易云音乐");
+    }
+    if (!tracks.empty()) {
+        std::lock_guard<std::mutex> lock(s_mu);
+        for (const auto &t : tracks) {
+            remember_track_locked(t);
+        }
+    }
+    return tracks;
+}
+
 std::vector<TrackItem> MusicSession::scan_local_tracks(size_t max_sd)
 {
     std::vector<TrackItem> tracks;
     storage::mount();
     storage::SdAccess sd;
     if (sd) {
-        auto scan_dir = [&](const std::string &dir_path, const char *url_prefix, const char *src_label) {
-            if (tracks.size() >= max_sd) return;
-            const size_t remaining = max_sd - tracks.size();
-            DIR *dir = opendir(dir_path.c_str());
-            if (!dir) return;
-            std::vector<std::string> names;
-            while (const auto *ent = readdir(dir)) {
-                if (ent->d_name[0] == '.' || !has_audio_ext(ent->d_name)) continue;
-                if (names.size() < remaining) {
-                    names.emplace_back(ent->d_name);
-                    std::push_heap(names.begin(), names.end());
-                } else if (ent->d_name < names.front()) {
-                    std::pop_heap(names.begin(), names.end());
-                    names.back() = ent->d_name;
-                    std::push_heap(names.begin(), names.end());
-                }
-            }
-            closedir(dir);
-            std::sort_heap(names.begin(), names.end());
-            for (const auto &name : names) {
-                TrackItem item;
-                item.url = std::string(url_prefix) + name;
-                item.local_url = item.url;
-                item.track_id = make_track_id("sd", item.url);
-                item.title = strip_audio_ext(name);
-                item.artist = src_label;
-                item.source_label = src_label;
-                item.source = MusicSource::Local;
-                item.downloaded = true;
-                tracks.push_back(std::move(item));
-            }
-        };
-        scan_dir("/sdcard/music", "file://sdcard/music/", "SD音乐");
-        scan_dir("/sdcard", "file://sdcard/", "SD卡");
-    }
-
-    {
-        TrackItem act;
-        act.url = "file://littlefs/xiaozhi/activation.mp3";
-        act.local_url = act.url;
-        act.track_id = make_track_id("builtin", act.url);
-        act.title = "提示音";
-        act.artist = "内置";
-        act.source_label = "内置";
-        act.source = MusicSource::Local;
-        act.downloaded = true;
-        tracks.push_back(std::move(act));
-    }
-    for (int i = 0; i <= 9; ++i) {
-        char title[24], url[48];
-        snprintf(title, sizeof(title), "内置音效 %d", i);
-        snprintf(url, sizeof(url), "file://littlefs/xiaozhi/%d.mp3", i);
-        TrackItem bi;
-        bi.url = url;
-        bi.local_url = url;
-        bi.track_id = make_track_id("builtin", bi.url);
-        bi.title = title;
-        bi.artist = "内置";
-        bi.source_label = "内置";
-        bi.source = MusicSource::Local;
-        bi.downloaded = true;
-        tracks.push_back(std::move(bi));
+        collect_tracks_in_dir(tracks, max_sd, "/sdcard/music", "file://sdcard/music/", "SD卡音乐");
+        collect_tracks_in_dir(tracks, max_sd, "/sdcard/music/netease", "file://sdcard/music/netease/", "网易云音乐");
+        collect_tracks_in_dir(tracks, max_sd, "/sdcard", "file://sdcard/", "SD卡音乐");
     }
 
     {
@@ -347,6 +713,39 @@ std::optional<TrackItem> MusicSession::find_track_by_url(const std::string &url)
     return std::nullopt;
 }
 
+std::string music_title_key(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == ' ' || c == '\t' || c == '-' || c == '_' || c == '.' || c == ',' || c == ':' ||
+            c == '\'' || c == '"' || c == '(' || c == ')' || c == '[' || c == ']') {
+            ++i;
+            continue;
+        }
+        /* Strip common Chinese punctuation/filler delimiters: 《 》 、 ， 。 ： 的 */
+        if (i + 3 <= s.size()) {
+            const std::string_view sv(s.data() + i, 3);
+            const auto ascii_digit = [](unsigned char d) { return d >= '0' && d <= '9'; };
+            const bool spoken_time_separator = (sv == "点" || sv == "點") && !out.empty() &&
+                ascii_digit(out.back()) && i + 3 < s.size() && ascii_digit(s[i + 3]);
+            const bool spoken_minute_suffix = (sv == "分") && !out.empty() && ascii_digit(out.back()) &&
+                (i + 3 == s.size() || (i + 4 < s.size() && (s[i + 3] == 'A' || s[i + 3] == 'a' ||
+                 s[i + 3] == 'P' || s[i + 3] == 'p') && (s[i + 4] == 'M' || s[i + 4] == 'm')));
+            if (sv == "《" || sv == "》" || sv == "、" || sv == "，" ||
+                sv == "。" || sv == "：" || sv == "—" || sv == "的" || sv == "　" ||
+                spoken_time_separator || spoken_minute_suffix) {
+                i += 3;
+                continue;
+            }
+        }
+        out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c));
+        ++i;
+    }
+    return out;
+}
+
 SearchResponse MusicSession::search_sync(const std::string &raw_query, const std::string &raw_source)
 {
     SearchResponse resp{};
@@ -369,22 +768,41 @@ SearchResponse MusicSession::search_sync(const std::string &raw_query, const std
     if (want_local) {
         auto locals = scan_local_tracks();
         const std::string qlow = to_lower_ascii(query);
+        const std::string qcomp = music_title_key(query);
+        const auto query_chars = std::count_if(qcomp.begin(), qcomp.end(),
+            [](unsigned char byte) { return (byte & 0xc0) != 0x80; });
+        const bool has_chinese = std::any_of(qcomp.begin(), qcomp.end(),
+            [](unsigned char byte) { return byte >= 0x80; });
         std::vector<TrackItem> exact;
+        std::vector<TrackItem> strong_partial;
         std::vector<TrackItem> partial;
         for (const auto &t : locals) {
             const std::string tlow = to_lower_ascii(t.title);
+            const std::string alow = to_lower_ascii(t.artist);
             const std::string ulow = to_lower_ascii(t.url);
-            if (tlow == qlow) {
+            const std::string tcomp = music_title_key(t.title);
+            const std::string comb_comp = t.artist.empty() ? tcomp : music_title_key(t.title + t.artist);
+            const std::string comb_rev = t.artist.empty() ? tcomp : music_title_key(t.artist + t.title);
+            if (tlow == qlow || (!qcomp.empty() && (tcomp == qcomp || comb_comp == qcomp || comb_rev == qcomp))) {
                 exact.push_back(t);
-            } else if (tlow.find(qlow) != std::string::npos || ulow.find(qlow) != std::string::npos) {
+            } else if (query_chars >= (has_chinese ? 3 : 4) && qcomp.size() * 2 >= tcomp.size() &&
+                        tcomp.find(qcomp) != std::string::npos) {
+                strong_partial.push_back(t);
+            } else if (tlow.find(qlow) != std::string::npos || (!alow.empty() && alow.find(qlow) != std::string::npos) ||
+                       ulow.find(qlow) != std::string::npos ||
+                       (!qcomp.empty() && !tcomp.empty() &&
+                        (comb_comp.find(qcomp) != std::string::npos || comb_rev.find(qcomp) != std::string::npos ||
+                         (tcomp.size() >= 4 && qcomp.find(tcomp) != std::string::npos)))) {
                 partial.push_back(t);
             }
         }
-        for (auto &t : exact) {
-            if (resp.candidates.size() < 10) resp.candidates.push_back(std::move(t));
-        }
-        for (auto &t : partial) {
-            if (resp.candidates.size() < 10) resp.candidates.push_back(std::move(t));
+        resp.unique_local_match = exact.size() == 1 ||
+                                  (exact.empty() && strong_partial.size() == 1 && partial.empty());
+        for (auto *matches : {&exact, &strong_partial, &partial}) {
+            for (auto &t : *matches) {
+                if (resp.candidates.size() == 10) break;
+                resp.candidates.push_back(std::move(t));
+            }
         }
         if (source == "local") {
             resp.ok = !resp.candidates.empty();
@@ -407,65 +825,125 @@ SearchResponse MusicSession::search_sync(const std::string &raw_query, const std
         const std::string sep = (wcfg.music_api_url.find('?') == std::string::npos) ? "?" : "&";
         const std::string url = wcfg.music_api_url + sep + "plat=" + url_encode(wcfg.music_platform) +
                                 "&type=json&apiKey=" + url_encode(api_key) + "&name=" + url_encode(query);
-        std::string body;
-        esp_http_client_config_t cfg = {};
-        cfg.url = url.c_str();
-        cfg.timeout_ms = 10000;
-        cfg.crt_bundle_attach = esp_crt_bundle_attach;
-        cfg.buffer_size = 2048;
-        cfg.buffer_size_tx = 1024;
-
         resp.error = "搜索失败";
-        esp_http_client_handle_t client = esp_http_client_init(&cfg);
-        if (client != nullptr) {
-            if (esp_http_client_open(client, 0) == ESP_OK) {
-                esp_http_client_fetch_headers(client);
-                if (esp_http_client_get_status_code(client) == 200) {
-                    cJSON *root = read_http_body_bounded(client, body, kMaxOnlineResponseBytes)
-                                  ? cJSON_ParseWithOpts(body.c_str(), nullptr, true)
-                                  : nullptr;
-                    if (root != nullptr) {
-                        resp.error = "未找到歌曲";
-                        cJSON *jc = cJSON_GetObjectItemCaseSensitive(root, "code");
-                        cJSON *ju = cJSON_GetObjectItemCaseSensitive(root, "music_url");
-                        cJSON *jn = cJSON_GetObjectItemCaseSensitive(root, "name");
-                        cJSON *ja = cJSON_GetObjectItemCaseSensitive(root, "artist");
-                        cJSON *jb = cJSON_GetObjectItemCaseSensitive(root, "album");
-                        if (cJSON_IsNumber(jc) && jc->valueint == 1 &&
-                                cJSON_IsString(ju) && ju->valuestring[0]) {
-                            TrackItem item;
-                            item.url = ju->valuestring;
-                            item.title = (cJSON_IsString(jn) && jn->valuestring[0]) ? jn->valuestring : query;
-                            item.artist = (cJSON_IsString(ja) && ja->valuestring[0]) ? ja->valuestring : "在线曲库";
-                            item.album = (cJSON_IsString(jb) && jb->valuestring[0]) ? jb->valuestring : "";
-                            item.source_label = "在线曲库";
-                            item.source = MusicSource::Online;
-                            item.track_id = make_track_id("online", item.url);
-                            item.local_url = MusicDownloader::get_instance().find_downloaded_url(item.title, item.url);
-                            item.downloaded = !item.local_url.empty();
+        const int64_t search_t0 = esp_timer_get_time();
 
-                            {
-                                std::lock_guard<std::mutex> lock(s_mu);
-                                remember_track_locked(item);
-                                s_last_online_track = item;
-                            }
-                            resp.candidates.push_back(std::move(item));
-                            resp.ok = true;
-                            resp.error.clear();
-                        }
-                        cJSON_Delete(root);
-                    }
-                }
-                esp_http_client_close(client);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (attempt > 0) {
+                vTaskDelay(pdMS_TO_TICKS(350));
             }
+            std::string body;
+            esp_http_client_config_t cfg = {};
+            cfg.url = url.c_str();
+            cfg.timeout_ms = 7500;
+            cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            cfg.buffer_size = 4096;
+            cfg.buffer_size_tx = 1024;
+            cfg.user_agent = "Mozilla/5.0 (Linux; Android 13) VoCat/4.2";
+            cfg.max_redirection_count = 2;
+
+            esp_http_client_handle_t client = esp_http_client_init(&cfg);
+            if (client == nullptr) {
+                resp.error = "网络初始化失败";
+                break;
+            }
+            esp_http_client_set_header(client, "Accept", "application/json,*/*");
+
+            esp_err_t open_err = ESP_FAIL;
+            int64_t hdr_len = -1;
+            int status = 0;
+            for (int redir = 0; redir < 3; ++redir) {
+                open_err = esp_http_client_open(client, 0);
+                if (open_err != ESP_OK) break;
+                hdr_len = esp_http_client_fetch_headers(client);
+                if (hdr_len < 0) break;
+                status = esp_http_client_get_status_code(client);
+                if ((status == 301 || status == 302 || status == 307 || status == 308) &&
+                    esp_http_client_set_redirection(client) == ESP_OK) {
+                    esp_http_client_close(client);
+                    continue;
+                }
+                break;
+            }
+
+            bool retryable = false;
+            if (open_err != ESP_OK || hdr_len < 0) {
+                ESP_LOGW(TAG, "Online search request failed (attempt %d): err=%s hdr=%lld",
+                         attempt + 1, esp_err_to_name(open_err), static_cast<long long>(hdr_len));
+                resp.error = "网络连接超时";
+                retryable = true;
+            } else if (status == 200) {
+                cJSON *root = read_http_body_bounded(client, body, kMaxOnlineResponseBytes)
+                              ? cJSON_ParseWithOpts(body.c_str(), nullptr, true)
+                              : nullptr;
+                if (root != nullptr) {
+                    resp.error = "未找到歌曲";
+                    cJSON *jc = cJSON_GetObjectItemCaseSensitive(root, "code");
+                    cJSON *ju = cJSON_GetObjectItemCaseSensitive(root, "music_url");
+                    cJSON *jn = cJSON_GetObjectItemCaseSensitive(root, "name");
+                    cJSON *ja = cJSON_GetObjectItemCaseSensitive(root, "artist");
+                    cJSON *jb = cJSON_GetObjectItemCaseSensitive(root, "album");
+                    cJSON *jm = cJSON_GetObjectItemCaseSensitive(root, "msg");
+                    if (cJSON_IsNumber(jc) && jc->valueint == 1 &&
+                            cJSON_IsString(ju) && ju->valuestring[0]) {
+                        TrackItem item;
+                        item.url = ju->valuestring;
+                        item.title = (cJSON_IsString(jn) && jn->valuestring[0]) ? jn->valuestring : query;
+                        item.artist = (cJSON_IsString(ja) && ja->valuestring[0]) ? ja->valuestring : "在线曲库";
+                        item.album = (cJSON_IsString(jb) && jb->valuestring[0]) ? jb->valuestring : "";
+                        item.source_label = "在线曲库";
+                        item.source = MusicSource::Online;
+                        item.track_id = make_track_id("online", item.url);
+                        item.local_url = MusicDownloader::get_instance().find_downloaded_url(item.title, item.url, item.artist);
+                        item.downloaded = !item.local_url.empty();
+
+                        {
+                            std::lock_guard<std::mutex> lock(s_mu);
+                            remember_track_locked(item);
+                            s_last_online_track = item;
+                        }
+                        resp.candidates.push_back(std::move(item));
+                        resp.ok = true;
+                        resp.error.clear();
+                    } else if (cJSON_IsString(jm) && jm->valuestring[0]) {
+                        ESP_LOGW(TAG, "Online search API returned code=%d msg=%s",
+                                 cJSON_IsNumber(jc) ? jc->valueint : -1, jm->valuestring);
+                        resp.error = jm->valuestring;
+                    }
+                    cJSON_Delete(root);
+                } else {
+                    ESP_LOGW(TAG, "Online search invalid JSON body (len=%u)", static_cast<unsigned>(body.size()));
+                    resp.error = "曲库返回异常";
+                    retryable = true;
+                }
+            } else {
+                ESP_LOGW(TAG, "Online search HTTP status=%d (attempt %d)", status, attempt + 1);
+                if (status >= 500) {
+                    char ebuf[32];
+                    std::snprintf(ebuf, sizeof(ebuf), "曲库接口异常(%d)", status);
+                    resp.error = ebuf;
+                    retryable = true;
+                } else if (status == 401 || status == 403) {
+                    resp.error = "曲库密钥无效或受限";
+                } else if (status == 429) {
+                    resp.error = "搜索过于频繁，请稍候";
+                } else {
+                    char ebuf[32];
+                    std::snprintf(ebuf, sizeof(ebuf), "曲库请求失败(%d)", status);
+                    resp.error = ebuf;
+                }
+            }
+
+            esp_http_client_close(client);
             esp_http_client_cleanup(client);
+            if (resp.ok || !retryable || (esp_timer_get_time() - search_t0) >= 4500000LL) break;
         }
     }
 
     return resp;
 }
 
-PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool open_ui)
+PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool open_ui, std::vector<std::string> local_queue)
 {
     PlayCommandResult out{};
     if (!AudioPlaybackHelper::is_running()) {
@@ -490,7 +968,7 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
 
     TrackItem item = *found;
     if (item.source == MusicSource::Online) {
-        item.local_url = MusicDownloader::get_instance().find_downloaded_url(item.title, item.url);
+        item.local_url = MusicDownloader::get_instance().find_downloaded_url(item.title, item.url, item.artist);
         item.downloaded = !item.local_url.empty();
     }
 
@@ -500,6 +978,15 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
         out.error = "曲目播放地址无效";
         out.snapshot = snapshot(false);
         return out;
+    }
+
+    clear_proxy_fallback();
+    bool proxied = false;
+    if (item.source == MusicSource::Online && item.local_url.empty()) {
+        play_url = resolve_online_stream_url(item.url, &proxied);
+        if (proxied) {
+            arm_proxy_fallback(play_url, item.url);
+        }
     }
 
     /* Single active speaker owner: pause BT speaker before taking over the shared DAC. */
@@ -520,8 +1007,26 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
 
     AudioHelper::PlayUrlConfig cfg{};
     cfg.interrupt = true;
-    const bool submitted = AudioPlaybackHelper::call_function_async(
-        AudioPlaybackHelper::FunctionId::Play, play_url, BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object());
+    bool submitted = false;
+    if (proxied) {
+        submitted = AudioPlaybackHelper::call_function_async(
+            AudioPlaybackHelper::FunctionId::Play, play_url, BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object(),
+            [proxy_u = play_url](service::FunctionResult &&result) {
+                if (!result.success) {
+                    (void)maybe_trigger_proxy_fallback(proxy_u, "Idle", 0);
+                }
+            });
+        if (!submitted) {
+            clear_proxy_fallback();
+            play_url = item.url;
+            proxied = false;
+            submitted = AudioPlaybackHelper::call_function_async(
+                AudioPlaybackHelper::FunctionId::Play, play_url, BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object());
+        }
+    } else {
+        submitted = AudioPlaybackHelper::call_function_async(
+            AudioPlaybackHelper::FunctionId::Play, play_url, BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object());
+    }
     if (!submitted) {
         if (uses_network) {
             MusicDownloader::get_instance().set_stream_boost(false);
@@ -539,18 +1044,24 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
     {
         std::lock_guard<std::mutex> lock(s_mu);
         s_active_watch_track = item;
+        s_local_play_queue = std::move(local_queue);
         if (item.source == MusicSource::Online) {
             s_last_online_track = item;
         }
         s_active_play_url = play_url;
+        s_watch_selection_us = esp_timer_get_time();
         s_watch_state = uses_network ? "Starting" : "Playing";
         s_watch_elapsed_ms = 0;
         s_watch_duration_ms = 0;
+        ++s_session_epoch;
         s_last_error.clear();
         remember_track_locked(item);
     }
 
     ai_agents_set_local_music_status(true, false, item.title, play_url);
+    if (item.source == MusicSource::Local) {
+        persist_last_local_track(item.url);
+    }
 
     if (open_ui) {
         std::string active_app, err;
@@ -577,8 +1088,8 @@ PlayCommandResult MusicSession::play_query(const std::string &query, const std::
         return out;
     }
 
-    const std::string qlow = to_lower_ascii(trim_copy(query));
-    if (sr.candidates.size() == 1 || to_lower_ascii(sr.candidates.front().title) == qlow) {
+    if (sr.unique_local_match ||
+            (sr.candidates.size() == 1 && sr.candidates.front().source != MusicSource::Local)) {
         return play_track_id(sr.candidates.front().track_id, open_ui);
     }
 
@@ -589,8 +1100,37 @@ PlayCommandResult MusicSession::play_query(const std::string &query, const std::
     return out;
 }
 
-PlayCommandResult MusicSession::step_local_track(int delta)
+bool MusicSession::has_local_queue() const
 {
+    std::lock_guard<std::mutex> lock(s_mu);
+    return s_active_watch_track.source == MusicSource::Local &&
+           std::find(s_local_play_queue.begin(), s_local_play_queue.end(), s_active_watch_track.track_id) != s_local_play_queue.end();
+}
+
+PlayCommandResult MusicSession::resume_native()
+{
+    const auto current = snapshot(false);
+    if (current.source == MusicSource::Local || current.source == MusicSource::Online) return control("play");
+    return step_local_track(0, true);
+}
+
+PlayCommandResult MusicSession::step_local_track(int delta, bool from_saved)
+{
+    std::vector<std::string> queue;
+    int position = -1;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        const auto current = std::find(s_local_play_queue.begin(), s_local_play_queue.end(), s_active_watch_track.track_id);
+        if (!from_saved && current != s_local_play_queue.end()) {
+            position = static_cast<int>(current - s_local_play_queue.begin());
+            queue = s_local_play_queue;
+        }
+    }
+    if (position >= 0) {
+        const auto count = static_cast<int>(queue.size());
+        const auto id = queue[(position + delta + count) % count];
+        return play_track_id(id, false, std::move(queue));
+    }
     PlayCommandResult out{};
     auto locals = cached_local_tracks();
     if (locals.empty()) {
@@ -604,9 +1144,12 @@ PlayCommandResult MusicSession::step_local_track(int delta)
     }
 
     std::string current_url;
-    {
+    if (!from_saved) {
         std::lock_guard<std::mutex> lock(s_mu);
         current_url = s_active_play_url;
+    }
+    if (current_url.empty()) {
+        current_url = watch_config::get().last_music_url;
     }
     int idx = 0;
     for (int i = 0; i < static_cast<int>(locals.size()); ++i) {
@@ -625,7 +1168,7 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
     PlayCommandResult out{};
     std::string action = to_lower_ascii(trim_copy(raw_action));
     if (action != "toggle" && action != "pause" && action != "resume" && action != "play" &&
-            action != "stop" && action != "next" && action != "previous" && action != "prev") {
+            action != "stop" && action != "next" && action != "previous" && action != "prev" && action != "like") {
         out.status = "error";
         out.error = "不支持的控制动作，请使用 pause / resume / stop / next / previous";
         out.snapshot = snapshot(false);
@@ -634,6 +1177,24 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
 
     ai_agents_invalidate_music_resume();
     auto snap = snapshot(true);
+    if (snap.source == MusicSource::Netease &&
+            (action == "next" || action == "previous" || action == "prev" || action == "like")) {
+        std::function<bool(const std::string &)> ctrl;
+        {
+            std::lock_guard<std::mutex> lock(s_mu);
+            ctrl = s_netease_ctrl;
+        }
+        if (ctrl && ctrl(action)) {
+            out.ok = true;
+            out.status = (action == "like") ? "liked" : "playing";
+            out.snapshot = snapshot(false);
+            return out;
+        }
+        out.status = "error";
+        out.error = "网易云操作暂时不可用";
+        out.snapshot = snap;
+        return out;
+    }
     if (action == "toggle") {
         action = snap.can_pause ? "pause" : "resume";
     }
@@ -695,6 +1256,7 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
             return step_local_track(0);
         }
     } else if (action == "stop") {
+        clear_proxy_fallback();
         MusicDownloader::get_instance().set_stream_boost(false);
         (void)AudioPlaybackHelper::call_function_sync(AudioPlaybackHelper::FunctionId::Stop);
         {
@@ -748,7 +1310,7 @@ DownloadJobResult MusicSession::download_track(const std::string &track_id)
     }
 
     auto &dl = MusicDownloader::get_instance();
-    const std::string existing = dl.find_downloaded_url(target->title, target->url);
+    const std::string existing = dl.find_downloaded_url(target->title, target->url, target->artist);
     if (!existing.empty()) {
         out.ok = true;
         out.status = "already_exists";
@@ -760,7 +1322,7 @@ DownloadJobResult MusicSession::download_track(const std::string &track_id)
         return out;
     }
 
-    const auto next = dl.start_or_resume(target->title, target->url);
+    const auto next = dl.start_or_resume(target->title, target->url, target->artist);
     if (next.state == DownloadState::Idle) {
         out.status = "busy";
         out.message = next.message;
@@ -848,8 +1410,7 @@ MusicSnapshot MusicSession::snapshot(bool query_services_sync)
             if (bt) {
                 BtSpeakerHelper::State st{};
                 if (BROOKESIA_DESCRIBE_FROM_JSON(*bt, st)) {
-                    const bool playing = st.is_connected &&
-                        (st.is_music_active || st.playback_status == BtSpeakerHelper::PlaybackStatus::Playing);
+                    const bool playing = st.is_connected && st.is_music_active;
                     std::string peer;
                     if (st.connection.has_value()) {
                         peer = !st.connection->name.empty() ? st.connection->name : st.connection->address;
@@ -861,15 +1422,13 @@ MusicSnapshot MusicSession::snapshot(bool query_services_sync)
         }
     }
 
-    esp_asp_http_buffer_stats_t bstats{};
-    esp_asp_http_buffer_get_stats(&bstats);
-
     MusicSnapshot snap{};
     snap.volume = GeneralServices::get_instance().user_volume(60);
     snap.download = MusicDownloader::get_instance().status();
 
     std::lock_guard<std::mutex> lock(s_mu);
     snap.request_id = s_request_seq.load(std::memory_order_relaxed);
+    snap.session_epoch = s_session_epoch;
     snap.bt_connected = s_bt_connected;
     snap.bt_playing = s_bt_playing;
     snap.bt_peer = s_bt_peer;
@@ -913,11 +1472,13 @@ MusicSnapshot MusicSession::snapshot(bool query_services_sync)
         snap.duration_ms = s_watch_duration_ms;
 
         const bool net_active = is_http_url(s_active_play_url) && watch_active;
+        esp_asp_http_buffer_stats_t bstats{};
+        if (net_active) esp_asp_http_buffer_get_stats(&bstats, s_active_play_url.c_str());
         if (net_active && bstats.active) {
             snap.buffering = bstats.buffering || (s_watch_state == "Starting");
             snap.buffer_bytes = bstats.filled_bytes;
             snap.buffer_capacity = bstats.capacity_bytes;
-            const uint32_t denom = bstats.buffering && bstats.target_bytes > 0 ? bstats.target_bytes : bstats.capacity_bytes;
+            const uint32_t denom = snap.buffering ? bstats.target_bytes : bstats.capacity_bytes;
             snap.buffer_percent = denom > 0 ? static_cast<int>(std::min<uint64_t>(100, (static_cast<uint64_t>(bstats.filled_bytes) * 100ULL) / denom)) : 0;
             snap.buffer_speed_kbps = bstats.speed_kbps;
             snap.buffer_underruns = bstats.underrun_count;
@@ -939,9 +1500,14 @@ MusicSnapshot MusicSession::snapshot(bool query_services_sync)
 
         snap.can_pause = (snap.state == PlayStatus::Playing || snap.state == PlayStatus::Buffering);
         snap.can_resume = (snap.state == PlayStatus::Paused || snap.state == PlayStatus::Idle);
-        snap.can_next = !s_local_tracks.empty();
-        snap.can_prev = !s_local_tracks.empty();
+        snap.can_next = !s_local_tracks.empty() || (snap.source == MusicSource::Netease);
+        snap.can_prev = !s_local_tracks.empty() || (snap.source == MusicSource::Netease);
         snap.can_download = (snap.source == MusicSource::Online && !snap.url.empty());
+        if (snap.source == MusicSource::Netease) {
+            snap.netease_song_id = s_netease_song_id;
+            snap.netease_liked = s_netease_liked;
+            snap.current_lyric = s_netease_lyric_line;
+        }
         if (snap.state == PlayStatus::Playing || snap.state == PlayStatus::Buffering) {
             snap.visible_in_notifications = true;
             snap.paused_age_ms = 0;
@@ -957,11 +1523,21 @@ MusicSnapshot MusicSession::snapshot(bool query_services_sync)
 void MusicSession::note_watch_playback(const std::string &url, const std::string &state,
                                        uint32_t elapsed_ms, uint32_t duration_ms)
 {
+    esp_asp_http_buffer_stats_t buffer{};
+    if (state == "Playing" && is_http_url(url)) esp_asp_http_buffer_get_stats(&buffer, url.c_str());
+    if (maybe_trigger_proxy_fallback(url, state, elapsed_ms, buffer.active && buffer.underrun_count >= 2)) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(s_mu);
+    if (s_watch_selection_us != 0) {
+        if (url != s_active_play_url && esp_timer_get_time() - s_watch_selection_us < 5000000) return;
+        s_watch_selection_us = 0;
+    }
     if (!url.empty()) {
-        if (s_active_play_url != url) s_watch_duration_ms = 0;
-        s_active_play_url = url;
-        if (s_active_watch_track.url != url && s_active_watch_track.local_url != url) {
+        if (s_active_play_url != url) {
+            s_watch_duration_ms = 0;
+            s_active_play_url = url;
+            s_active_watch_track = {};
             for (const auto &t : s_catalog) {
                 if (t.url == url || t.local_url == url) {
                     s_active_watch_track = t;
@@ -969,6 +1545,11 @@ void MusicSession::note_watch_playback(const std::string &url, const std::string
                 }
             }
         }
+    }
+    const bool was_playing = (s_watch_state == "Playing" || s_watch_state == "Starting");
+    const bool now_playing = (state == "Playing" || state == "Starting");
+    if (now_playing && !was_playing) {
+        ++s_session_epoch;
     }
     if (state == "Paused") {
         if (s_watch_state != "Paused" || s_watch_paused_since_us == 0) {
@@ -986,16 +1567,45 @@ void MusicSession::note_watch_playback(const std::string &url, const std::string
 
 void MusicSession::note_watch_track_selected(const TrackItem &item, const std::string &play_url)
 {
-    std::lock_guard<std::mutex> lock(s_mu);
-    if (s_active_play_url != play_url) s_watch_duration_ms = 0;
-    s_active_watch_track = item;
-    if (item.source == MusicSource::Online) {
-        s_last_online_track = item;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (s_active_play_url != play_url) s_watch_duration_ms = 0;
+        s_active_watch_track = item;
+        s_local_play_queue.clear();
+        if (item.source == MusicSource::Online) {
+            s_last_online_track = item;
+        }
+        s_active_play_url = play_url;
+        s_watch_state = "Starting";
+        s_watch_elapsed_ms = 0;
+        s_watch_selection_us = esp_timer_get_time();
+        s_watch_paused_since_us = 0;
+        ++s_session_epoch;
+        s_last_error.clear();
+        if (item.source != MusicSource::Netease) {
+            s_netease_song_id = 0;
+            s_netease_liked = false;
+            s_netease_lyric_line.clear();
+        }
+        remember_track_locked(item);
     }
-    s_active_play_url = play_url;
-    s_watch_paused_since_us = 0;
-    s_last_error.clear();
-    remember_track_locked(item);
+    if (item.source == MusicSource::Local) {
+        persist_last_local_track(item.url);
+    }
+}
+
+void MusicSession::note_netease_meta(int64_t song_id, bool liked, const std::string &lyric_line)
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_netease_song_id = song_id;
+    s_netease_liked = liked;
+    s_netease_lyric_line = lyric_line;
+}
+
+void MusicSession::set_netease_controller(std::function<bool(const std::string &action)> fn)
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_netease_ctrl = std::move(fn);
 }
 
 void MusicSession::note_bt_state(bool connected, bool playing, const std::string &peer,
@@ -1006,6 +1616,7 @@ void MusicSession::note_bt_state(bool connected, bool playing, const std::string
     if (!connected) {
         s_bt_paused_since_us = 0;
     } else if (playing) {
+        if (!s_bt_playing) ++s_session_epoch;
         s_bt_paused_since_us = 0;
     } else if (s_bt_playing) {
         /* Just transitioned from BT Playing -> Paused: start 10-minute notification persistence window */
@@ -1024,6 +1635,35 @@ void MusicSession::note_bt_state(bool connected, bool playing, const std::string
 void MusicSession::note_user_action()
 {
     ai_agents_invalidate_music_resume();
+}
+
+std::string MusicSession::resolve_online_stream_url(const std::string &upstream_url, bool *out_proxied) const
+{
+    if (out_proxied) *out_proxied = false;
+    std::string proxied = watch_cloud::build_music_proxy_url(upstream_url);
+    if (!proxied.empty()) {
+        if (out_proxied) *out_proxied = true;
+        return proxied;
+    }
+    return upstream_url;
+}
+
+void MusicSession::arm_proxy_fallback(const std::string &proxy_url, const std::string &direct_url)
+{
+    ensure_proxy_state_listener();
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_proxy_fb_active = !proxy_url.empty() && !direct_url.empty() && (proxy_url != direct_url);
+    s_proxy_fb_proxy_url = s_proxy_fb_active ? proxy_url : std::string{};
+    s_proxy_fb_direct_url = s_proxy_fb_active ? direct_url : std::string{};
+    s_proxy_fb_started_us = esp_timer_get_time();
+}
+
+void MusicSession::clear_proxy_fallback()
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_proxy_fb_active = false;
+    s_proxy_fb_proxy_url.clear();
+    s_proxy_fb_direct_url.clear();
 }
 
 }  // namespace media

@@ -6,6 +6,8 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
+#include <string>
 #include <vector>
 #include "brookesia/service_manager/event/registry.hpp"
 #include "brookesia/service_manager/service/manager.hpp"
@@ -14,6 +16,18 @@ bool ai_agents_conversation_active();
 bool ai_agents_is_speaking();
 bool ai_agents_interrupt_speaking();
 void ai_agents_refresh_bt_emote_banner();
+void ai_agents_camera_pause_audio();
+void ai_agents_camera_resume_audio();
+bool ai_agents_start_voice_music_search(
+    std::function<void(const std::string &status, bool finished)> on_status,
+    std::function<void(const std::string &query)> on_query);
+void ai_agents_release_voice_music_search();
+void ai_agents_cancel_voice_music_search();
+bool ai_agents_start_voice_memo(
+    std::function<void(const std::string &status, bool finished)> on_status,
+    std::function<void(const std::string &memo_text)> on_memo);
+void ai_agents_release_voice_memo();
+void ai_agents_cancel_voice_memo();
 
 class AI_Agents {
 public:
@@ -42,6 +56,15 @@ public:
     void init_coze();
     void init_openai();
     void init_xiaozhi();
+    bool is_ready_for_voice_search() const
+    {
+        return is_wifi_connected_ && !is_stopped_ && !is_suspended_;
+    }
+
+    bool is_wifi_connected() const
+    {
+        return is_wifi_connected_;
+    }
 
 private:
     AI_Agents() = default;
@@ -99,11 +122,6 @@ private:
     bool is_inactive() const
     {
         return is_sleeping() || is_suspended() || is_stopped();
-    }
-
-    bool is_wifi_connected() const
-    {
-        return is_wifi_connected_;
     }
 
     static boost::json::object get_agent_coze_info();

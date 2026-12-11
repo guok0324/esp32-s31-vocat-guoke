@@ -1,0 +1,46 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace media::netease_cache {
+
+struct CacheStats {
+    size_t audio_count = 0;
+    uint64_t audio_bytes = 0;
+};
+
+/* Returns "file://sdcard/music/.netease_cache/<id>.mp3" if cached (>= 32 KB), else empty. */
+std::string find_cached_audio_url(int64_t song_id);
+void arm_stream_cache(int64_t song_id, const std::string &url, const std::string &alternate_mp3_url,
+                      uint32_t duration_ms, const std::string &title = {});
+std::string signed_offline_audio_url(int64_t song_id, bool high);
+struct QualityUpgrade {
+    int64_t id;
+    std::string title;
+    std::string destination;
+    std::string metadata;
+};
+std::vector<QualityUpgrade> quality_upgrades(const std::vector<std::string> &download_urls);
+bool commit_audio(const std::string &part, const std::string &destination);
+void recover_download(const std::string &path);
+
+/* Promotes cached .mp3 to /sdcard/music/netease/<title> - <artist>.mp3 without network I/O. */
+bool promote_cache_to_download(int64_t song_id, const std::string &title,
+                               const std::string &artist, bool high, std::string &out_local_url);
+
+bool load_cached_lyric(int64_t song_id, std::string &out_json);
+bool load_download_info(const std::string &file_url, std::string &out_json);
+int64_t download_song_id(const std::string &file_url);
+void save_download_info(const std::string &path, const std::string &json);
+void save_cached_lyric(int64_t song_id, const std::string &json);
+
+bool load_cached_file(const char *name, std::string &out_json);
+void save_cached_file(const char *name, const std::string &json);
+
+CacheStats stats();
+void clear_audio_cache();
+
+}  // namespace media::netease_cache

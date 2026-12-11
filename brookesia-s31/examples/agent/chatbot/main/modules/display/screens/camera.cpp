@@ -8,25 +8,34 @@
 #include <string>
 
 #include "lvgl.h"
+#include "esp_cache.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include "private/utils.hpp"
+#include "brookesia/hal_adaptor/audio/device.hpp"
+#include "brookesia/service_helper.hpp"
+#include "modules/alarm/alarm_manager.hpp"
+#include "modules/audio/voice_frontend.hpp"
 #include "modules/display/display.hpp"
+#include "modules/ai_agents.hpp"
+#include "modules/display/ui/media_decoder.hpp"
 #include "modules/camera_capture.hpp"
 #include "modules/cloud/intercom.hpp"
 #include "modules/hw_jpeg.hpp"
 #include "modules/storage/storage_manager.hpp"
-#include "modules/web/web_console.hpp"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include <atomic>
+#include <new>
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <utime.h>
+#include "src/misc/cache/instance/lv_image_cache.h"
 #include "camera.hpp"
 
 using namespace esp_brookesia;
@@ -52,19 +61,13 @@ constexpr uint32_t C_BTN = watch_ui::C_SURFACE;
 constexpr int kScreenSize = 360;
 constexpr int kViewWidth = camera_capture::kOutWidth;   /* 360 */
 constexpr int kViewHeight = camera_capture::kOutHeight; /* 360: 1:1, fills the round panel */
-constexpr uint32_t kFramePollMs = 15;                   /* Match LV_DEF_REFR_PERIOD=15 */
+constexpr uint32_t kFramePollMs = 10;                   /* Match LV_DEF_REFR_PERIOD=10 for 25 FPS preview */
 constexpr uint32_t kNoSignalTicks = 3000 / kFramePollMs;
 
 /* Round-panel safe zone: centre (180,180), glass radius 180. Every control
    below stays cleanly framed along the circular bezel without crowding the preview. */
 constexpr int kStatusOffsetY = 18;
 constexpr int kStatusMaxWidth = 168;
-
-constexpr int kRotateSize = 38;
-constexpr int kRotateX = 252;
-constexpr int kRotateY = 42;
-constexpr int kShareX = kScreenSize - kRotateX - kRotateSize;
-constexpr int kShareY = kRotateY;
 
 constexpr int kShutterSize = 64;
 constexpr int kShutterX = 148;
@@ -79,8 +82,6 @@ constexpr int kVideoBtnY = 268;
 constexpr int kPhotoW = camera_capture::kOutWidth;
 constexpr int kPhotoH = camera_capture::kOutHeight;
 
-constexpr const char *kOrientNames[4] = {"原图", "左右翻转", "上下翻转", "旋转180"};
-
 lv_timer_t *s_frame_timer = nullptr;
 lv_timer_t *s_photo_review_timer = nullptr;
 lv_timer_t *s_status_hide_timer = nullptr;
@@ -93,7 +94,6 @@ uint32_t s_last_capture_count = 0;
 uint32_t s_no_signal_ticks = 0;
 int s_last_y_begin = -1;
 int s_last_y_end = -1;
-int s_orientation = 1;   /* 0=none 1=mirror_x 2=mirror_y 3=180 */
 bool s_is_active = false;
 bool s_photo_review = false;
 std::atomic<uint32_t> s_preview_generation{0};
@@ -103,36 +103,6 @@ std::atomic<bool> s_recording{false};
 std::atomic<bool> s_record_worker_active{false};
 lv_obj_t *s_video_btn = nullptr;
 lv_obj_t *s_video_label = nullptr;
-lv_obj_t *s_share_btn = nullptr;
-lv_obj_t *s_share_label = nullptr;
-
-void update_share_btn_ui()
-{
-    if (s_share_btn == nullptr || s_share_label == nullptr) {
-        return;
-    }
-    const bool en = web::WebConsole::get_instance().is_stream_enabled();
-    lv_obj_set_style_bg_color(s_share_btn, lv_color_hex(en ? watch_ui::C_GREEN : C_BTN), 0);
-    lv_label_set_text(s_share_label, en ? "共享" : "私密");
-}
-
-void on_share_clicked(lv_event_t *event)
-{
-    auto *self = static_cast<ScreenCamera *>(lv_event_get_user_data(event));
-    auto &wc = web::WebConsole::get_instance();
-    const bool next = !wc.is_stream_enabled();
-    wc.set_stream_enabled(next);
-    update_share_btn_ui();
-    if (self != nullptr) {
-        if (next) {
-            const std::string ip = web::WebConsole::current_ip();
-            std::string msg = ip.empty() ? "局域网共享已开" : ("共享: " + ip);
-            self->show_status(msg.c_str(), 2200);
-        } else {
-            self->show_status("局域网共享已关", 1500);
-        }
-    }
-}
 
 int next_video_index()
 {
@@ -160,6 +130,7 @@ struct AsyncCaptureArgs {
     uint16_t *fallback_preview;
     int fallback_w;
     int fallback_h;
+    uint32_t generation;
 };
 
 void async_capture_task(void *arg)
@@ -169,6 +140,7 @@ void async_capture_task(void *arg)
     uint16_t *fallback_preview = args->fallback_preview;
     const int fallback_w = args->fallback_w;
     const int fallback_h = args->fallback_h;
+    const auto generation = args->generation;
     delete args;
 
     /* Grab a native HD RGB565 frame (720x720 or 1280x720) from the capture loop;
@@ -177,7 +149,9 @@ void async_capture_task(void *arg)
     int enc_w = 0;
     int enc_h = 0;
     const uint16_t *src = nullptr;
-    if (camera_capture::capture_hd_snapshot(&hd_buf, &enc_w, &enc_h, 600) && hd_buf != nullptr) {
+    if (generation == s_preview_generation.load() &&
+        camera_capture::capture_hd_snapshot(&hd_buf, &enc_w, &enc_h, 600) &&
+        hd_buf != nullptr && generation == s_preview_generation.load()) {
         src = hd_buf;
     } else if (fallback_preview != nullptr) {
         src = fallback_preview;
@@ -210,8 +184,8 @@ void async_capture_task(void *arg)
 
     std::string msg(status_msg);
     (void)saved;
-    Display::get_instance().send_display_task([self, msg]() {
-        if (s_is_active && self != nullptr) {
+    Display::get_instance().send_display_task([self, generation, msg]() {
+        if (s_is_active && generation == s_preview_generation.load() && self != nullptr) {
             self->show_status(msg.c_str(), 1500);
         }
     });
@@ -220,6 +194,7 @@ void async_capture_task(void *arg)
 /* Trigger non-blocking HD hardware JPEG capture on Core 0 (PSRAM stack) so LVGL never freezes. */
 void on_capture_clicked(lv_event_t *event)
 {
+    if (!s_is_active || !Display::get_instance().is_click_allowed()) return;
     auto *self = static_cast<ScreenCamera *>(lv_event_get_user_data(event));
     if (s_view_buffer == nullptr) {
         return;
@@ -244,9 +219,9 @@ void on_capture_clicked(lv_event_t *event)
         memcpy(fb_copy, s_view_buffer, static_cast<size_t>(kPhotoW) * kPhotoH * sizeof(uint16_t));
     }
 
-    auto *args = new AsyncCaptureArgs{self, fb_copy, kPhotoW, kPhotoH};
+    auto *args = new (std::nothrow) AsyncCaptureArgs{self, fb_copy, kPhotoW, kPhotoH, s_preview_generation.load()};
     /* Run on Core 0 (prio 5) with PSRAM stack so internal SRAM stays completely free. */
-    if (xTaskCreatePinnedToCoreWithCaps(
+    if (!args || xTaskCreatePinnedToCoreWithCaps(
             [](void *arg) {
                 async_capture_task(arg);
                 vTaskDeleteWithCaps(nullptr);
@@ -274,76 +249,243 @@ void update_video_btn_ui(bool recording)
     }
 }
 
+struct RecordMicContext {
+    media_decoder::Mp4Recorder *recorder = nullptr;
+    watch_audio::VoiceFrontEnd *frontend = nullptr;
+    int64_t start_us = 0;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> done{false};
+};
+
+void record_mic_worker(void *arg)
+{
+    auto *ctx = static_cast<RecordMicContext *>(arg);
+    watch_audio::VoiceFrontEnd::Frame pcm{}; // 20 ms @ 16 kHz mono
+    watch_audio::VoiceFrontEnd::Options opt{};
+    opt.enable_aec = false; // Core 0 task (ESP32-S31 PIE SIMD AEC only runs on Core 1)
+    opt.enable_ns = true;
+    opt.enable_agc = true;
+    opt.ns_mode = 1;
+    opt.log_tag = "CamMic";
+    while (!ctx->stop.load(std::memory_order_acquire)) {
+        if (!ctx->frontend || !ctx->frontend->read(pcm, opt)) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        const uint32_t pts_ms = static_cast<uint32_t>(
+            std::max<int64_t>(0, (esp_timer_get_time() - ctx->start_us) / 1000LL));
+        (void)ctx->recorder->write_audio_pcm_16k(pcm.data(), pcm.size(), pts_ms);
+    }
+    ctx->done.store(true, std::memory_order_release);
+    vTaskDeleteWithCaps(nullptr);
+}
+
 void async_record_task(void *arg)
 {
+    using Agent = esp_brookesia::service::helper::AgentManager;
     auto *self = static_cast<ScreenCamera *>(arg);
     const uint32_t generation = s_preview_generation.load(std::memory_order_relaxed);
     storage::SdAccess sd;
     const int idx = sd ? next_video_index() : 0;
     char path[96];
-    snprintf(path, sizeof(path), "%s/rec_%04d.mjpg", storage::record_dir().c_str(), idx);
+    snprintf(path, sizeof(path), "%s/rec_%04d.mp4", storage::record_dir().c_str(), idx);
     const std::string partial_path = std::string(path) + ".part";
-    FILE *f = sd ? fopen(partial_path.c_str(), "wb") : nullptr;
-    uint16_t *frame_buf = f ? static_cast<uint16_t *>(heap_caps_aligned_alloc(
-                                camera_capture::kFrameAlign, camera_capture::kFrameBytes, MALLOC_CAP_SPIRAM)) : nullptr;
-    uint32_t frames_written = 0;
-    bool write_ok = f != nullptr && frame_buf != nullptr;
-    const int64_t t_start_us = esp_timer_get_time();
-    int last_sec = -1;
+    const bool square_fov = camera_capture::is_fullscreen_crop();
+    // Exact 0.5x HW PPA SRM -> HW JPEG encoding (15 FPS real-time matching SC101IOT 37.5 MHz PCLK):
+    //   - Wide 16:9      -> 640x352 (16-aligned YUV420, 6.1x sharper than old 256x144!)
+    //   - Fullscreen 1:1 -> 360x360 (1:1 native round-panel resolution)
+    const int rec_w = square_fov ? 360 : 640;
+    const int rec_h = square_fov ? 360 : 352;
+    constexpr int kRecFps = 15;
+    const size_t frame_bytes = ((static_cast<size_t>(rec_w) * rec_h * sizeof(uint16_t)) +
+                                camera_capture::kFrameAlign - 1) & ~(camera_capture::kFrameAlign - 1);
+    auto *frame_buf = sd ? static_cast<uint8_t *>(heap_caps_aligned_alloc(
+                              camera_capture::kFrameAlign, frame_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) : nullptr;
+    auto *staging = frame_buf ? static_cast<uint8_t *>(heap_caps_aligned_alloc(
+                                   camera_capture::kFrameAlign, frame_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) : nullptr;
+    if (frame_buf && staging) {
+        esp_cache_msync(frame_buf, frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+        esp_cache_msync(staging, frame_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+    }
+    const bool camera_owned = staging && s_recording.load(std::memory_order_acquire) &&
+                              camera_capture::acquire(camera_capture::Lease::Recording);
 
-    while (write_ok && storage::sd_ready() && s_recording.load(std::memory_order_acquire)) {
-        const int64_t t_frame_us = esp_timer_get_time();
-        bool copied = false;
-        {
-            std::lock_guard lock(s_view_buffer_mutex);
-            if (s_view_buffer != nullptr) {
-                memcpy(frame_buf, s_view_buffer, camera_capture::kFrameBytes);
-                copied = true;
-            }
-        }
-        if (copied) {
-            uint8_t *jpg = nullptr;
-            size_t jpg_size = 0;
-            const bool encoded = hw_jpeg::encode_rgb565(frame_buf, kPhotoW, kPhotoH, 80, &jpg, &jpg_size);
-            if (encoded && jpg != nullptr && jpg_size > 0) {
-                write_ok = fwrite(jpg, 1, jpg_size, f) == jpg_size;
-                if (write_ok) {
-                    ++frames_written;
+    /* Suspend XiaoZhi agent cleanly to capture enhanced 16 kHz mono microphone audio into the MP4. */
+    bool agent_restore_pending = false;
+    bool mic_opened = false;
+    watch_audio::VoiceFrontEnd voice_fe;
+    if (camera_owned && !watch_intercom::busy()) {
+        if (voice_fe.open()) {
+            bool agent_ok = true;
+            if (Agent::is_running()) {
+                const auto st = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
+                if (st && !*st) {
+                    (void)Agent::call_function_sync(Agent::FunctionId::Suspend);
+                    const auto suspended = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
+                    if (suspended && *suspended) {
+                        agent_restore_pending = true;
+                        agent_ok = true;
+                    } else if (!esp_brookesia::hal::AudioDevice::get_instance().is_encoder_started()) {
+                        agent_restore_pending = false;
+                        agent_ok = true;
+                        ESP_LOGI(TAG, "XiaoZhi encoder inactive (offline/stopped); recording mic directly");
+                    } else {
+                        agent_restore_pending = false;
+                        agent_ok = false;
+                        ESP_LOGW(TAG, "XiaoZhi encoder still active after Suspend; recording video-only");
+                    }
                 }
             }
-            heap_caps_free(jpg);
+            if (agent_ok) {
+                mic_opened = true;
+            } else {
+                voice_fe.close();
+            }
+        }
+    }
+
+    media_decoder::Mp4Recorder recorder;
+    bool write_ok = camera_owned && recorder.begin(partial_path, rec_w, rec_h, kRecFps, mic_opened,
+                                                   media_decoder::Mp4Recorder::VideoCodec::Mjpeg);
+    ESP_LOGI(TAG, "Recording setup: camera=%d mic=%d aac=%d", camera_owned, mic_opened, recorder.audio_enabled());
+    const int64_t t_start_us = esp_timer_get_time();
+    const std::time_t recorded_at = std::time(nullptr);
+    const bool subscribed = write_ok && camera_capture::start_record_frames(staging, rec_w, rec_h, square_fov);
+    write_ok = subscribed;
+
+    RecordMicContext mic_ctx{};
+    bool mic_worker_started = false;
+    if (write_ok && mic_opened && recorder.audio_enabled()) {
+        mic_ctx.recorder = &recorder;
+        mic_ctx.frontend = &voice_fe;
+        mic_ctx.start_us = t_start_us;
+        // esp_audio_codec requires ~40 KB stack for AAC encoder; place cleanly in PSRAM.
+        if (xTaskCreatePinnedToCoreWithCaps(record_mic_worker, "cam_mic", 40 * 1024, &mic_ctx,
+                                            7, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
+            mic_worker_started = true;
+        } else {
+            ESP_LOGW(TAG, "Could not start the recording microphone worker; continuing video-only");
+        }
+    }
+
+    int last_sec = -1;
+    uint32_t frames_received = 0;
+    int64_t convert_max_us = 0;
+    int64_t encode_max_us = 0;
+    int64_t mux_max_us = 0;
+    camera_capture::RecordingFrame frame;
+    while (write_ok && storage::sd_ready() && camera_capture::is_running() &&
+            !watch_intercom::foreground_call() && s_recording.load(std::memory_order_acquire)) {
+        if (camera_capture::wait_record_frame(frame_buf, frame) && s_recording.load(std::memory_order_acquire)) {
+            ++frames_received;
+            const uint32_t pts_ms = static_cast<uint32_t>(std::max<int64_t>(0, frame.captured_us - t_start_us) / 1000);
+            media_decoder::Mp4Recorder::FrameTimes times;
+            write_ok = recorder.write_rgb565_frame(reinterpret_cast<const uint16_t *>(frame_buf),
+                                                   frame_bytes, pts_ms, times, 72);
+            convert_max_us = std::max(convert_max_us, frame.convert_us);
+            encode_max_us = std::max(encode_max_us, times.encode_us);
+            mux_max_us = std::max(mux_max_us, times.mux_us);
         }
 
         const int elapsed_sec = static_cast<int>((esp_timer_get_time() - t_start_us) / 1000000LL);
         if (elapsed_sec != last_sec) {
             last_sec = elapsed_sec;
             char rec_status[48];
-            snprintf(rec_status, sizeof(rec_status), "REC %02d:%02d (%u帧)",
-                     elapsed_sec / 60, elapsed_sec % 60, (unsigned)frames_written);
+            snprintf(rec_status, sizeof(rec_status), "录像 %02d:%02d", elapsed_sec / 60, elapsed_sec % 60);
+            watch_alarm::AlarmManager::get_instance().update_activity(
+                "cam_rec", "正在录像", std::string(rec_status) + " · rec_" + std::to_string(idx) + ".mp4", -1, 0);
             Display::get_instance().send_display_task([self, generation, msg = std::string(rec_status)]() {
                 if (s_is_active && s_recording.load() && generation == s_preview_generation.load() && self) {
                     self->show_status(msg.c_str(), 0);
                 }
             });
         }
-        const int64_t spent_ms = (esp_timer_get_time() - t_frame_us) / 1000LL;
-        vTaskDelay(pdMS_TO_TICKS(spent_ms < 100 ? 100 - spent_ms : 5));
+    }
+
+    const auto capture_ms = std::max<int64_t>(1, (esp_timer_get_time() - t_start_us) / 1000);
+    if (subscribed) {
+        uint8_t *returned_staging = camera_capture::stop_record_frames();
+        if (returned_staging) staging = returned_staging;
+    }
+    if (camera_owned) camera_capture::release(camera_capture::Lease::Recording);
+    heap_caps_free(staging);
+
+    if (mic_worker_started) {
+        mic_ctx.stop.store(true, std::memory_order_release);
+        for (int i = 0; !mic_ctx.done.load(std::memory_order_acquire); ++i) {
+            if (i == 60) ESP_LOGW(TAG, "Waiting for recording microphone to release the codec");
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    if (mic_opened) {
+        voice_fe.close();
+        mic_opened = false;
     }
 
     heap_caps_free(frame_buf);
+    const uint32_t frames_written = recorder.frames_written();
+    const uint32_t audio_pkts = recorder.audio_packets_written();
     bool saved = false;
-    if (f != nullptr) {
-        const int closed = fclose(f);
-        if (write_ok && closed == 0 && frames_written > 0 && storage::sd_ready()) {
-            saved = rename(partial_path.c_str(), path) == 0;
+    size_t final_bytes = 0;
+    if (frames_written > 0 && storage::sd_ready() && recorder.finish()) {
+        auto capture_time = recorded_at;
+        if (!media_decoder::valid_media_time(capture_time)) {
+            const auto now = std::time(nullptr);
+            if (media_decoder::valid_media_time(now)) {
+                capture_time = now - (esp_timer_get_time() - t_start_us) / 1000000;
+            }
         }
-        if (!saved) {
-            remove(partial_path.c_str());
+        if (media_decoder::valid_media_time(capture_time)) {
+            const bool stamped = media_decoder::set_mp4_recording_time(partial_path.c_str(), capture_time);
+            const struct utimbuf times{capture_time, capture_time};
+            const bool file_time = utime(partial_path.c_str(), &times) == 0;
+            ESP_LOGI(TAG, "Recording date epoch=%lld header=%d file=%d",
+                     static_cast<long long>(capture_time), stamped, file_time);
+        }
+        struct stat st{};
+        if (storage::publish_new_file(partial_path, path, 0) == storage::PublishResult::Saved) {
+            saved = true;
+            Display::get_instance().refresh_storage_screens(true);
+            if (stat(path, &st) == 0 && st.st_size > 0) {
+                final_bytes = static_cast<size_t>(st.st_size);
+            }
+        }
+    } else {
+        recorder.abort();
+    }
+    for (int attempt = 0; agent_restore_pending && Agent::is_running() && attempt < 3; ++attempt) {
+        (void)Agent::call_function_sync(Agent::FunctionId::Resume);
+        const auto suspended = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
+        if (suspended && !*suspended) {
+            ESP_LOGI(TAG, "XiaoZhi resumed after recording");
+            break;
+        }
+        if (attempt == 2) {
+            ESP_LOGW(TAG, "XiaoZhi recorder did not resume after recording");
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(200));
         }
     }
-    char done_msg[48] = "录像保存失败";
+
+    watch_alarm::AlarmManager::get_instance().finish_activity("cam_rec");
+
+    char done_msg[64] = "录像保存失败";
     if (saved) {
-        snprintf(done_msg, sizeof(done_msg), "已存录像 rec_%04d (%u帧)", idx, (unsigned)frames_written);
+        const double mb = static_cast<double>(final_bytes) / (1024.0 * 1024.0);
+        snprintf(done_msg, sizeof(done_msg), "已存 rec_%04d.mp4 (%.1fMB)", idx, mb);
+        const double real_fps = static_cast<double>(frames_written) * 1000.0 / static_cast<double>(capture_ms);
+        ESP_LOGI(TAG, "Saved %s: %u/%u/%u video frames (%.1f fps), %u AAC packets, %u bytes, %lld ms, max us PPA=%lld JPEG=%lld MP4=%lld",
+                 path, (unsigned)frames_written, (unsigned)frames_received, (unsigned)frame.sequence, real_fps,
+                 (unsigned)audio_pkts, (unsigned)final_bytes, (long long)capture_ms,
+                 (long long)convert_max_us, (long long)encode_max_us, (long long)mux_max_us);
+        if (audio_pkts == 0) {
+            watch_alarm::AlarmManager::get_instance().push_notification("录像已保存", "这段录像没有录到声音", "相机");
+        }
+    } else {
+        ESP_LOGW(TAG, "Recording not saved: video=%u AAC=%u ready=%d", (unsigned)frames_written,
+                 (unsigned)audio_pkts, storage::sd_ready());
+        watch_alarm::AlarmManager::get_instance().push_notification(
+            "录像保存失败", "请检查麦克风与 SD 卡后重试", "相机");
     }
 
     s_recording.store(false, std::memory_order_release);
@@ -367,9 +509,13 @@ void stop_recording_if_active()
 
 void on_video_clicked(lv_event_t *event)
 {
+    if (!s_is_active || !Display::get_instance().is_click_allowed()) return;
     auto *self = static_cast<ScreenCamera *>(lv_event_get_user_data(event));
     if (s_recording.load(std::memory_order_acquire)) {
         stop_recording_if_active();
+        if (self != nullptr) {
+            self->show_status("正在保存录像...", 0);
+        }
         return;
     }
     if (s_record_worker_active.load(std::memory_order_acquire)) {
@@ -390,11 +536,12 @@ void on_video_clicked(lv_event_t *event)
     s_record_worker_active.store(true, std::memory_order_release);
     s_recording.store(true, std::memory_order_release);
     update_video_btn_ui(true);
+    // Pin to Core 1 (prio 9) with 48 KB PSRAM stack so OpenH264 SW encoder gets real-time slices.
     if (xTaskCreatePinnedToCoreWithCaps(
             [](void *arg) {
                 async_record_task(arg);
                 vTaskDeleteWithCaps(nullptr);
-            }, "cam_rec", 8192, self, 4, nullptr, 0,
+            }, "cam_rec", 48 * 1024, self, 9, nullptr, 1,
             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         s_recording.store(false, std::memory_order_release);
         s_record_worker_active.store(false, std::memory_order_release);
@@ -402,17 +549,6 @@ void on_video_clicked(lv_event_t *event)
         if (self != nullptr) {
             self->show_status("录像启动失败", 1500);
         }
-    }
-}
-
-void on_flip_clicked(lv_event_t *event)
-{
-    auto *self = static_cast<ScreenCamera *>(lv_event_get_user_data(event));
-    s_orientation = (s_orientation + 1) & 3;
-    camera_capture::set_orientation(s_orientation);
-    ESP_LOGI(TAG, "camera orientation -> %s", kOrientNames[s_orientation]);
-    if (self != nullptr) {
-        self->show_status(kOrientNames[s_orientation], 1500);
     }
 }
 
@@ -495,8 +631,7 @@ void ScreenCamera::build_ui()
     lv_obj_set_style_bg_opa(root_, LV_OPA_COVER, 0);
     lv_obj_remove_flag(root_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Match camera_capture::kFrameAlign / kFrameBytes so zero-copy swap_frame()
-       can exchange pointers safely with s_latest / s_staging. */
+    /* Keep the display buffer separate from the camera's DMA pool. */
     std::lock_guard lock(s_view_buffer_mutex);
     if (s_view_buffer == nullptr) {
         s_view_buffer = static_cast<uint16_t *>(heap_caps_aligned_alloc(
@@ -507,6 +642,7 @@ void ScreenCamera::build_ui()
         }
     }
     memset(s_view_buffer, 0, camera_capture::kFrameBytes);
+    esp_cache_msync(s_view_buffer, camera_capture::kFrameBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 
     s_frame_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
     s_frame_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
@@ -531,7 +667,7 @@ void ScreenCamera::build_ui()
         }
     }, LV_EVENT_PRESSED, nullptr);
     lv_obj_add_event_cb(image_, [](lv_event_t *event) {
-        if (!s_is_active || Display::get_instance().is_input_locked()) {
+        if (!s_is_active || !Display::get_instance().is_click_allowed()) {
             return;
         }
         /* Ignore drags/swipes (e.g. swipe right to exit Camera) so they never
@@ -570,35 +706,21 @@ void ScreenCamera::build_ui()
         lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
     };
 
-    lv_obj_t *share_btn = lv_button_create(root_);
-    style_round_btn(share_btn, kRotateSize, kShareX, kShareY);
-    lv_obj_add_event_cb(share_btn, on_share_clicked, LV_EVENT_CLICKED, this);
-    lv_obj_t *share_label = lv_label_create(share_btn);
-    lv_label_set_text(share_label, "共享");
-    lv_obj_set_style_text_font(share_label, &font_ui_14, 0);
-    lv_obj_set_style_text_color(share_label, lv_color_hex(C_TEXT), 0);
-    lv_obj_center(share_label);
-    s_share_btn = share_btn;
-    s_share_label = share_label;
-    update_share_btn_ui();
-
-    lv_obj_t *rotate_btn = lv_button_create(root_);
-    style_round_btn(rotate_btn, kRotateSize, kRotateX, kRotateY);
-    lv_obj_add_event_cb(rotate_btn, on_flip_clicked, LV_EVENT_CLICKED, this);
-    lv_obj_t *rotate_label = lv_label_create(rotate_btn);
-    lv_label_set_text(rotate_label, "翻转");
-    lv_obj_set_style_text_font(rotate_label, &font_ui_14, 0);
-    lv_obj_set_style_text_color(rotate_label, lv_color_hex(C_TEXT), 0);
-    lv_obj_center(rotate_label);
-
     lv_obj_t *album_btn = lv_button_create(root_);
     style_round_btn(album_btn, kSideBtnSize, kAlbumBtnX, kAlbumBtnY);
     lv_obj_add_event_cb(album_btn, [](lv_event_t *event) {
-        (void)event;
-        Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenAlbum));
+        auto &display = Display::get_instance();
+        if (!s_is_active || !display.is_click_allowed()) return;
+        if (s_recording.load(std::memory_order_acquire) || s_record_worker_active.load(std::memory_order_acquire)) {
+            display.trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenAlbum));
+        } else {
+            display.reveal_from(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), [&display] {
+                display.trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenAlbum));
+            }, 105);
+        }
     }, LV_EVENT_CLICKED, this);
     lv_obj_t *album_label = lv_label_create(album_btn);
-    lv_label_set_text(album_label, WI_PICTURES);
+    lv_label_set_text(album_label, WI_ALBUM);
     lv_obj_set_style_text_font(album_label, &font_icons, 0);
     lv_obj_set_style_text_color(album_label, lv_color_hex(C_TEXT), 0);
     lv_obj_center(album_label);
@@ -619,6 +741,7 @@ void ScreenCamera::build_ui()
 
     lv_obj_t *video_btn = lv_button_create(root_);
     style_round_btn(video_btn, kSideBtnSize, kVideoBtnX, kVideoBtnY);
+    lv_obj_set_ext_click_area(video_btn, 10);
     lv_obj_add_event_cb(video_btn, on_video_clicked, LV_EVENT_CLICKED, this);
     lv_obj_t *video_label = lv_label_create(video_btn);
     lv_label_set_text(video_label, "录像");
@@ -627,6 +750,7 @@ void ScreenCamera::build_ui()
     lv_obj_center(video_label);
     s_video_btn = video_btn;
     s_video_label = video_label;
+    capture_controls_ = {album_btn, shutter, video_btn};
 
     status_ = lv_label_create(root_);
     lv_label_set_text(status_, "");
@@ -643,9 +767,6 @@ void ScreenCamera::build_ui()
     lv_obj_align(status_, LV_ALIGN_TOP_MID, 0, kStatusOffsetY);
     lv_obj_add_flag(status_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(status_, LV_OBJ_FLAG_CLICKABLE);
-
-
-    camera_capture::set_orientation(s_orientation);
 }
 
 void ScreenCamera::destroy_ui()
@@ -684,7 +805,7 @@ void ScreenCamera::on_frame_timer(lv_timer_t *timer)
     {
         std::unique_lock lock(s_view_buffer_mutex, std::try_to_lock);
         if (lock.owns_lock()) {
-            swapped = camera_capture::swap_frame(&s_view_buffer, &y_begin, &y_end);
+            swapped = camera_capture::swap_preview_frame(s_view_buffer, &y_begin, &y_end);
         }
     }
     if (!swapped) {
@@ -696,6 +817,7 @@ void ScreenCamera::on_frame_timer(lv_timer_t *timer)
     }
 
     s_frame_dsc.data = reinterpret_cast<const uint8_t *>(s_view_buffer);
+    lv_image_cache_drop(&s_frame_dsc);
     s_last_capture_count = cap;
     s_no_signal_ticks = 0;
     s_frames_shown++;
@@ -745,17 +867,21 @@ bool ScreenCamera::on_enter(const std::string &from_state, const std::string &ac
     }
 
     const bool already_streaming = from_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Album) &&
+                                   camera_capture::has_lease(camera_capture::Lease::Preview) &&
                                    camera_capture::is_running();
+    if (from_state != BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Album)) {
+        ai_agents_camera_pause_audio();
+    }
     if (!already_streaming) {
         std::lock_guard lock(s_view_buffer_mutex);
         memset(s_view_buffer, 0, camera_capture::kFrameBytes);
+        esp_cache_msync(s_view_buffer, camera_capture::kFrameBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
     }
     s_frame_dsc.data = reinterpret_cast<const uint8_t *>(s_view_buffer);
     lv_image_set_src(image_, &s_frame_dsc);
     lv_obj_invalidate(image_);
 
     lv_screen_load(root_);
-    update_share_btn_ui();
 
     auto &display = Display::get_instance();
     BROOKESIA_CHECK_FALSE_RETURN(
@@ -769,7 +895,6 @@ bool ScreenCamera::on_enter(const std::string &from_state, const std::string &ac
     s_no_signal_ticks = 0;
     s_last_y_begin = -1;
     s_last_y_end = -1;
-    s_orientation = camera_capture::orientation();
     show_status(already_streaming ? nullptr : "正在打开摄像头...", 0);
 
     const auto generation = s_preview_generation.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -802,11 +927,15 @@ void ScreenCamera::show_captured_photo(const uint16_t *pixels)
     {
         std::lock_guard lock(s_view_buffer_mutex);
         memcpy(s_view_buffer, pixels, camera_capture::kFrameBytes);
+        esp_cache_msync(s_view_buffer, camera_capture::kFrameBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
     }
     lv_obj_invalidate(image_);
     show_status(nullptr, 0);
     auto &display = Display::get_instance();
-    display.send_camera_task(camera_capture::stop);
+    const auto generation = s_preview_generation.load();
+    display.send_camera_task([generation] {
+        if (generation == s_preview_generation.load()) camera_capture::stop();
+    });
     if (s_photo_review_timer) lv_timer_delete(s_photo_review_timer);
     s_photo_review_timer = lv_timer_create([](lv_timer_t *) {
         s_photo_review_timer = nullptr;
@@ -831,7 +960,7 @@ bool ScreenCamera::on_exit(const std::string &to_state, const std::string &actio
         lv_timer_delete(s_photo_review_timer);
         s_photo_review_timer = nullptr;
     }
-    s_preview_generation.fetch_add(1, std::memory_order_relaxed);
+    const auto generation = s_preview_generation.fetch_add(1, std::memory_order_relaxed) + 1;
     stop_recording_if_active();
     if (s_frame_timer != nullptr) {
         lv_timer_delete(s_frame_timer);
@@ -841,11 +970,14 @@ bool ScreenCamera::on_exit(const std::string &to_state, const std::string &actio
         lv_timer_delete(s_status_hide_timer);
         s_status_hide_timer = nullptr;
     }
-    /* Keep the DVP stream warm while browsing Album so returning Album -> Camera
-       is 0 ms instant with zero white-screen or I2C re-init delay. */
-    if (to_state != BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Album) &&
-            !Display::get_instance().send_camera_task(camera_capture::stop)) {
+    const bool to_album = to_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Album);
+    if (!Display::get_instance().send_camera_task([generation]() {
+            if (generation == s_preview_generation.load(std::memory_order_relaxed)) camera_capture::stop();
+        }, to_album ? 450 : 0)) {
         camera_capture::stop();
+    }
+    if (!to_album) {
+        ai_agents_camera_resume_audio();
     }
 
     if (init_screen_ != nullptr) {

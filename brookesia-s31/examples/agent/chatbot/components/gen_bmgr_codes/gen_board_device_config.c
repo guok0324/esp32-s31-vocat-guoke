@@ -146,7 +146,7 @@ const static dev_lcd_touch_config_t esp_bmgr_lcd_touch_cfg = {
                 .dc_bit_offset = 0,
                 .lcd_cmd_bits = 8,
                 .lcd_param_bits = 0,
-                .scl_speed_hz = 100000,
+                .scl_speed_hz = 400000,
                 .flags = {
                     .dc_low_on_data = false,
                     .disable_control_phase = true,
@@ -295,6 +295,8 @@ const static dev_camera_config_t esp_bmgr_camera_cfg = {
                 .pclk_io = 51,
                 .xclk_io = 52,
             },
+            // 20 MHz XCLK (exact PLL160M / 8, calibrated SC101IOT spec): paired with SC101IOT 15fps
+            // register table -> 37.5 MHz PCLK (15.0 FPS, 66.7 ms period) for zero DVP FIFO drops.
             .xclk_freq = 20000000,
         },
     },

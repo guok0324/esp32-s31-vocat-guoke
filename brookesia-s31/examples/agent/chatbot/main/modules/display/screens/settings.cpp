@@ -46,6 +46,7 @@ using BtSpeakerHelper = service::helper::BtSpeaker;
 
 extern lv_font_t font_ui_14;
 extern lv_font_t font_ui_20;
+extern const lv_font_t font_vocat_settings_medium;
 extern lv_font_t font_ui_28;
 extern lv_font_t font_icons;
 
@@ -58,8 +59,8 @@ constexpr uint32_t C_BG = watch_ui::C_BG;
 constexpr uint32_t C_CARD = watch_ui::C_SURFACE;
 constexpr uint32_t C_CARD_HI = watch_ui::C_SURFACE_HI;
 constexpr uint32_t C_BORDER = watch_ui::C_BORDER;
-constexpr uint32_t C_TEXT = watch_ui::C_TEXT;
-constexpr uint32_t C_DIM = watch_ui::C_SUB;
+constexpr uint32_t C_TEXT = 0xFFFFFF;
+constexpr uint32_t C_DIM = 0xB8C6D6;
 constexpr uint32_t C_SEP = watch_ui::C_BORDER;
 constexpr uint32_t C_BLUE = watch_ui::C_BLUE;
 constexpr uint32_t C_CYAN = watch_ui::C_CYAN;
@@ -69,11 +70,11 @@ constexpr uint32_t C_PURPLE = watch_ui::C_PURPLE;
 
 constexpr int SCR_W = 360;
 constexpr int SCR_H = 360;
-constexpr int COL_X = 57;
-constexpr int COL_W = 246;
-constexpr int ROW_H = 56;
-constexpr int CARD_R = 18;
-constexpr int ICON_D = 32;
+constexpr int COL_X = 48;
+constexpr int COL_W = 264;
+constexpr int ROW_H = 60;
+constexpr int CARD_R = 20;
+constexpr int ICON_D = 34;
 
 /* Segoe MDL2 Assets codepoints (font_icons) */
 #define ICON_WIFI      "\xEE\x9C\x81"
@@ -95,6 +96,19 @@ constexpr uint8_t BRIGHTNESS_MIN = 0;
 inline lv_color_t col(uint32_t hex)
 {
     return lv_color_hex(hex);
+}
+
+inline void set_label_if_changed(lv_obj_t *lbl, const char *txt)
+{
+    if (!lbl || !txt) return;
+    if (std::strcmp(lv_label_get_text(lbl), txt) != 0) {
+        lv_label_set_text(lbl, txt);
+    }
+}
+
+inline uint32_t icon_fg_for_tint(uint32_t tint)
+{
+    return (tint == C_ORANGE || tint == C_CYAN) ? 0x0A1018 : 0xFFFFFF;
 }
 
 void style_reset(lv_obj_t *obj)
@@ -191,6 +205,9 @@ ScreenSettings::~ScreenSettings()
 
 bool ScreenSettings::owns_drag_at(const lv_point_t &point) const
 {
+    if (current_page_ == Page::BtName) {
+        return true;
+    }
     auto *slider = current_page_ == Page::Sound ? slider_sound_ :
                    current_page_ == Page::Display ? slider_display_ : nullptr;
     return slider && lv_obj_hit_test(slider, &point);
@@ -205,19 +222,19 @@ bool ScreenSettings::on_enter(const std::string &from_state, const std::string &
     const Page start_page = pending_direct_page_;
     pending_direct_page_ = Page::Main;
     direct_return_mode_ = (start_page != Page::Main);
-    show_page(start_page);
+    show_page(start_page, false);
     /* Switch the source before the page is shown, same reason as ScreenLauncher::on_enter. */
     BROOKESIA_CHECK_FALSE_RETURN(
         Display::get_instance().set_active_source_role(Display::DrawSource::Lvgl), false,
         "Failed to activate LVGL display source"
     );
     lv_screen_load(root_);
-    watch_ui::slide_in_y(start_page == Page::Bluetooth ? page_bluetooth_ : page_main_, 16, 180);
 
     if (refresh_timer_ == nullptr) {
         refresh_timer_ = lv_timer_create([](lv_timer_t * timer) {
             auto *self = static_cast<ScreenSettings *>(lv_timer_get_user_data(timer));
-            if (self != nullptr) {
+            if (self != nullptr && !Display::get_instance().is_interaction_busy() &&
+                !(self->main_list_ && lv_obj_is_scrolling(self->main_list_))) {
                 self->refresh_cloud_and_about();
             }
         }, 1000, this);
@@ -235,6 +252,12 @@ bool ScreenSettings::on_enter(const std::string &from_state, const std::string &
 
     refresh_wifi_state();
     refresh_bluetooth_state();
+    if (start_page == Page::Cloud) {
+        if (!watch_cloud::CloudClient::get_instance().snapshot().connected) {
+            watch_cloud::CloudClient::get_instance().reconnect_now();
+        }
+        refresh_cloud_and_about();
+    }
     BROOKESIA_CHECK_FALSE_EXECUTE(enter_process_brightness(), {}, {
         BROOKESIA_LOGE("Failed to process brightness");
     });
@@ -255,6 +278,7 @@ bool ScreenSettings::on_exit(const std::string &to_state, const std::string &act
     BROOKESIA_LOGI("Exiting '%1%' to '%2%' with action '%3%'", get_name(), to_state, action);
 
     close_lan_pairing();
+    close_monitor_confirmation();
     if (refresh_timer_ != nullptr) {
         lv_timer_delete(refresh_timer_);
         refresh_timer_ = nullptr;
@@ -274,6 +298,16 @@ void ScreenSettings::request_direct_bluetooth_page()
     pending_direct_page_ = Page::Bluetooth;
 }
 
+void ScreenSettings::request_direct_cloud_page()
+{
+    pending_direct_page_ = Page::Cloud;
+}
+
+void ScreenSettings::request_direct_monitor_page()
+{
+    pending_direct_page_ = Page::Monitor;
+}
+
 void ScreenSettings::open_binding_or_update(bool binding, bool already_in_settings)
 {
     const Page page = binding ? Page::XiaoZhi : Page::Ota;
@@ -283,17 +317,27 @@ void ScreenSettings::open_binding_or_update(bool binding, bool already_in_settin
 
 bool ScreenSettings::is_subpage_open() const
 {
-    return lan_pair_open_.load() || (!direct_return_mode_ && current_page_ != Page::Main);
+    return lan_pair_open_.load() || (cloud_unbind_overlay_ != nullptr) || (monitor_confirmation_ != nullptr) ||
+           (current_page_ == Page::BtName) ||
+           (!direct_return_mode_ && current_page_ != Page::Main);
 }
 
 bool ScreenSettings::handle_back()
 {
+    if (monitor_confirmation_) {
+        close_monitor_confirmation();
+        return true;
+    }
     if (lan_pair_overlay_) {
         close_lan_pairing();
         return true;
     }
     if (cloud_unbind_overlay_) {
         close_unbind_confirmation();
+        return true;
+    }
+    if (current_page_ == Page::BtName) {
+        show_page(Page::Bluetooth);
         return true;
     }
     if (direct_return_mode_) {
@@ -312,6 +356,58 @@ void ScreenSettings::close_unbind_confirmation()
     if (!cloud_unbind_overlay_) return;
     lv_obj_delete(cloud_unbind_overlay_);
     cloud_unbind_overlay_ = nullptr;
+}
+
+void ScreenSettings::close_monitor_confirmation()
+{
+    if (!monitor_confirmation_) return;
+    lv_obj_delete(monitor_confirmation_);
+    monitor_confirmation_ = nullptr;
+}
+
+void ScreenSettings::show_monitor_confirmation()
+{
+    if (monitor_confirmation_) return;
+    const auto &theme = watch_ui::theme();
+    auto *overlay = monitor_confirmation_ = lv_obj_create(root_);
+    style_reset(overlay);
+    lv_obj_set_size(overlay, SCR_W, SCR_H);
+    lv_obj_center(overlay);
+    lv_obj_set_style_bg_color(overlay, col(theme.bg), 0);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+
+    auto *card = lv_obj_create(overlay);
+    watch_ui::style_card(card, theme.surface, 25, 0);
+    lv_obj_set_size(card, 252, 174);
+    lv_obj_center(card);
+    auto *title = lv_label_create(card);
+    lv_label_set_text(title, "允许远程监控？");
+    lv_obj_set_style_text_font(title, &font_ui_20, 0);
+    lv_obj_set_style_text_color(title, col(theme.text), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 21);
+    auto *detail = lv_label_create(card);
+    lv_label_set_text(detail, "绑定账号可远程查看画面\n每次开始时喵伴都会提示");
+    lv_obj_set_style_text_font(detail, &font_ui_14, 0);
+    lv_obj_set_style_text_color(detail, col(theme.text_sub), 0);
+    lv_obj_set_style_text_align(detail, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(detail, LV_ALIGN_TOP_MID, 0, 58);
+
+    auto *cancel = watch_ui::create_solid_pill(card, "取消", theme.surface_hi, theme.text, 94, 44);
+    lv_obj_align(cancel, LV_ALIGN_BOTTOM_MID, -53, -15);
+    lv_obj_add_event_cb(cancel, [](lv_event_t *e) {
+        static_cast<ScreenSettings *>(lv_event_get_user_data(e))->close_monitor_confirmation();
+    }, LV_EVENT_SHORT_CLICKED, this);
+    auto *allow = watch_ui::create_solid_pill(card, "允许", theme.accent, theme.accent_fg, 94, 44);
+    lv_obj_align(allow, LV_ALIGN_BOTTOM_MID, 53, -15);
+    lv_obj_add_event_cb(allow, [](lv_event_t *e) {
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(e));
+        self->close_monitor_confirmation();
+        watch_cloud::CloudClient::get_instance().set_monitoring_allowed(true);
+        self->refresh_cloud_and_about();
+    }, LV_EVENT_SHORT_CLICKED, this);
+    watch_ui::slide_in_y(card, 10, 130);
 }
 
 void ScreenSettings::show_unbind_confirmation(int32_t generation)
@@ -484,13 +580,13 @@ lv_obj_t *ScreenSettings::create_group_title(lv_obj_t *parent, const char *text)
 {
     auto *label = lv_label_create(parent);
     lv_label_set_text(label, text);
-    lv_obj_set_style_text_color(label, col(C_DIM), 0);
+    lv_obj_set_style_text_color(label, col(0x9CB0C4), 0);
     lv_obj_set_style_text_font(label, &font_ui_14, 0);
     lv_obj_set_width(label, COL_W);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_set_style_pad_left(label, 16, 0);
-    lv_obj_set_style_pad_top(label, 12, 0);
-    lv_obj_set_style_pad_bottom(label, 6, 0);
+    lv_obj_set_style_pad_left(label, 14, 0);
+    lv_obj_set_style_pad_top(label, 10, 0);
+    lv_obj_set_style_pad_bottom(label, 2, 0);
     return label;
 }
 
@@ -507,48 +603,53 @@ lv_obj_t *ScreenSettings::create_card(lv_obj_t *parent)
 }
 
 lv_obj_t *ScreenSettings::create_row(lv_obj_t *parent, const char *symbol, const char *text, uint32_t tint,
-                                     lv_event_cb_t cb, void *user_data, lv_obj_t **value_label)
+                                     lv_event_cb_t cb, void *user_data, lv_obj_t **value_label, const lv_font_t *title_font)
 {
+    const auto &t = watch_ui::theme();
     lv_obj_t *row = lv_obj_create(parent);
-    watch_ui::apply_theme_card(row, false, 16);
+    watch_ui::apply_theme_card(row, false, CARD_R);
     watch_ui::apply_theme_press(row);
     lv_obj_set_size(row, COL_W, ROW_H);
     lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(row, LV_OBJ_FLAG_SCROLL_CHAIN);
     if (cb) {
         lv_obj_add_event_cb(row, cb, LV_EVENT_SHORT_CLICKED, user_data);
     }
     themed_rows_.push_back(row);
 
-    /* Solid vibrant circular icon badge matching launcher capsules */
+    /* Solid LV_OPA_COVER icon disc (zero software alpha blend during scroll, 60 FPS safe) */
     auto *badge = lv_obj_create(row);
     style_reset(badge);
-    lv_obj_set_size(badge, 30, 30);
+    lv_obj_set_size(badge, ICON_D, ICON_D);
     lv_obj_set_style_radius(badge, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(badge, col(tint), 0);
-    lv_obj_set_style_bg_opa(badge, LV_OPA_20, 0);
-    lv_obj_align(badge, LV_ALIGN_LEFT_MID, 10, 0);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+    lv_obj_align(badge, LV_ALIGN_LEFT_MID, 12, 0);
     lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);
 
     auto *icon = lv_label_create(badge);
     lv_label_set_text(icon, symbol);
-    lv_obj_set_style_text_color(icon, col(tint), 0);
+    lv_obj_set_style_text_color(icon, col(icon_fg_for_tint(tint)), 0);
     lv_obj_set_style_text_font(icon, &font_icons, 0);
     lv_obj_center(icon);
 
     auto *label = lv_label_create(row);
     lv_label_set_text(label, text);
-    lv_obj_set_style_text_color(label, col(C_TEXT), 0);
-    lv_obj_set_style_text_font(label, &font_ui_14, 0);
-    lv_obj_align(label, LV_ALIGN_LEFT_MID, 49, 0);
+    lv_obj_set_style_text_color(label, col(t.text), 0);
+    lv_obj_set_style_text_font(label, title_font ? title_font : &font_vocat_settings_medium, 0);
+    lv_obj_set_width(label, value_label ? 128 : 178);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+    lv_obj_align(label, LV_ALIGN_LEFT_MID, 56, 0);
+    themed_row_titles_.push_back(label);
 
     auto *value = lv_label_create(row);
     lv_label_set_text(value, "");
-    lv_obj_set_width(value, 76);
-    lv_label_set_long_mode(value, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(value, 82);
+    lv_label_set_long_mode(value, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(value, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_style_text_color(value, col(C_DIM), 0);
+    lv_obj_set_style_text_color(value, col(0xC8D6E5), 0);
     lv_obj_set_style_text_font(value, &font_ui_14, 0);
-    lv_obj_align(value, LV_ALIGN_RIGHT_MID, -28, 0);
+    lv_obj_align(value, LV_ALIGN_RIGHT_MID, cb ? -26 : -12, 0);
     if (value_label) {
         *value_label = value;
     }
@@ -556,7 +657,7 @@ lv_obj_t *ScreenSettings::create_row(lv_obj_t *parent, const char *symbol, const
     if (cb) {
         auto *chev = lv_label_create(row);
         lv_label_set_text(chev, ICON_CHEV_R);
-        lv_obj_set_style_text_color(chev, col(C_DIM), 0);
+        lv_obj_set_style_text_color(chev, col(0x8FA3B8), 0);
         lv_obj_set_style_text_font(chev, &font_icons, 0);
         lv_obj_align(chev, LV_ALIGN_RIGHT_MID, -10, 0);
     }
@@ -683,14 +784,14 @@ void ScreenSettings::build_ui()
     lv_obj_set_style_text_font(title, &font_ui_20, 0);
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 34);
 
-    auto *list = lv_obj_create(page_main_);
+    auto *list = main_list_ = lv_obj_create(page_main_);
     style_reset(list);
-    lv_obj_set_size(list, SCR_W, 256);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 66);
+    lv_obj_set_size(list, SCR_W, 258);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 64);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_gap(list, 0, 0);
-    lv_obj_set_style_pad_bottom(list, 40, 0);
+    lv_obj_set_style_pad_row(list, 8, 0);
+    lv_obj_set_style_pad_bottom(list, 48, 0);
     lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
@@ -701,10 +802,9 @@ void ScreenSettings::build_ui()
         Display::get_instance().notify_scroll_activity();
     }, LV_EVENT_SCROLL_END, nullptr);
 
+    /* Flat direct children inside main_list_ (matching wifi_list.cpp for 60 FPS scrolling) */
     create_group_title(list, "连接");
-    auto *card = create_card(list);
-    lv_obj_set_style_pad_left(card, 0, 0);
-    create_row(card, ICON_WIFI, "Wi-Fi", C_BLUE, [](lv_event_t *event) {
+    create_row(list, ICON_WIFI, "Wi-Fi", C_BLUE, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) {
             return;
         }
@@ -714,11 +814,10 @@ void ScreenSettings::build_ui()
             Display::get_instance().trigger_ui_action("OpenWifiList");
         }
     }, this, &label_wifi_value_);
-    create_row(card, ICON_WIFI, "二维码配网", C_BLUE, [](lv_event_t *) {
+    create_row(list, ICON_WIFI, "二维码配网", C_BLUE, [](lv_event_t *) {
         if (Display::get_instance().is_click_allowed()) WifiProvisioning::get_instance().show_qr_setup();
     }, this, nullptr);
-    create_separator(card);
-    create_row(card, ICON_BT, "蓝牙", C_CYAN, [](lv_event_t *event) {
+    create_row(list, ICON_BT, "蓝牙", C_CYAN, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) {
             return;
         }
@@ -728,13 +827,12 @@ void ScreenSettings::build_ui()
             self->show_page(Page::Bluetooth);
         }
     }, this, &label_bt_value_);
-    create_row(card, ICON_WIFI, "局域网管理", C_BLUE, [](lv_event_t *e) {
+    create_row(list, ICON_WIFI, "局域网管理", C_BLUE, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         static_cast<ScreenSettings *>(lv_event_get_user_data(e))->show_lan_pairing();
     }, this, nullptr);
     create_group_title(list, "账号与服务");
-    card = create_card(list);
-    create_row(card, ICON_WIFI, "云端绑定", C_BLUE, [](lv_event_t *event) {
+    create_row(list, WI_CLOUD, "云端绑定", C_BLUE, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) {
             return;
         }
@@ -743,24 +841,20 @@ void ScreenSettings::build_ui()
             self->show_page(Page::Cloud);
         }
     }, this, &label_cloud_value_);
-    create_row(card, ICON_INFO, "小智绑定", C_BLUE, [](lv_event_t *event) {
+    create_row(list, WI_CHAT, "小智绑定", C_BLUE, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) return;
         static_cast<ScreenSettings *>(lv_event_get_user_data(event))->show_page(Page::XiaoZhi);
     }, this, &label_xiaozhi_value_);
-    create_separator(card);
-    create_row(card, ICON_WIFI, "监控全屏提示", C_BLUE, [](lv_event_t *event) {
+    create_row(list, WI_VIDEO, "远程监控", C_BLUE, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) return;
-        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
-        watch_config::update_and_save([](watch_config::Config &cfg) { cfg.monitor_auto_open = !cfg.monitor_auto_open; });
-        self->refresh_cloud_and_about();
-    }, this, &label_monitor_value_);
+        static_cast<ScreenSettings *>(lv_event_get_user_data(event))->show_page(Page::Monitor);
+    }, this, nullptr, &font_ui_20);
     create_group_title(list, "外观与声音");
-    card = create_card(list);
-    create_row(card, ICON_DISPLAY, "主题风格", C_BLUE, [](lv_event_t *event) {
+    create_row(list, WI_ALBUM, "主题风格", C_BLUE, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) return;
         static_cast<ScreenSettings *>(lv_event_get_user_data(event))->show_page(Page::Theme);
     }, this, &label_theme_value_);
-    create_row(card, ICON_SOUND, "声音", C_GREEN, [](lv_event_t *event) {
+    create_row(list, ICON_SOUND, "声音", C_GREEN, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) {
             return;
         }
@@ -769,8 +863,17 @@ void ScreenSettings::build_ui()
             self->show_page(Page::Sound);
         }
     }, this, &label_sound_value_);
-    create_separator(card);
-    create_row(card, ICON_DISPLAY, "显示", C_ORANGE, [](lv_event_t *event) {
+    create_row(list, WI_MUSIC, "默认音乐播放器", C_GREEN, [](lv_event_t *event) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
+        watch_config::update_and_save([](watch_config::Config &cfg) {
+            using App = watch_config::MusicApp;
+            cfg.default_music_app = cfg.default_music_app == App::Unset ? App::Music :
+                                    cfg.default_music_app == App::Music ? App::Netease : App::Unset;
+        });
+        self->refresh_cloud_and_about();
+    }, this, &label_music_app_value_);
+    create_row(list, ICON_DISPLAY, "显示", C_ORANGE, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) {
             return;
         }
@@ -779,20 +882,24 @@ void ScreenSettings::build_ui()
             self->show_page(Page::Display);
         }
     }, this, &label_display_value_);
+    create_row(list, WI_TIMER, "电量外环", C_GREEN, [](lv_event_t *event) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
+        watch_config::update_and_save([](watch_config::Config &cfg) { cfg.cc_batt_ring = !cfg.cc_batt_ring; });
+        self->refresh_cloud_and_about();
+    }, this, &label_cc_ring_value_);
 
     create_group_title(list, "系统");
-    card = create_card(list);
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
-    create_row(card, ICON_INFO, "头顶触摸校准", C_CYAN, [](lv_event_t *event) {
+    create_row(list, WI_PEN, "触摸校准", C_CYAN, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) return;
         extern void vocat_shell_request_calibration();
         vocat_shell_request_calibration();
         auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
-        lv_label_set_text(self->label_shell_calibration_, "请松手");
+        set_label_if_changed(self->label_shell_calibration_, "请松手");
     }, this, &label_shell_calibration_);
-    create_separator(card);
 #endif
-    create_row(card, ICON_DISPLAY, "系统更新", C_GREEN, [](lv_event_t *event) {
+    create_row(list, WI_REFRESH, "系统更新", C_GREEN, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) {
             return;
         }
@@ -801,8 +908,7 @@ void ScreenSettings::build_ui()
             self->show_page(Page::Ota);
         }
     }, this, &label_ota_value_);
-    create_separator(card);
-    create_row(card, ICON_INFO, "关于本机", C_PURPLE, [](lv_event_t *event) {
+    create_row(list, ICON_INFO, "关于本机", C_PURPLE, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) {
             return;
         }
@@ -811,8 +917,7 @@ void ScreenSettings::build_ui()
             self->show_page(Page::About);
         }
     }, this, nullptr);
-    create_separator(card);
-    create_row(card, ICON_POWER, "重启设备", C_ORANGE, [](lv_event_t *event) {
+    create_row(list, ICON_POWER, "重启设备", C_ORANGE, [](lv_event_t *event) {
         if (!Display::get_instance().is_click_allowed()) {
             return;
         }
@@ -973,6 +1078,9 @@ void ScreenSettings::build_ui()
             auto ok = on ? BtSpeakerHelper::call_function_async(BtSpeakerHelper::FunctionId::Start)
                          : BtSpeakerHelper::call_function_async(BtSpeakerHelper::FunctionId::Stop);
             BROOKESIA_LOGI("BtSpeaker %1%: %2%", on ? "start" : "stop", ok);
+            Display::get_instance().post_backend_task([on]() {
+                watch_config::update_and_save([on](watch_config::Config &c) { c.bt_enabled = on; });
+            });
             self->refresh_bluetooth_state();
             return;
         }
@@ -982,6 +1090,9 @@ void ScreenSettings::build_ui()
         auto result = on ? BtHelper::call_function_async(BtHelper::FunctionId::Start)
                       : BtHelper::call_function_async(BtHelper::FunctionId::Stop);
         BROOKESIA_LOGI("Bluetooth %1%: %2%", on ? "started" : "stopped", result);
+        Display::get_instance().post_backend_task([on]() {
+            watch_config::update_and_save([on](watch_config::Config &c) { c.bt_enabled = on; });
+        });
         self->refresh_bluetooth_state();
     }, LV_EVENT_VALUE_CHANGED, this);
 
@@ -991,10 +1102,13 @@ void ScreenSettings::build_ui()
         lv_obj_send_event(sw, LV_EVENT_VALUE_CHANGED, nullptr);
     }, LV_EVENT_SHORT_CLICKED, sw_bluetooth_);
     create_separator(bt_card);
-    auto *name_row = create_row(bt_card, ICON_INFO, "设备名称", C_PURPLE, nullptr, nullptr, &label_bt_name_);
-    lv_obj_set_width(label_bt_name_, 104);
-    lv_obj_align(label_bt_name_, LV_ALIGN_RIGHT_MID, -8, 0);
-    lv_obj_remove_flag(name_row, LV_OBJ_FLAG_CLICKABLE);
+    create_row(bt_card, WI_PEN, "蓝牙名称", C_PURPLE, [](lv_event_t *e) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        if (auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(e))) {
+            self->open_bt_name_editor();
+        }
+    }, this, &label_bt_name_);
+    lv_obj_set_width(label_bt_name_, 94);
 
     label_bt_detail_ = lv_label_create(page_bluetooth_);
     lv_obj_set_width(label_bt_detail_, COL_W);
@@ -1003,7 +1117,97 @@ void ScreenSettings::build_ui()
     lv_obj_set_style_text_font(label_bt_detail_, &font_ui_14, 0);
     lv_obj_set_style_text_align(label_bt_detail_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(label_bt_detail_, "");
-    lv_obj_align(label_bt_detail_, LV_ALIGN_TOP_MID, 0, 226);
+    lv_obj_align(label_bt_detail_, LV_ALIGN_TOP_MID, 0, 232);
+
+    /* ---------------- bluetooth rename page (shared alphabetical RoundKeyboard) ---------------- */
+    page_bt_name_ = create_page(root_);
+    lv_obj_remove_flag(page_bt_name_, LV_OBJ_FLAG_SCROLLABLE);
+    {
+        const auto &t = watch_ui::theme();
+        bt_name_title_lbl_ = lv_label_create(page_bt_name_);
+        lv_obj_set_style_text_font(bt_name_title_lbl_, &font_ui_14, 0);
+        lv_obj_set_style_text_color(bt_name_title_lbl_, col(C_DIM), 0);
+        lv_obj_set_width(bt_name_title_lbl_, 170);
+        lv_label_set_long_mode(bt_name_title_lbl_, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(bt_name_title_lbl_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(bt_name_title_lbl_, LV_ALIGN_TOP_MID, 0, 18);
+        lv_label_set_text(bt_name_title_lbl_, "修改蓝牙名称");
+
+        lv_obj_t *back = lv_button_create(page_bt_name_);
+        lv_obj_set_pos(back, 76, 44);
+        lv_obj_set_size(back, 34, 30);
+        lv_obj_set_style_radius(back, 15, 0);
+        lv_obj_set_style_bg_color(back, col(t.surface), 0);
+        lv_obj_set_style_bg_color(back, col(t.surface_press), LV_STATE_PRESSED);
+        lv_obj_set_style_shadow_width(back, 0, 0);
+        lv_obj_set_style_pad_all(back, 0, 0);
+        lv_obj_remove_flag(back, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(back, [](lv_event_t *e) {
+            if (!Display::get_instance().is_click_allowed()) return;
+            if (auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(e))) {
+                self->show_page(Page::Bluetooth);
+            }
+        }, LV_EVENT_CLICKED, this);
+        lv_obj_t *back_lbl = lv_label_create(back);
+        lv_label_set_text(back_lbl, ICON_CHEV_L);
+        lv_obj_set_style_text_font(back_lbl, &font_icons, 0);
+        lv_obj_set_style_text_color(back_lbl, col(C_TEXT), 0);
+        lv_obj_center(back_lbl);
+
+        lv_obj_t *hint_pill = lv_obj_create(page_bt_name_);
+        style_reset(hint_pill);
+        lv_obj_set_pos(hint_pill, 116, 44);
+        lv_obj_set_size(hint_pill, 168, 30);
+        lv_obj_set_style_radius(hint_pill, 15, 0);
+        lv_obj_set_style_bg_color(hint_pill, col(t.surface), 0);
+        lv_obj_set_style_bg_opa(hint_pill, LV_OPA_COVER, 0);
+        lv_obj_t *hint_lbl = lv_label_create(hint_pill);
+        lv_obj_set_style_text_font(hint_lbl, &font_ui_14, 0);
+        lv_obj_set_style_text_color(hint_lbl, col(C_DIM), 0);
+        lv_label_set_text(hint_lbl, "仅支持英文/数字/符号");
+        lv_obj_center(hint_lbl);
+
+        lv_obj_t *box = lv_obj_create(page_bt_name_);
+        style_reset(box);
+        lv_obj_set_pos(box, 56, 78);
+        lv_obj_set_size(box, 248, 34);
+        lv_obj_set_style_radius(box, 14, 0);
+        lv_obj_set_style_bg_color(box, col(t.surface), 0);
+        lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(box, 2, 0);
+        lv_obj_set_style_border_color(box, col(t.accent), 0);
+        lv_obj_set_style_pad_hor(box, 12, 0);
+
+        bt_name_field_lbl_ = lv_label_create(box);
+        lv_obj_set_style_text_font(bt_name_field_lbl_, &font_ui_20, 0);
+        lv_obj_set_style_text_color(bt_name_field_lbl_, col(C_TEXT), 0);
+        lv_obj_set_width(bt_name_field_lbl_, 180);
+        lv_label_set_long_mode(bt_name_field_lbl_, LV_LABEL_LONG_SCROLL_CIRCULAR);
+        lv_obj_align(bt_name_field_lbl_, LV_ALIGN_LEFT_MID, 0, 0);
+
+        bt_name_count_lbl_ = lv_label_create(box);
+        lv_obj_set_style_text_font(bt_name_count_lbl_, &font_ui_14, 0);
+        lv_obj_set_style_text_color(bt_name_count_lbl_, col(C_DIM), 0);
+        lv_obj_align(bt_name_count_lbl_, LV_ALIGN_RIGHT_MID, 0, 0);
+
+        bt_name_kb_.create(page_bt_name_, 116, "保存", {
+            .on_char = [this](char c) {
+                if (bt_name_saving_) return;
+                const unsigned char uc = static_cast<unsigned char>(c);
+                if (uc >= 0x20 && uc <= 0x7E && bt_name_draft_.size() < 31) {
+                    bt_name_draft_.push_back(c);
+                    refresh_bt_name_input();
+                }
+            },
+            .on_backspace = [this]() {
+                if (bt_name_saving_ || bt_name_draft_.empty()) return;
+                bt_name_draft_.pop_back();
+                refresh_bt_name_input();
+            },
+            .on_confirm = [this]() { save_bt_name(); },
+            .on_mode_changed = {},
+        });
+    }
 
     /* ---------------- sound page ---------------- */
     page_sound_ = create_page(root_);
@@ -1080,6 +1284,28 @@ void ScreenSettings::build_ui()
     }, LV_EVENT_CLICKED, this);
 
     /* ---------------- cloud bind page (SOLID filled Hero ID card — zero hollow border!) ---------------- */
+    page_monitor_ = create_page(root_);
+    create_sub_header(page_monitor_, "远程监控");
+    auto *monitor_permission = create_row(page_monitor_, WI_VIDEO, "允许远程监控", C_BLUE, [](lv_event_t *event) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
+        auto &client = watch_cloud::CloudClient::get_instance();
+        if (!client.monitoring_allowed()) {
+            self->show_monitor_confirmation();
+            return;
+        }
+        client.set_monitoring_allowed(false);
+        self->refresh_cloud_and_about();
+    }, this, &label_monitor_permission_, &font_ui_20);
+    lv_obj_align(monitor_permission, LV_ALIGN_TOP_MID, 0, 108);
+    auto *monitor_page = create_row(page_monitor_, WI_ALBUM, "监控时全屏", C_BLUE, [](lv_event_t *event) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto *self = static_cast<ScreenSettings *>(lv_event_get_user_data(event));
+        watch_config::update_and_save([](watch_config::Config &cfg) { cfg.monitor_auto_open = !cfg.monitor_auto_open; });
+        self->refresh_cloud_and_about();
+    }, this, &label_monitor_value_, &font_ui_20);
+    lv_obj_align(monitor_page, LV_ALIGN_TOP_MID, 0, 179);
+
     page_cloud_ = create_page(root_);
     lv_obj_remove_flag(page_cloud_, LV_OBJ_FLAG_SCROLLABLE);
     create_sub_header(page_cloud_, "云端绑定");
@@ -1379,6 +1605,10 @@ void ScreenSettings::apply_theme_styles()
             lv_obj_set_style_border_width(row, 0, 0);
         }
     }
+    for (auto *lbl : themed_row_titles_) {
+        if (lbl) lv_obj_set_style_text_color(lbl, col(t.text), 0);
+    }
+    bt_name_kb_.restyle();
     if (slider_sound_) {
         lv_obj_set_style_bg_color(slider_sound_, col(t.track), LV_PART_MAIN);
         lv_obj_set_style_bg_color(slider_sound_, col(t.accent), LV_PART_INDICATOR);
@@ -1445,14 +1675,19 @@ void ScreenSettings::destroy_ui()
 {
     close_lan_pairing();
     close_unbind_confirmation();
+    close_monitor_confirmation();
+    bt_name_kb_.destroy();
     orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
     }
-    page_main_ = page_theme_ = page_cloud_ = page_wifi_ = page_bluetooth_ = page_sound_ = page_display_ = page_ota_ = page_about_ = nullptr;
+    page_main_ = page_theme_ = page_cloud_ = page_wifi_ = page_bluetooth_ = page_bt_name_ = page_sound_ = page_display_ = page_ota_ = page_about_ = nullptr;
+    main_list_ = bt_name_title_lbl_ = bt_name_field_lbl_ = bt_name_count_lbl_ = nullptr;
     label_monitor_value_ = nullptr;
-    label_theme_value_ = label_cloud_value_ = label_wifi_value_ = label_bt_value_ = label_sound_value_ = label_display_value_ = label_ota_value_ = nullptr;
+    label_monitor_permission_ = nullptr;
+    page_monitor_ = nullptr;
+    label_theme_value_ = label_cloud_value_ = label_wifi_value_ = label_bt_value_ = label_sound_value_ = label_display_value_ = label_cc_ring_value_ = label_ota_value_ = nullptr;
     cloud_id_card_ = label_cloud_cid_cap_ = label_cloud_cid_val_ = label_cloud_status_ = btn_cloud_action_ = label_cloud_btn_ = nullptr;
     ota_hero_card_ = label_ota_badge_ = label_ota_ver_ = label_ota_meta_ = nullptr;
     ota_notes_card_ = label_ota_notes_cap_ = label_ota_notes_ = nullptr;
@@ -1464,16 +1699,18 @@ void ScreenSettings::destroy_ui()
     }
     themed_pages_.clear();
     themed_rows_.clear();
+    themed_row_titles_.clear();
     label_sound_sub_value_ = label_display_sub_value_ = nullptr;
     label_wifi_detail_ = label_bt_detail_ = label_bt_name_ = label_about_detail_ = nullptr;
     btn_sound_minus_ = btn_sound_plus_ = btn_display_minus_ = btn_display_plus_ = nullptr;
     sw_bluetooth_ = slider_sound_ = slider_display_ = nullptr;
 }
 
-void ScreenSettings::show_page(Page page)
+void ScreenSettings::show_page(Page page, bool animate)
 {
     if (page != Page::Main) close_lan_pairing();
     if (page != Page::Cloud) close_unbind_confirmation();
+    if (page != Page::Monitor) close_monitor_confirmation();
     const Page prev_page = current_page_;
     current_page_ = page;
 
@@ -1484,9 +1721,11 @@ void ScreenSettings::show_page(Page page)
         {Page::Main, &page_main_},
         {Page::Theme, &page_theme_},
         {Page::Cloud, &page_cloud_},
+        {Page::Monitor, &page_monitor_},
         {Page::XiaoZhi, &page_xiaozhi_},
         {Page::Wifi, &page_wifi_},
         {Page::Bluetooth, &page_bluetooth_},
+        {Page::BtName, &page_bt_name_},
         {Page::Sound, &page_sound_},
         {Page::Display, &page_display_},
         {Page::Ota, &page_ota_},
@@ -1499,10 +1738,16 @@ void ScreenSettings::show_page(Page page)
         if (entry.page == page) {
             lv_obj_remove_flag(*entry.object, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(*entry.object);
-            if (prev_page != page) {
-                watch_ui::slide_in_x(*entry.object, (page == Page::Main) ? -24 : 24, 150);
+            lv_anim_delete(*entry.object, nullptr);
+            if (animate && prev_page != page) {
+                const bool going_back = (page == Page::Main) || (prev_page == Page::BtName && page == Page::Bluetooth);
+                watch_ui::slide_in_panel_x(*entry.object, going_back ? -20 : 20, 115);
+            } else {
+                lv_obj_set_x(*entry.object, 0);
             }
         } else {
+            lv_anim_delete(*entry.object, nullptr);
+            lv_obj_set_x(*entry.object, 0);
             lv_obj_add_flag(*entry.object, LV_OBJ_FLAG_HIDDEN);
         }
     }
@@ -1511,10 +1756,14 @@ void ScreenSettings::show_page(Page page)
         if (page == Page::Ota) lv_obj_move_foreground(orbital_ring_.arc);
     }
 
-    refresh_value_labels();
-    if (page == Page::Theme) {
+    if (page == Page::Main) {
+        refresh_value_labels();
+        refresh_cloud_and_about();
+    } else if (page == Page::Theme) {
         refresh_theme_cards();
-    } else if (page == Page::Cloud || page == Page::XiaoZhi || page == Page::Ota || page == Page::About) {
+    } else if (page == Page::Sound || page == Page::Display) {
+        refresh_value_labels();
+    } else if (page == Page::Cloud || page == Page::Monitor || page == Page::XiaoZhi || page == Page::Ota || page == Page::About) {
         if (page == Page::XiaoZhi) {
             watch_cloud::CloudClient::get_instance().refresh_xiaozhi_binding(true);
         }
@@ -1528,8 +1777,109 @@ void ScreenSettings::show_page(Page page)
     } else if (page == Page::Wifi) {
         refresh_wifi_state();
     } else if (page == Page::Bluetooth) {
+        refresh_value_labels();
         refresh_bluetooth_state();
+    } else if (page == Page::BtName) {
+        refresh_bt_name_input();
     }
+}
+
+void ScreenSettings::open_bt_name_editor()
+{
+    bt_name_saving_ = false;
+    bt_name_draft_ = bt_name_.empty() ? watch_config::get().bt_name : bt_name_;
+    bt_name_kb_.set_mode(watch_ui::RoundKeyboard::Mode::Lower, true);
+    if (bt_name_title_lbl_) {
+        set_label_if_changed(bt_name_title_lbl_, "修改蓝牙名称");
+        lv_obj_set_style_text_color(bt_name_title_lbl_, col(C_DIM), 0);
+    }
+    show_page(Page::BtName);
+}
+
+void ScreenSettings::refresh_bt_name_input()
+{
+    if (bt_name_field_lbl_) {
+        if (bt_name_draft_.empty()) {
+            set_label_if_changed(bt_name_field_lbl_, "输入名称");
+            lv_obj_set_style_text_color(bt_name_field_lbl_, col(C_DIM), 0);
+        } else {
+            set_label_if_changed(bt_name_field_lbl_, bt_name_draft_.c_str());
+            lv_obj_set_style_text_color(bt_name_field_lbl_, col(C_TEXT), 0);
+        }
+    }
+    if (bt_name_count_lbl_) {
+        char cbuf[16];
+        std::snprintf(cbuf, sizeof(cbuf), "%u/31", static_cast<unsigned>(bt_name_draft_.size()));
+        set_label_if_changed(bt_name_count_lbl_, cbuf);
+    }
+}
+
+void ScreenSettings::save_bt_name()
+{
+    if (bt_name_saving_) return;
+    std::string trimmed;
+    for (unsigned char ch : bt_name_draft_) {
+        if (ch >= 0x20 && ch <= 0x7E) trimmed.push_back(static_cast<char>(ch));
+    }
+    while (!trimmed.empty() && trimmed.front() == ' ') trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
+    if (trimmed.empty()) {
+        if (bt_name_title_lbl_) {
+            set_label_if_changed(bt_name_title_lbl_, "名称不能为空");
+            lv_obj_set_style_text_color(bt_name_title_lbl_, col(watch_ui::theme().warn), 0);
+        }
+        return;
+    }
+    if (trimmed.size() > 31) trimmed.resize(31);
+    bt_name_saving_ = true;
+    if (bt_name_title_lbl_) {
+        set_label_if_changed(bt_name_title_lbl_, "正在保存...");
+        lv_obj_set_style_text_color(bt_name_title_lbl_, col(watch_ui::theme().accent), 0);
+    }
+
+    Display::get_instance().post_backend_task([this, new_name = std::move(trimmed)]() {
+        watch_config::update_and_save([&new_name](watch_config::Config &c) { c.bt_name = new_name; });
+        const auto saved_cfg = watch_config::get();
+
+        if (BtSpeakerHelper::is_available()) {
+            bool was_running = false;
+            if (auto st_res = BtSpeakerHelper::call_function_sync<boost::json::object>(BtSpeakerHelper::FunctionId::GetState)) {
+                BtSpeakerHelper::State st{};
+                if (BROOKESIA_DESCRIBE_FROM_JSON(st_res.value(), st)) {
+                    was_running = st.is_started ||
+                                  st.general_state == BtSpeakerHelper::GeneralState::Started ||
+                                  st.general_state == BtSpeakerHelper::GeneralState::Starting;
+                }
+            }
+            if (was_running) {
+                (void)BtSpeakerHelper::call_function_sync(BtSpeakerHelper::FunctionId::Stop);
+            }
+            BtSpeakerHelper::Config bcfg{
+                .device = {
+                    .device_name = saved_cfg.bt_name,
+                    .discoverable = true,
+                    .connectable = true,
+                },
+                .stop_local_playback_on_connect = true,
+            };
+            auto cfg_json = BROOKESIA_DESCRIBE_TO_JSON(bcfg);
+            if (cfg_json.is_object()) {
+                (void)BtSpeakerHelper::call_function_sync(BtSpeakerHelper::FunctionId::SetConfig, cfg_json.as_object());
+            }
+            if (was_running || saved_cfg.bt_enabled) {
+                (void)BtSpeakerHelper::call_function_sync(BtSpeakerHelper::FunctionId::Start);
+            }
+        }
+
+        Display::get_instance().send_display_task([this, final_name = saved_cfg.bt_name]() {
+            bt_name_saving_ = false;
+            bt_name_ = final_name;
+            refresh_value_labels();
+            if (current_page_ == Page::BtName) {
+                show_page(Page::Bluetooth);
+            }
+        });
+    });
 }
 
 void ScreenSettings::refresh_cloud_and_about()
@@ -1537,7 +1887,7 @@ void ScreenSettings::refresh_cloud_and_about()
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
     if (label_shell_calibration_) {
         extern bool vocat_shell_calibrating();
-        lv_label_set_text(label_shell_calibration_, vocat_shell_calibrating() ? "请松手" : "就绪");
+        set_label_if_changed(label_shell_calibration_, vocat_shell_calibrating() ? "请松手" : "就绪");
     }
 #endif
     const auto cs = watch_cloud::CloudClient::get_instance().snapshot();
@@ -1546,7 +1896,7 @@ void ScreenSettings::refresh_cloud_and_about()
     const bool activated = cs.xiaozhi_state == "activated";
     const bool pending = cs.xiaozhi_state.starts_with("pending");
     if (label_xiaozhi_value_) {
-        lv_label_set_text(label_xiaozhi_value_, activated ? "已绑定" : pending ? "待绑定" : "待查询");
+        set_label_if_changed(label_xiaozhi_value_, activated ? "已绑定" : pending ? "待绑定" : "待查询");
     }
     if (current_page_ == Page::XiaoZhi && label_xiaozhi_code_) {
         if (pending) {
@@ -1564,16 +1914,20 @@ void ScreenSettings::refresh_cloud_and_about()
             "xiaozhi.me/console/agents\n在智能体内添加设备");
     }
 
-    if (label_monitor_value_) lv_label_set_text(label_monitor_value_, watch_config::get().monitor_auto_open ? "开启" : "关闭");
+    if (label_monitor_value_) set_label_if_changed(label_monitor_value_, watch_config::get().monitor_auto_open ? "开启" : "关闭");
+    if (label_monitor_permission_) set_label_if_changed(label_monitor_permission_,
+        watch_cloud::CloudClient::get_instance().monitoring_allowed() ? "已允许" : "已关闭");
+    if (label_music_app_value_) set_label_if_changed(label_music_app_value_, watch_config::music_app_label(watch_config::get().default_music_app));
+    if (label_cc_ring_value_) set_label_if_changed(label_cc_ring_value_, watch_config::get().cc_batt_ring ? "开启" : "关闭");
     if (label_cloud_value_) {
         if (cs.bound) {
-            lv_label_set_text(label_cloud_value_, cs.unbind_pending ? "解绑中" : "已绑定");
+            set_label_if_changed(label_cloud_value_, cs.unbind_pending ? "解绑中" : "已绑定");
         } else if (cs.connected) {
-            lv_label_set_text(label_cloud_value_, "未绑定");
+            set_label_if_changed(label_cloud_value_, "未绑定");
         } else if (cs.last_error.find("密钥") != std::string::npos) {
-            lv_label_set_text(label_cloud_value_, "密钥异常");
+            set_label_if_changed(label_cloud_value_, "密钥异常");
         } else {
-            lv_label_set_text(label_cloud_value_, "离线");
+            set_label_if_changed(label_cloud_value_, "离线");
         }
     }
 
@@ -1605,16 +1959,16 @@ void ScreenSettings::refresh_cloud_and_about()
 
     if (label_ota_value_) {
         if (cs.ota_ready_to_install || cs.ota_stage == watch_cloud::OtaStage::ReadyReboot) {
-            lv_label_set_text(label_ota_value_, "待重启");
+            set_label_if_changed(label_ota_value_, "待重启");
         } else if (cs.ota_stage == watch_cloud::OtaStage::Downloading || cs.ota_stage == watch_cloud::OtaStage::Verifying) {
             char pbuf[16];
             snprintf(pbuf, sizeof(pbuf), "%d%%", cs.ota_progress);
-            lv_label_set_text(label_ota_value_, pbuf);
+            set_label_if_changed(label_ota_value_, pbuf);
         } else if (cs.ota_has_update && cs.ota_stage == watch_cloud::OtaStage::Available) {
-            lv_label_set_text(label_ota_value_, "有新版");
+            set_label_if_changed(label_ota_value_, "有新版");
         } else {
             std::string vtag = "v" + fw;
-            lv_label_set_text(label_ota_value_, vtag.c_str());
+            set_label_if_changed(label_ota_value_, vtag.c_str());
         }
     }
 
@@ -1624,10 +1978,13 @@ void ScreenSettings::refresh_cloud_and_about()
         const bool is_downloading = (cs.ota_stage == watch_cloud::OtaStage::Downloading ||
                                      cs.ota_stage == watch_cloud::OtaStage::Verifying);
         const bool is_ready = cs.ota_ready_to_install || (cs.ota_stage == watch_cloud::OtaStage::ReadyReboot);
+        const bool failed = cs.ota_stage == watch_cloud::OtaStage::Error;
+        const bool show_target = !cs.ota_transfer_version.empty() && (is_downloading || is_ready || failed);
 
         const std::string installed = "v" + fw;
-        lv_label_set_text(label_ota_ver_, installed.c_str());
-        lv_label_set_text(label_ota_meta_, cs.ota_channel == "beta" ? "更新渠道  测试版" : "更新渠道  稳定版");
+        set_label_if_changed(label_ota_ver_, show_target ? ("v" + cs.ota_transfer_version).c_str() : installed.c_str());
+        set_label_if_changed(label_ota_meta_, show_target ? ("当前 " + installed).c_str() :
+                             cs.ota_channel == "beta" ? "更新渠道  测试版" : "更新渠道  稳定版");
 
         if (ota_notes_card_ && label_ota_notes_) {
             if (cs.ota_has_update && !cs.changelog.empty()) {
@@ -1665,8 +2022,10 @@ void ScreenSettings::refresh_cloud_and_about()
             lv_obj_set_style_bg_color(btn_about_ota_, col(t.surface_hi), 0);
             lv_obj_set_style_text_color(label_about_ota_btn_, col(t.text_sub), 0);
         } else if (!cs.ota_requested_version.empty() && !is_downloading) {
-            lv_label_set_text(label_about_ota_, ("云端请求下载 v" + cs.ota_requested_version).c_str());
-            lv_label_set_text(label_about_ota_btn_, "查看请求");
+            lv_obj_set_style_text_color(label_about_ota_, col(failed ? t.warn : t.text_sub), 0);
+            lv_label_set_text(label_about_ota_, failed ? cs.ota_status.c_str() :
+                              ("云端请求下载 v" + cs.ota_requested_version).c_str());
+            lv_label_set_text(label_about_ota_btn_, failed ? "重试下载" : "查看请求");
             lv_obj_set_style_bg_color(btn_about_ota_, col(t.accent), 0);
             lv_obj_set_style_text_color(label_about_ota_btn_, col(t.accent_fg), 0);
         } else if (cs.ota_stage == watch_cloud::OtaStage::Installed) {
@@ -1734,38 +2093,38 @@ void ScreenSettings::refresh_value_labels()
     char buffer[32] = {};
 
     if (label_theme_value_) {
-        lv_label_set_text(label_theme_value_, watch_ui::theme().short_name);
+        set_label_if_changed(label_theme_value_, watch_ui::theme().short_name);
     }
     if (label_sound_value_) {
         snprintf(buffer, sizeof(buffer), "%d%%", current_volume_);
-        lv_label_set_text(label_sound_value_, buffer);
+        set_label_if_changed(label_sound_value_, buffer);
     }
     if (label_sound_sub_value_) {
         snprintf(buffer, sizeof(buffer), "%d%%", current_volume_);
-        lv_label_set_text(label_sound_sub_value_, buffer);
+        set_label_if_changed(label_sound_sub_value_, buffer);
     }
     if (label_display_value_) {
         snprintf(buffer, sizeof(buffer), "%d%%", current_brightness_);
-        lv_label_set_text(label_display_value_, buffer);
+        set_label_if_changed(label_display_value_, buffer);
     }
     if (label_display_sub_value_) {
         snprintf(buffer, sizeof(buffer), "%d%%", current_brightness_);
-        lv_label_set_text(label_display_sub_value_, buffer);
+        set_label_if_changed(label_display_sub_value_, buffer);
     }
-    if (slider_sound_) {
+    if (slider_sound_ && lv_slider_get_value(slider_sound_) != current_volume_) {
         lv_slider_set_value(slider_sound_, current_volume_, LV_ANIM_OFF);
     }
-    if (slider_display_) {
+    if (slider_display_ && lv_slider_get_value(slider_display_) != current_brightness_) {
         lv_slider_set_value(slider_display_, current_brightness_, LV_ANIM_OFF);
     }
     if (label_wifi_value_) {
-        lv_label_set_text(label_wifi_value_, wifi_ssid_.empty() ? "未连接" : "已连接");
+        set_label_if_changed(label_wifi_value_, wifi_ssid_.empty() ? "未连接" : "已连接");
     }
     if (label_bt_value_ && sw_bluetooth_) {
-        lv_label_set_text(label_bt_value_, lv_obj_has_state(sw_bluetooth_, LV_STATE_CHECKED) ? "已开启" : "已关闭");
+        set_label_if_changed(label_bt_value_, lv_obj_has_state(sw_bluetooth_, LV_STATE_CHECKED) ? "已开启" : "已关闭");
     }
     if (label_bt_name_ && !bt_name_.empty()) {
-        lv_label_set_text(label_bt_name_, watch_ui::sanitize_text(bt_name_, &font_ui_14).c_str());
+        set_label_if_changed(label_bt_name_, watch_ui::sanitize_text(bt_name_, &font_ui_14).c_str());
     }
 }
 
@@ -1985,7 +2344,7 @@ bool ScreenSettings::init_bluetooth()
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
     if (BtSpeakerHelper::is_available()) {
-        bt_name_ = "ESP-VoCat-S31";
+        bt_name_ = watch_config::get().bt_name;
         auto cfg_res = BtSpeakerHelper::call_function_sync<boost::json::object>(
                            BtSpeakerHelper::FunctionId::GetConfig);
         if (cfg_res) {

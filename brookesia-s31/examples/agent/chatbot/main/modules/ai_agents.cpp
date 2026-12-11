@@ -29,11 +29,14 @@
 #include "brookesia/service_manager.hpp"
 #include "brookesia/service_helper.hpp"
 #include "brookesia/mcp_utils/mcp_utils.hpp"
+#include "brookesia/hal_adaptor/audio/device.hpp"
 #include "brookesia/hal_interface.hpp"
 #include "brookesia/expression_emote.hpp"
 #include "brookesia/service_helper/media/bt_speaker.hpp"
 #include "private/utils.hpp"
 #include "modules/display/display.hpp"
+#include "modules/display/screens/netease.hpp"
+#include "modules/media/netease_cache.hpp"
 #include "modules/general_services.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/power/battery.hpp"
@@ -43,6 +46,7 @@
 #include "modules/media/music_session.hpp"
 #include "modules/storage/storage_manager.hpp"
 #include "modules/alarm/alarm_manager.hpp"
+#include "modules/memo/memo_manager.hpp"
 #include "modules/weather/weather_service.hpp"
 #include "modules/cloud/cloud_client.hpp"
 #include "modules/web/web_console.hpp"
@@ -66,8 +70,6 @@ using DeviceHelper = esp_brookesia::service::helper::Device;
 using VideoHelper = esp_brookesia::service::helper::Video;
 using VideoEncoderHelper = esp_brookesia::service::helper::VideoEncoder<0>;
 using VideoDecoderHelper = esp_brookesia::service::helper::VideoDecoder<0>;
-
-#define XIAO_ZHI_AUDIO_URL_PREFIX "file://littlefs/xiaozhi/"
 
 static std::atomic<bool> s_conversation_enabled{true};
 static std::atomic<bool> s_agent_activated_once{false};
@@ -527,8 +529,9 @@ void AI_Agents::process_agent_general_unexpected_events()
 
             auto task_func = []() {
                 BROOKESIA_LOG_TRACE_GUARD();
-                if (!s_conversation_enabled.load()) {
-                    BROOKESIA_LOGW("Conversation disabled on current page, deferring agent restart until returning to Emote");
+                if (!s_conversation_enabled.load() ||
+                    esp_brookesia::hal::AudioDevice::get_instance().is_voice_capture_active()) {
+                    BROOKESIA_LOGW("Conversation disabled or mic capture active, deferring agent restart");
                     s_pending_agent_restart.store(true);
                     return;
                 }
@@ -641,6 +644,7 @@ std::atomic<bool> s_bt_music_playing{false};
 std::mutex s_bt_music_mu;
 std::string s_bt_music_title;
 
+std::atomic<bool> s_wifi_connecting_banner{false};
 std::atomic<bool> s_local_music_playing{false};
 std::atomic<bool> s_local_music_output{false};
 std::string s_local_music_title;
@@ -649,16 +653,187 @@ std::atomic<EmoteBanner> s_emote_banner{EmoteBanner::None};
 std::atomic<bool> s_should_resume_local_music{false};
 std::string s_local_music_url;
 std::string s_paused_local_music_url;
+
+/* Camera audio auto-pause/auto-resume state */
+std::mutex s_camera_audio_mu;
+bool s_camera_audio_held = false;
+bool s_camera_resume_local = false;
+std::string s_camera_paused_local_url;
+bool s_camera_resume_bt = false;
+int s_camera_paused_bt_conn_id = -1;
+
+/* Push-to-talk voice music search (reusing XiaoZhi ASR + MCP LLM) */
+std::mutex s_voice_search_mu;
+std::atomic<bool> s_voice_search_active{false};
+std::atomic<int64_t> s_last_voice_search_finish_us{0};
+std::atomic<bool> s_last_voice_search_is_memo{false};
+uint32_t s_voice_search_session_id = 0;
+int64_t s_voice_search_press_us = 0;
+bool s_voice_search_released = false;
+bool s_voice_search_text_seen = false;
+bool s_voice_search_is_memo = false;
+std::string s_voice_search_utterance;
+std::function<void(const std::string &, bool)> s_voice_search_on_status;
+std::function<void(const std::string &)> s_voice_search_on_query;
+
+std::string trim_voice_text(std::string s)
+{
+    auto is_trim = [](unsigned char c) {
+        return c <= ' ' || c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':' ||
+               c == '"' || c == '\'';
+    };
+    while (!s.empty() && is_trim(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && is_trim(static_cast<unsigned char>(s.back()))) s.pop_back();
+    /* Trim trailing Chinese punctuation (3-byte UTF-8) */
+    static constexpr const char *kTrailCn[] = {"。", "！", "？", "，", "、", "；", "：", "」", "》", "”", "’"};
+    static constexpr const char *kLeadCn[] = {"「", "《", "“", "‘", "，", "。"};
+    bool changed = true;
+    while (changed && !s.empty()) {
+        changed = false;
+        for (const char *p : kLeadCn) {
+            const size_t n = std::strlen(p);
+            if (s.size() >= n && s.compare(0, n, p) == 0) { s.erase(0, n); changed = true; }
+        }
+        for (const char *p : kTrailCn) {
+            const size_t n = std::strlen(p);
+            if (s.size() >= n && s.compare(s.size() - n, n, p) == 0) { s.erase(s.size() - n); changed = true; }
+        }
+        while (!s.empty() && is_trim(static_cast<unsigned char>(s.front()))) { s.erase(s.begin()); changed = true; }
+        while (!s.empty() && is_trim(static_cast<unsigned char>(s.back()))) { s.pop_back(); changed = true; }
+    }
+    return s;
+}
+
+std::string strip_voice_search_fillers(const std::string &raw)
+{
+    std::string s = trim_voice_text(raw);
+    static constexpr const char *kPrefixes[] = {
+        "请问", "请帮我", "帮我", "给我", "请你", "麻烦", "小智", "你好小智",
+        "我想听一首", "我想听一下", "我想听", "我要听一首", "我要听", "想听一首", "想听",
+        "给我放一首", "给我播放", "帮我放一首", "放一首", "播放一首", "播放", "听一首", "听一下", "听",
+        "帮我搜一首", "帮我搜索", "帮我搜一下", "帮我搜", "帮我找一首", "帮我找一下", "帮我找",
+        "搜索一下", "搜索一首", "搜索", "搜一下", "搜一首", "搜歌", "搜", "找一下", "找一首", "找歌", "找",
+        "点一首", "点歌", "来一首", "唱一首"
+    };
+    static constexpr const char *kSuffixes[] = {
+        "这首歌", "那首歌", "的歌曲", "歌曲", "的歌", "吧", "啊", "呀", "呢", "一下"
+    };
+    for (int pass = 0; pass < 3; ++pass) {
+        bool stripped = false;
+        for (const char *pre : kPrefixes) {
+            const size_t n = std::strlen(pre);
+            if (s.size() > n && s.compare(0, n, pre) == 0) {
+                s = trim_voice_text(s.substr(n));
+                stripped = true;
+                break;
+            }
+        }
+        for (const char *suf : kSuffixes) {
+            const size_t n = std::strlen(suf);
+            if (s.size() > n && s.compare(s.size() - n, n, suf) == 0) {
+                s = trim_voice_text(s.substr(0, s.size() - n));
+                stripped = true;
+                break;
+            }
+        }
+        if (!stripped) break;
+    }
+    return s.empty() ? trim_voice_text(raw) : s;
+}
+
+std::string strip_voice_memo_prefixes(const std::string &raw)
+{
+    std::string s = trim_voice_text(raw);
+    static constexpr const char *kMemoPre[] = {
+        "请帮我记一下", "帮我记一下", "帮我记录一下", "帮我记录", "帮我记住", "帮我记",
+        "请记一下", "记一下", "记录一下", "记住", "添加便签", "记一条便签", "新建便签",
+        "语音便签", "备忘录", "备忘", "便签"
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        bool stripped = false;
+        for (const char *pre : kMemoPre) {
+            const size_t n = std::strlen(pre);
+            if (s.size() > n && s.compare(0, n, pre) == 0) {
+                s = trim_voice_text(s.substr(n));
+                stripped = true;
+                break;
+            }
+        }
+        if (!stripped) break;
+    }
+    return s.empty() ? trim_voice_text(raw) : s;
+}
+
+void finish_voice_search_internal(uint32_t expected_session, const std::string &query,
+                                  const std::string &status_msg, bool interrupt_tts)
+{
+    std::function<void(const std::string &, bool)> on_status;
+    std::function<void(const std::string &)> on_query;
+    bool was_memo = false;
+    uint32_t sid = 0;
+    {
+        std::lock_guard lock(s_voice_search_mu);
+        if (!s_voice_search_active.load(std::memory_order_acquire)) return;
+        if (expected_session != 0 && expected_session != s_voice_search_session_id) return;
+        sid = s_voice_search_session_id;
+        was_memo = s_voice_search_is_memo;
+        s_voice_search_active.store(false, std::memory_order_release);
+        s_voice_search_released = false;
+        s_voice_search_text_seen = false;
+        s_voice_search_is_memo = false;
+        s_voice_search_utterance.clear();
+        on_status.swap(s_voice_search_on_status);
+        on_query.swap(s_voice_search_on_query);
+    }
+    if (!query.empty()) {
+        s_last_voice_search_is_memo.store(was_memo, std::memory_order_release);
+        s_last_voice_search_finish_us.store(esp_timer_get_time(), std::memory_order_release);
+    }
+    ESP_LOGI("VoCatVoice", "Finish sid=%lu memo=%d query='%s' status='%s'",
+             static_cast<unsigned long>(sid), was_memo ? 1 : 0, query.c_str(), status_msg.c_str());
+
+    if (Display::get_instance().current_screen_name() != BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
+        ai_agents_set_conversation_enabled(false);
+    }
+    if (interrupt_tts) {
+        (void)AgentHelper::call_function_async(AgentHelper::FunctionId::InterruptSpeaking);
+    }
+    (void)AgentHelper::call_function_async(
+        AgentHelper::FunctionId::TriggerGeneralAction,
+        BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Sleep));
+
+    if (!query.empty()) {
+        if (on_query) {
+            Display::get_instance().send_display_task([cb = std::move(on_query), query]() {
+                cb(query);
+            });
+        }
+    } else if (on_status) {
+        Display::get_instance().send_display_task([cb = std::move(on_status), status_msg]() {
+            cb(status_msg, true);
+        });
+    }
+}
 struct VoiceMusicRequest {
     std::string track_id;
     std::string query;
     std::string source;
+    bool open_search_result = false;
+    std::string search_error;
+    std::function<void()> terminal_action = {};
+    std::vector<std::string> local_queue = {};
 };
 std::mutex s_voice_music_mutex;
 std::optional<VoiceMusicRequest> s_voice_music;
 uint32_t s_voice_music_generation = 0;
 bool s_voice_music_ready = false;
 bool s_voice_page_exit = false;
+
+bool voice_handoff_pending()
+{
+    std::lock_guard lock(s_voice_music_mutex);
+    return s_voice_music.has_value() || s_voice_page_exit;
+}
 
 void launch_voice_music()
 {
@@ -670,12 +845,22 @@ void launch_voice_music()
         s_voice_music_ready = false;
     }
     if (!request || watch_intercom::busy() || watch_alarm::AlarmManager::get_instance().is_ringing()) return;
-    Display::get_instance().post_backend_task([request = std::move(*request)] {
+    Display::get_instance().post_backend_task([request = std::move(*request)]() mutable {
         if (watch_intercom::busy() || watch_alarm::AlarmManager::get_instance().is_ringing()) return;
+        if (request.terminal_action) {
+            request.terminal_action();
+            return;
+        }
         auto &music = media::MusicSession::get_instance();
-        const auto result = !request.track_id.empty() ? music.play_track_id(request.track_id) :
+        if (request.open_search_result) {
+            const auto track = music.find_track_by_id(request.track_id);
+            Display::get_instance().show_music_search(request.query, track ? &*track : nullptr, request.search_error);
+            return;
+        }
+        const auto result = !request.track_id.empty() ?
+                            music.play_track_id(request.track_id, false, std::move(request.local_queue)) :
                             !request.query.empty() ? music.play_query(request.query, request.source, false) :
-                            music.control("play");
+                            music.resume_native();
         if (result.ok && result.status != "choose") {
             Display::get_instance().show_music_player(result.snapshot.source == media::MusicSource::Bluetooth);
         } else {
@@ -805,6 +990,25 @@ void ai_agents_refresh_bt_emote_banner()
         return;
     }
     if (!bt_on && !local_on) {
+        const auto ts = Display::get_instance().timer_snapshot();
+        if ((ts.is_countdown || ts.is_pomodoro) && ts.running && ts.remaining_ms > 0) {
+            const uint64_t secs = (ts.remaining_ms + 999ULL) / 1000ULL;
+            char tbuf[48];
+            if (ts.is_pomodoro) {
+                std::snprintf(tbuf, sizeof(tbuf), "%s %02llu:%02llu",
+                              ts.is_break ? "番茄休息" : "番茄专注",
+                              static_cast<unsigned long long>(secs / 60ULL),
+                              static_cast<unsigned long long>(secs % 60ULL));
+            } else {
+                std::snprintf(tbuf, sizeof(tbuf), "倒计时 %02llu:%02llu",
+                              static_cast<unsigned long long>(secs / 60ULL),
+                              static_cast<unsigned long long>(secs % 60ULL));
+            }
+            s_emote_banner.store(EmoteBanner::Activity);
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEventMessage,
+                BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Music), std::string(tbuf));
+            return;
+        }
         if (s_emote_banner.exchange(EmoteBanner::None) != EmoteBanner::None) {
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEventMessage,
                 BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Idle));
@@ -864,9 +1068,279 @@ void ai_agents_invalidate_music_resume()
         s_voice_music.reset();
         s_voice_music_ready = false;
     }
+    {
+        std::lock_guard lock(s_camera_audio_mu);
+        s_camera_resume_local = false;
+        s_camera_paused_local_url.clear();
+        s_camera_resume_bt = false;
+        s_camera_paused_bt_conn_id = -1;
+    }
     s_should_resume_local_music.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(s_bt_music_mu);
     s_paused_local_music_url.clear();
+}
+
+void ai_agents_camera_pause_audio()
+{
+    {
+        std::lock_guard lock(s_camera_audio_mu);
+        if (s_camera_audio_held) return;
+        s_camera_audio_held = true;
+        s_camera_resume_local = false;
+        s_camera_paused_local_url.clear();
+        s_camera_resume_bt = false;
+        s_camera_paused_bt_conn_id = -1;
+    }
+    Display::get_instance().post_backend_task([]() {
+        bool paused_local = false;
+        std::string local_url;
+        if (AudioPlaybackHelper::is_available()) {
+            auto status_res = AudioPlaybackHelper::call_function_sync<boost::json::object>(
+                AudioPlaybackHelper::FunctionId::GetPlaybackStatus);
+            bool active_playing = false;
+            if (status_res && status_res->contains("state") && status_res->contains("url")) {
+                const auto &st_str = status_res->at("state").as_string();
+                active_playing = (st_str == "Playing" || st_str == "Starting");
+                local_url = std::string(status_res->at("url").as_string());
+            } else {
+                active_playing = s_local_music_playing.load(std::memory_order_acquire);
+                std::lock_guard<std::mutex> lock(s_bt_music_mu);
+                local_url = s_local_music_url;
+            }
+            if (active_playing && !local_url.empty()) {
+                if (AudioPlaybackHelper::call_function_sync(AudioPlaybackHelper::FunctionId::Pause)) {
+                    paused_local = true;
+                }
+            }
+        }
+        bool paused_bt = false;
+        int bt_conn_id = -1;
+        if (!paused_local && BtSpeakerHelper::is_available()) {
+            auto state_res = BtSpeakerHelper::call_function_sync<boost::json::object>(
+                BtSpeakerHelper::FunctionId::GetState);
+            BtSpeakerHelper::State st{};
+            if (state_res && BROOKESIA_DESCRIBE_FROM_JSON(*state_res, st) &&
+                st.is_connected && st.is_music_active && st.connection) {
+                if (BtSpeakerHelper::call_function_sync(BtSpeakerHelper::FunctionId::Pause)) {
+                    paused_bt = true;
+                    bt_conn_id = st.connection->connection_id;
+                }
+            }
+        }
+        {
+            std::lock_guard lock(s_camera_audio_mu);
+            if (!s_camera_audio_held) return;
+            s_camera_resume_local = paused_local;
+            s_camera_paused_local_url = paused_local ? std::move(local_url) : std::string();
+            s_camera_resume_bt = paused_bt;
+            s_camera_paused_bt_conn_id = bt_conn_id;
+        }
+        if (paused_local || paused_bt) {
+            ai_agents_refresh_bt_emote_banner();
+        }
+    });
+}
+
+void ai_agents_camera_resume_audio()
+{
+    bool want_local = false;
+    std::string expected_url;
+    bool want_bt = false;
+    int expected_bt_conn = -1;
+    {
+        std::lock_guard lock(s_camera_audio_mu);
+        if (!s_camera_audio_held) return;
+        s_camera_audio_held = false;
+        want_local = std::exchange(s_camera_resume_local, false);
+        expected_url = std::exchange(s_camera_paused_local_url, {});
+        want_bt = std::exchange(s_camera_resume_bt, false);
+        expected_bt_conn = std::exchange(s_camera_paused_bt_conn_id, -1);
+    }
+    if (!want_local && !want_bt) return;
+    Display::get_instance().post_backend_task([want_local, expected_url = std::move(expected_url),
+                                               want_bt, expected_bt_conn]() {
+        if (watch_intercom::busy() || watch_alarm::AlarmManager::get_instance().is_ringing() ||
+            ai_agents_conversation_active()) {
+            return;
+        }
+        if (want_local && !expected_url.empty() && AudioPlaybackHelper::is_available() &&
+            !s_bt_music_playing.load(std::memory_order_acquire)) {
+            auto status_res = AudioPlaybackHelper::call_function_sync<boost::json::object>(
+                AudioPlaybackHelper::FunctionId::GetPlaybackStatus);
+            if (status_res && status_res->contains("state") && status_res->contains("url") &&
+                status_res->at("state").as_string() == "Paused" &&
+                std::string(status_res->at("url").as_string()) == expected_url) {
+                (void)AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Resume);
+                ai_agents_refresh_bt_emote_banner();
+            }
+            return;
+        }
+        if (want_bt && BtSpeakerHelper::is_available() &&
+            !s_local_music_playing.load(std::memory_order_acquire)) {
+            auto state_res = BtSpeakerHelper::call_function_sync<boost::json::object>(
+                BtSpeakerHelper::FunctionId::GetState);
+            BtSpeakerHelper::State st{};
+            if (state_res && BROOKESIA_DESCRIBE_FROM_JSON(*state_res, st) &&
+                st.is_started && st.is_connected && st.connection &&
+                st.connection->connection_id == expected_bt_conn && !st.is_music_active) {
+                if (BtSpeakerHelper::call_function_sync(BtSpeakerHelper::FunctionId::Resume)) {
+                    ai_agents_refresh_bt_emote_banner();
+                }
+            }
+        }
+    });
+}
+
+bool start_voice_capture_internal(
+    bool is_memo,
+    std::function<void(const std::string &status, bool finished)> on_status,
+    std::function<void(const std::string &query)> on_query)
+{
+    if (watch_intercom::busy() || watch_alarm::AlarmManager::get_instance().is_ringing()) {
+        if (on_status) on_status("通话或闹钟中，暂不可用", true);
+        return false;
+    }
+    const auto cloud_snap = watch_cloud::CloudClient::get_instance().snapshot();
+    if (cloud_snap.xiaozhi_state == "pending" || cloud_snap.xiaozhi_state == "pending_offline") {
+        if (on_status) on_status("请先绑定小智后使用", true);
+        return false;
+    }
+    if (!AI_Agents::get_instance().is_wifi_connected()) {
+        if (on_status) on_status("请先连接网络后使用", true);
+        return false;
+    }
+    if (!s_agent_activated_once.load(std::memory_order_acquire) && cloud_snap.xiaozhi_state != "activated") {
+        if (on_status) on_status("请先绑定小智后使用", true);
+        return false;
+    }
+    if (!AI_Agents::get_instance().is_ready_for_voice_search()) {
+        if (on_status) on_status("小智未就绪，请稍候重试", true);
+        return false;
+    }
+    uint32_t session_id = 0;
+    {
+        std::lock_guard lock(s_voice_search_mu);
+        session_id = ++s_voice_search_session_id;
+        s_voice_search_press_us = esp_timer_get_time();
+        s_voice_search_released = false;
+        s_voice_search_text_seen = false;
+        s_voice_search_is_memo = is_memo;
+        s_voice_search_utterance.clear();
+        s_voice_search_on_status = std::move(on_status);
+        s_voice_search_on_query = std::move(on_query);
+        s_voice_search_active.store(true, std::memory_order_release);
+    }
+    ESP_LOGI("VoCatVoice", "Start sid=%lu memo=%d", static_cast<unsigned long>(session_id), is_memo ? 1 : 0);
+
+    ai_agents_set_conversation_enabled(true);
+    auto ok = AgentHelper::call_function_async(
+        AgentHelper::FunctionId::TriggerGeneralAction,
+        BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::WakeUp),
+        [session_id](service::FunctionResult &&res) {
+            if (!res.success) {
+                finish_voice_search_internal(session_id, "", "小智唤醒失败，请重试", false);
+            }
+        });
+    if (!ok) {
+        finish_voice_search_internal(session_id, "", is_memo ? "语音便签启动失败" : "语音搜歌启动失败", false);
+        return false;
+    }
+    if (auto scheduler = GeneralServices::get_instance().task_scheduler()) {
+        scheduler->post_delayed([session_id]() {
+            finish_voice_search_internal(session_id, "", "说话超时，请重试", false);
+        }, 15000);
+    }
+    return true;
+}
+
+bool ai_agents_start_voice_music_search(
+    std::function<void(const std::string &status, bool finished)> on_status,
+    std::function<void(const std::string &query)> on_query)
+{
+    return start_voice_capture_internal(false, std::move(on_status), std::move(on_query));
+}
+
+bool ai_agents_start_voice_memo(
+    std::function<void(const std::string &status, bool finished)> on_status,
+    std::function<void(const std::string &memo_text)> on_memo)
+{
+    return start_voice_capture_internal(true, std::move(on_status), std::move(on_memo));
+}
+
+void ai_agents_release_voice_music_search()
+{
+    uint32_t session_id = 0;
+    bool too_short = false;
+    bool text_seen = false;
+    bool is_memo = false;
+    std::string seen_text;
+    std::function<void(const std::string &, bool)> on_status_copy;
+    {
+        std::lock_guard lock(s_voice_search_mu);
+        if (!s_voice_search_active.load(std::memory_order_acquire)) return;
+        session_id = s_voice_search_session_id;
+        s_voice_search_released = true;
+        text_seen = s_voice_search_text_seen;
+        is_memo = s_voice_search_is_memo;
+        seen_text = s_voice_search_utterance;
+        too_short = (!text_seen && (esp_timer_get_time() - s_voice_search_press_us) < 280000LL);
+        on_status_copy = s_voice_search_on_status;
+    }
+    ESP_LOGI("VoCatVoice", "Release sid=%lu seen=%d memo=%d",
+             static_cast<unsigned long>(session_id), text_seen ? 1 : 0, is_memo ? 1 : 0);
+    if (too_short) {
+        finish_voice_search_internal(session_id, "", is_memo ? "请长按说话，说出便签内容" : "请长按说话，说出歌名", false);
+        return;
+    }
+    if (on_status_copy) {
+        std::string msg;
+        if (text_seen && !seen_text.empty()) {
+            msg = "已识别: " + trim_voice_text(seen_text);
+        } else {
+            msg = is_memo ? "正在识别便签..." : "正在识别歌名...";
+        }
+        Display::get_instance().send_display_task([cb = std::move(on_status_copy), msg = std::move(msg)]() {
+            cb(msg, false);
+        });
+    }
+    if (auto scheduler = GeneralServices::get_instance().task_scheduler()) {
+        const uint32_t delay_ms = (text_seen && !is_memo) ? 350u : 5000u;
+        scheduler->post_delayed([session_id]() {
+            std::string fallback_query;
+            {
+                std::lock_guard lock(s_voice_search_mu);
+                if (!s_voice_search_active.load(std::memory_order_acquire) ||
+                    session_id != s_voice_search_session_id) {
+                    return;
+                }
+                if (s_voice_search_text_seen && !s_voice_search_utterance.empty()) {
+                    fallback_query = s_voice_search_is_memo
+                                     ? strip_voice_memo_prefixes(s_voice_search_utterance)
+                                     : strip_voice_search_fillers(s_voice_search_utterance);
+                }
+            }
+            if (!fallback_query.empty()) {
+                finish_voice_search_internal(session_id, fallback_query, "", true);
+            } else {
+                finish_voice_search_internal(session_id, "", "未识别到语音，请重试", false);
+            }
+        }, delay_ms);
+    }
+}
+
+void ai_agents_release_voice_memo()
+{
+    ai_agents_release_voice_music_search();
+}
+
+void ai_agents_cancel_voice_music_search()
+{
+    finish_voice_search_internal(0, "", "", true);
+}
+
+void ai_agents_cancel_voice_memo()
+{
+    finish_voice_search_internal(0, "", "", true);
 }
 
 void ai_agents_set_local_music_status(bool playing, bool paused, const std::string &title, const std::string &url)
@@ -884,13 +1358,19 @@ void ai_agents_set_local_music_status(bool playing, bool paused, const std::stri
         } else if (!playing && !paused) {
             s_local_music_url.clear();
         }
-        /* Invalidate wake-up resume token if playback stopped, manually resumed, or switched tracks. */
+        /* Invalidate wake-up / camera resume tokens if playback stopped, manually resumed, or switched tracks. */
         if (!playing && !paused) {
             s_should_resume_local_music.store(false, std::memory_order_release);
             s_paused_local_music_url.clear();
+            std::lock_guard cam_lock(s_camera_audio_mu);
+            s_camera_resume_local = false;
+            s_camera_paused_local_url.clear();
         } else if (playing) {
             s_should_resume_local_music.store(false, std::memory_order_release);
             s_paused_local_music_url.clear();
+            std::lock_guard cam_lock(s_camera_audio_mu);
+            s_camera_resume_local = false;
+            s_camera_paused_local_url.clear();
         } else if (paused && !url.empty() && !s_paused_local_music_url.empty() && url != s_paused_local_music_url) {
             s_should_resume_local_music.store(false, std::memory_order_release);
             s_paused_local_music_url.clear();
@@ -1053,8 +1533,7 @@ void AI_Agents::process_bt_speaker_events()
         if (!BROOKESIA_DESCRIBE_FROM_JSON(state_json, st)) {
             return;
         }
-        const bool playing = st.is_connected &&
-                             (st.is_music_active || st.playback_status == BtSpeakerHelper::PlaybackStatus::Playing);
+        const bool playing = st.is_connected && st.is_music_active;
         const bool prev_playing = s_bt_music_playing.exchange(playing, std::memory_order_acq_rel);
         bool title_changed = false;
         {
@@ -1096,11 +1575,11 @@ void AI_Agents::process_bt_speaker_events()
 
     auto connection_state_slot = [this](
                                      const std::string &, const std::string & state,
-                                     const boost::json::object &
+                                     const boost::json::object & info
     ) {
         BtSpeakerHelper::ConnectionState connection_state;
-        if (BROOKESIA_DESCRIBE_STR_TO_ENUM(state, connection_state) &&
-                connection_state == BtSpeakerHelper::ConnectionState::Disconnected) {
+        if (!BROOKESIA_DESCRIBE_STR_TO_ENUM(state, connection_state)) return;
+        if (connection_state == BtSpeakerHelper::ConnectionState::Disconnected) {
             should_resume_bt_speaker_ = false;
             paused_bt_connection_id_ = -1;
             if (s_bt_music_playing.exchange(false, std::memory_order_acq_rel)) {
@@ -1313,6 +1792,28 @@ void AI_Agents::process_emote_when_general_event_happened()
             is_listening_ = false;
             is_speaking_ = false;
             s_agent_awake.store(false, std::memory_order_release);
+            if (s_voice_search_active.load(std::memory_order_acquire)) {
+                bool stale_slept = false;
+                std::string fallback_query;
+                uint32_t sid = 0;
+                {
+                    std::lock_guard lock(s_voice_search_mu);
+                    sid = s_voice_search_session_id;
+                    if (!s_voice_search_released && !s_voice_search_text_seen &&
+                        (esp_timer_get_time() - s_voice_search_press_us) < 900000LL) {
+                        stale_slept = true;
+                    } else if (s_voice_search_text_seen && !s_voice_search_utterance.empty()) {
+                        fallback_query = s_voice_search_is_memo
+                                         ? strip_voice_memo_prefixes(s_voice_search_utterance)
+                                         : strip_voice_search_fillers(s_voice_search_utterance);
+                    }
+                }
+                if (!stale_slept) {
+                    finish_voice_search_internal(sid, fallback_query, "语音搜歌已结束，请重试", false);
+                } else {
+                    ESP_LOGW("VoCatVoice", "Ignoring stale Slept right after start sid=%lu", static_cast<unsigned long>(sid));
+                }
+            }
             launch_voice_music();
             s_has_agent_speech_text.store(false, std::memory_order_release);
             if (!s_hold_emoji_after_navigation.load()) {
@@ -1335,6 +1836,9 @@ void AI_Agents::process_emote_when_general_event_happened()
             is_listening_ = false;
             is_speaking_ = false;
             s_agent_awake.store(false, std::memory_order_release);
+            if (s_voice_search_active.load(std::memory_order_acquire)) {
+                finish_voice_search_internal(0, "", "小智连接中断，请重试", false);
+            }
             s_has_agent_speech_text.store(false, std::memory_order_release);
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
             if (ai_agents_is_any_music_playing() || ai_agents_xiaozhi_binding_banner_visible()) {
@@ -1400,6 +1904,26 @@ void AI_Agents::process_emote_when_speaking_status_changed()
         BROOKESIA_LOGI("Speaking status changed to %1%", speaking_status);
         s_agent_speaking.store(is_speaking && !is_inactive(), std::memory_order_release);
 
+        if (is_speaking && s_voice_search_active.load(std::memory_order_acquire)) {
+            /* In voice music/memo mode, if XiaoZhi starts talking TTS instead of calling tool,
+             * interrupt immediately and use the recognized utterance! */
+            std::string fallback_query;
+            uint32_t sid = 0;
+            {
+                std::lock_guard lock(s_voice_search_mu);
+                sid = s_voice_search_session_id;
+                if (s_voice_search_text_seen && !s_voice_search_utterance.empty()) {
+                    fallback_query = s_voice_search_is_memo
+                                     ? strip_voice_memo_prefixes(s_voice_search_utterance)
+                                     : strip_voice_search_fillers(s_voice_search_utterance);
+                }
+            }
+            if (!fallback_query.empty()) {
+                finish_voice_search_internal(sid, fallback_query, "", true);
+            }
+            return;
+        }
+
         if (is_inactive()) {
             BROOKESIA_LOGD("Agent is inactive, skip");
             return;
@@ -1415,10 +1939,12 @@ void AI_Agents::process_emote_when_speaking_status_changed()
                 );
             }
         } else {
-            schedule_voice_handoff(300);
             is_speaking_ = false;
             s_has_agent_speech_text.store(false, std::memory_order_release);
-            if (s_agent_awake.load(std::memory_order_acquire) && !is_inactive()) {
+            if (schedule_voice_handoff(0)) {
+                is_listening_ = false;
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::HideEventMessage);
+            } else if (s_agent_awake.load(std::memory_order_acquire) && !is_inactive()) {
                 is_listening_ = true;
                 EmoteHelper::call_function_async(
                     EmoteHelper::FunctionId::SetEventMessage,
@@ -1454,7 +1980,7 @@ void AI_Agents::process_emote_when_listening_status_changed()
             return;
         }
 
-        if (is_listening) {
+        if (is_listening && !voice_handoff_pending()) {
             is_listening_ = true;
             s_has_agent_speech_text.store(false, std::memory_order_release);
             EmoteHelper::call_function_async(
@@ -1485,6 +2011,24 @@ void AI_Agents::process_emote_when_agent_speaking_text_got()
 
         BROOKESIA_LOGI("Got agent speaking text: %1%", text);
 
+        if (s_voice_search_active.load(std::memory_order_acquire)) {
+            std::string fallback_query;
+            uint32_t sid = 0;
+            {
+                std::lock_guard lock(s_voice_search_mu);
+                sid = s_voice_search_session_id;
+                if (s_voice_search_text_seen && !s_voice_search_utterance.empty()) {
+                    fallback_query = s_voice_search_is_memo
+                                     ? strip_voice_memo_prefixes(s_voice_search_utterance)
+                                     : strip_voice_search_fillers(s_voice_search_utterance);
+                }
+            }
+            if (!fallback_query.empty()) {
+                finish_voice_search_internal(sid, fallback_query, "", true);
+            }
+            return;
+        }
+
         if (is_inactive()) {
             BROOKESIA_LOGD("Agent is inactive, skip");
             return;
@@ -1514,8 +2058,57 @@ void AI_Agents::process_emote_when_user_speaking_text_got()
 
         BROOKESIA_LOGI("Got user speaking text: %1%", text);
 
-        if (is_inactive()) {
+        const bool voice_search_now = s_voice_search_active.load(std::memory_order_acquire);
+        if (!voice_search_now && is_inactive()) {
             BROOKESIA_LOGD("Agent is inactive, skip");
+            return;
+        }
+
+        if (voice_search_now) {
+            uint32_t sid = 0;
+            bool is_memo = false;
+            std::function<void(const std::string &, bool)> on_status_copy;
+            bool already_released = false;
+            {
+                std::lock_guard lock(s_voice_search_mu);
+                sid = s_voice_search_session_id;
+                is_memo = s_voice_search_is_memo;
+                s_voice_search_utterance = text;
+                s_voice_search_text_seen = true;
+                already_released = s_voice_search_released;
+                on_status_copy = s_voice_search_on_status;
+            }
+            ESP_LOGI("VoCatVoice", "ASR sid=%lu memo=%d text='%s'",
+                     static_cast<unsigned long>(sid), is_memo ? 1 : 0, text.c_str());
+            if (is_memo) {
+                std::string memo_txt = strip_voice_memo_prefixes(text);
+                if (!memo_txt.empty()) {
+                    finish_voice_search_internal(sid, memo_txt, "", true);
+                    return;
+                }
+            }
+            if (on_status_copy) {
+                std::string preview = "已识别: " + trim_voice_text(text);
+                Display::get_instance().send_display_task([cb = std::move(on_status_copy), preview = std::move(preview)]() {
+                    cb(preview, false);
+                });
+            }
+            if (auto scheduler = GeneralServices::get_instance().task_scheduler()) {
+                scheduler->post_delayed([sid]() {
+                    std::string fallback_query;
+                    {
+                        std::lock_guard lock(s_voice_search_mu);
+                        if (!s_voice_search_active.load(std::memory_order_acquire) ||
+                            sid != s_voice_search_session_id || !s_voice_search_text_seen) {
+                            return;
+                        }
+                        fallback_query = strip_voice_search_fillers(s_voice_search_utterance);
+                    }
+                    if (!fallback_query.empty()) {
+                        finish_voice_search_internal(sid, fallback_query, "", true);
+                    }
+                }, already_released ? 350u : 900u);
+            }
             return;
         }
 
@@ -1690,6 +2283,7 @@ void AI_Agents::process_wifi_events()
             }
             break;
         case WifiHelper::GeneralAction::Connect:
+            s_wifi_connecting_banner.store(true, std::memory_order_release);
             task_func = [this]() {
                 BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
@@ -1702,7 +2296,7 @@ void AI_Agents::process_wifi_events()
                 auto parse_result = BROOKESIA_DESCRIBE_FROM_JSON(get_ap_result.value(), connect_ap_info);
                 BROOKESIA_CHECK_FALSE_EXIT(parse_result, "Failed to parse connect AP info");
 
-                if (connect_ap_info.ssid.empty()) {
+                if (connect_ap_info.ssid.empty() || !s_wifi_connecting_banner.load(std::memory_order_acquire)) {
                     return;
                 }
                 auto emote_message = "正在连接" + connect_ap_info.ssid;
@@ -1719,6 +2313,7 @@ void AI_Agents::process_wifi_events()
             }
             break;
         case WifiHelper::GeneralAction::Stop:
+            s_wifi_connecting_banner.store(false, std::memory_order_release);
             if (!ai_agents_is_any_music_playing()) {
                 emote_message = "WiFi已关闭";
             }
@@ -1763,6 +2358,7 @@ void AI_Agents::process_wifi_events()
 
         switch (wifi_event_enum) {
         case WifiHelper::GeneralEvent::Connected: {
+            s_wifi_connecting_banner.store(false, std::memory_order_release);
             emote_message = "WiFi已连接";
             is_wifi_connected_ = true;
             task_func = [this]() {
@@ -1776,6 +2372,7 @@ void AI_Agents::process_wifi_events()
             break;
         }
         case WifiHelper::GeneralEvent::Disconnected: {
+            s_wifi_connecting_banner.store(false, std::memory_order_release);
             watch_cloud::CloudClient::get_instance().clear_xiaozhi_binding();
             if (!ai_agents_is_any_music_playing()) {
                 emote_message = is_unexpected ? "检测WiFi中" : "WiFi已断开";
@@ -1813,7 +2410,8 @@ void AI_Agents::process_wifi_events()
     service_connections_.push_back(std::move(general_event_happened_connection));
 
     auto scan_state_changed_slot = [this](const std::string &, bool is_running) {
-        if (is_running && !is_wifi_connected_ && !ai_agents_is_any_music_playing() && EmoteHelper::is_available()) {
+        if (is_running && !is_wifi_connected_ && !s_wifi_connecting_banner.load(std::memory_order_acquire) &&
+            !ai_agents_is_any_music_playing() && EmoteHelper::is_available()) {
             EmoteHelper::call_function_async(
                 EmoteHelper::FunctionId::SetEventMessage,
                 BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System),
@@ -2746,15 +3344,107 @@ static service::FunctionResult app_open_callback(service::FunctionParameterMap &
     };
 }
 
-static service::FunctionResult show_mcp_music_search(const std::string &query, const std::string &source,
-        bool local_miss = false)
+static service::FunctionResult music_json(boost::json::object result)
 {
+    return {.success = true, .data = service::FunctionValue(boost::json::serialize(result))};
+}
+
+static watch_config::MusicApp selected_music_app(const std::string &app)
+{
+    using App = watch_config::MusicApp;
+    if (app == "netease" || app == "网易云" || app == "网易云音乐") return App::Netease;
+    if (app == "music" || app == "音乐") return App::Music;
+    return watch_config::get().default_music_app;
+}
+
+static service::FunctionResult ask_music_app()
+{
+    return music_json({{"status", "choose_player"},
+                       {"next_step", "请问用户将「音乐」还是「网易云」设为默认。用户选了才调用 Music.Preferences 保存，再重试原请求。"}});
+}
+
+static service::FunctionResult music_preferences_callback(service::FunctionParameterMap &&params)
+{
+    using App = watch_config::MusicApp;
+    const auto name = to_lower_ascii(get_string_param(params, "app"));
+    if (!name.empty()) {
+        if (name != "music" && name != "netease" && name != "unset") return make_camera_error_result("播放器选项无效");
+        const auto app = name == "unset" ? App::Unset : selected_music_app(name);
+        if (!watch_config::update_and_save([app](watch_config::Config &cfg) { cfg.default_music_app = app; })) {
+            return make_camera_error_result("无法保存默认播放器");
+        }
+    }
+    return music_json({{"ok", true}, {"player", watch_config::music_app_label(watch_config::get().default_music_app)}});
+}
+
+static bool queue_terminal_voice_action(std::function<void()> action)
+{
+    ai_agents_invalidate_music_resume();
+    {
+        std::lock_guard lock(s_voice_music_mutex);
+        s_voice_music = VoiceMusicRequest{};
+        s_voice_music->terminal_action = std::move(action);
+    }
+    if (schedule_voice_handoff(10000)) return true;
+    ai_agents_invalidate_music_resume();
+    return false;
+}
+
+static bool queue_netease_voice(std::function<void(ScreenNetease &)> action)
+{
+    return queue_terminal_voice_action([action = std::move(action)]() mutable {
+        if (!Display::get_instance().run_netease(std::move(action))) show_emote_system_hint("无法打开网易云");
+    });
+}
+
+static inline std::mutex s_netease_results_mu;
+static std::vector<ScreenNetease::OnlineSong> s_netease_results;
+static std::string s_netease_results_owner;
+static int64_t s_netease_results_generation = -1;
+
+static service::FunctionResult show_mcp_music_search(const std::string &query, const std::string &source,
+        bool local_miss = false, watch_config::MusicApp app = watch_config::MusicApp::Music)
+{
+    if (query.empty()) return make_camera_error_result("请输入歌名或歌手");
+    if (app == watch_config::MusicApp::Netease && source != "local") {
+        const auto binding = watch_cloud::CloudClient::get_instance().snapshot();
+        std::string error;
+        auto songs = ScreenNetease::query_catalog(query, error);
+        if (!error.empty()) return make_camera_error_result(error);
+        boost::json::array choices;
+        for (const auto &song : songs) {
+            choices.emplace_back(boost::json::object{{"track_id", "ne:" + std::to_string(song.id)},
+                                                    {"title", song.title}, {"artist", song.artist}});
+        }
+        {
+            std::lock_guard lock(s_netease_results_mu);
+            s_netease_results = songs;
+            s_netease_results_owner = binding.owner;
+            s_netease_results_generation = binding.binding_generation;
+        }
+        if (!queue_netease_voice([q = query, songs = std::move(songs)](ScreenNetease &screen) mutable {
+                screen.show_voice_search(std::move(q), std::move(songs));
+            })) return make_camera_error_result("播放器忙，请重试");
+        return music_json({{"ok", true}, {"candidates", std::move(choices)},
+                           {"next_step", local_miss ? "告诉用户本地没有，已打开网易云结果。"
+                                                    : "告诉用户已打开网易云搜索结果。"}});
+    }
     show_emote_system_hint(local_miss ? "本地没有这首歌，正在搜索在线曲库" : "搜索音乐中");
     const auto sr = media::MusicSession::get_instance().search_sync(query, source);
     ESP_LOGI("VoCatMusic", "MCP search: %s (%u results)", sr.ok ? "ok" : "failed",
              static_cast<unsigned>(sr.candidates.size()));
     if (source == "online" || (!sr.candidates.empty() && sr.candidates.front().source == media::MusicSource::Online)) {
-        Display::get_instance().show_music_search(query, sr.candidates.empty() ? nullptr : &sr.candidates.front(), sr.error);
+        ai_agents_invalidate_music_resume();
+        {
+            std::lock_guard lock(s_voice_music_mutex);
+            s_voice_music = VoiceMusicRequest{
+                .track_id = sr.candidates.empty() ? "" : sr.candidates.front().track_id,
+                .query = query,
+                .source = source,
+                .open_search_result = true,
+                .search_error = sr.error,
+            };
+        }
         end_voice_after_page_reply();
     }
     boost::json::array cands;
@@ -2780,32 +3470,198 @@ static service::FunctionResult show_mcp_music_search(const std::string &query, c
 
 static service::FunctionResult music_search_callback(service::FunctionParameterMap &&params)
 {
-    return show_mcp_music_search(get_string_param(params, "query"),
-                                 to_lower_ascii(get_string_param(params, "source", "online")));
+    const std::string query = get_string_param(params, "query");
+    if (s_voice_search_active.load(std::memory_order_acquire) && !query.empty()) {
+        finish_voice_search_internal(0, query, "", true);
+        return service::FunctionResult{
+            .success = true,
+            .data = service::FunctionValue(std::string("已按设备搜歌接口跳转至搜索结果页")),
+        };
+    }
+    if (!s_last_voice_search_is_memo.load(std::memory_order_acquire) &&
+        (esp_timer_get_time() - s_last_voice_search_finish_us.load(std::memory_order_acquire)) < 4000000LL &&
+        Display::get_instance().current_screen_name() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Music)) {
+        return service::FunctionResult{
+            .success = true,
+            .data = service::FunctionValue(std::string("已按设备搜歌接口跳转至搜索结果页")),
+        };
+    }
+    const auto source = to_lower_ascii(get_string_param(params, "source", "online"));
+    const auto app = selected_music_app(to_lower_ascii(get_string_param(params, "app")));
+    if (app == watch_config::MusicApp::Unset && source != "local") return ask_music_app();
+    return show_mcp_music_search(query, source, false, app);
 }
 
-static service::FunctionResult music_list_callback(service::FunctionParameterMap &&)
+static boost::json::object local_music_page(const std::vector<media::TrackItem> &tracks, size_t offset)
 {
-    const auto tracks = media::MusicSession::get_instance().scan_local_tracks();
-    ESP_LOGI("VoCatMusic", "MCP local list: %u tracks", static_cast<unsigned>(tracks.size()));
-    boost::json::array candidates;
-    for (const auto &track : tracks) {
-        if (candidates.size() == 12) break;
-        candidates.push_back(boost::json::object{{"track_id", track.track_id}, {"title", track.title}, {"source", track.source_label}});
+    boost::json::array rows;
+    const size_t end = std::min(offset + 12, tracks.size());
+    for (size_t i = offset; i < end; ++i) {
+        const auto &track = tracks[i];
+        rows.emplace_back(boost::json::object{
+            {"track_id", track.track_id}, {"title", track.title}, {"artist", track.artist}, {"source", track.source_label},
+        });
     }
+    boost::json::object page{{"count", tracks.size()}, {"tracks", std::move(rows)}};
+    if (end < tracks.size()) page["next_offset"] = end;
+    return page;
+}
+
+static service::FunctionResult music_list_callback(service::FunctionParameterMap &&params)
+{
+    auto &music = media::MusicSession::get_instance();
+    const double requested = get_number_param(params, "offset");
+    const size_t offset = requested > 0 && requested < 1024 ? static_cast<size_t>(requested) : 0;
+    const auto tracks = offset ? music.cached_local_tracks() : music.scan_local_tracks();
     return service::FunctionResult{
         .success = true,
-        .data = service::FunctionValue(boost::json::serialize(boost::json::object{
-            {"count", tracks.size()}, {"tracks", std::move(candidates)}
-        })),
+        .data = service::FunctionValue(boost::json::serialize(local_music_page(tracks, offset))),
     };
+}
+
+static std::vector<ScreenNetease::OnlineSong> remembered_netease_results()
+{
+    const auto binding = watch_cloud::CloudClient::get_instance().snapshot();
+    std::lock_guard lock(s_netease_results_mu);
+    if (!binding.bound || binding.owner != s_netease_results_owner ||
+            binding.binding_generation != s_netease_results_generation) return {};
+    return s_netease_results;
+}
+
+static const char *const kMusicConfirm = "已安排播放。只说“好，正在为你播放。”，设备会在播报后结束本轮对话。";
+
+static int64_t identify_netease_download(const media::TrackItem &item)
+{
+    if (const auto id = media::netease_cache::download_song_id(item.url); id > 0) return id;
+    std::string error;
+    const auto candidates = ScreenNetease::query_catalog(item.title, error);
+    const auto name = media::music_title_key(item.title);
+    const auto artist = media::music_title_key(item.artist);
+    const auto matches = [&](const ScreenNetease::OnlineSong &song) {
+        return name == media::music_title_key(song.title) &&
+               (artist.empty() || artist == media::music_title_key(song.artist));
+    };
+    const auto found = std::find_if(candidates.begin(), candidates.end(), matches);
+    return found != candidates.end() && std::find_if(found + 1, candidates.end(), matches) == candidates.end()
+         ? found->id : 0;
+}
+
+static std::vector<std::string> local_favorite_queue(const media::TrackItem &target)
+{
+    if (!target.url.starts_with("file://sdcard/music/netease/") ||
+        !watch_cloud::CloudClient::get_instance().snapshot().connected) return {};
+    const auto target_id = identify_netease_download(target);
+    if (target_id <= 0) return {};
+    std::vector<int64_t> ids{target_id};
+    std::vector<std::string> tracks{target.track_id};
+    for (const auto &track : media::MusicSession::get_instance().scan_netease_local_tracks(63)) {
+        if (track.track_id == target.track_id) continue;
+        const auto id = media::netease_cache::download_song_id(track.url);
+        if (id <= 0 || std::find(ids.begin(), ids.end(), id) != ids.end()) continue;
+        ids.push_back(id);
+        tracks.push_back(track.track_id);
+    }
+    const auto ordered = ScreenNetease::order_local_favorites(ids);
+    if (std::find(ordered.begin(), ordered.end(), target_id) == ordered.end()) return {};
+    std::vector<std::string> queue;
+    queue.reserve(ordered.size());
+    for (const auto id : ordered) {
+        const auto found = std::find(ids.begin(), ids.end(), id);
+        if (found != ids.end()) queue.push_back(std::move(tracks[found - ids.begin()]));
+    }
+    return queue;
+}
+
+static service::FunctionResult play_netease_voice(const std::string &query, const std::string &id,
+        bool favorites, const std::optional<media::TrackItem> &local)
+{
+    using Song = ScreenNetease::OnlineSong;
+    std::string error;
+    std::vector<Song> songs;
+    Song chosen;
+    int liked_offset = 0, liked_total = 0;
+    if (local) {
+        if (local->url.starts_with("file://sdcard/music/netease/") &&
+            watch_cloud::CloudClient::get_instance().snapshot().connected) {
+            const auto known_id = identify_netease_download(*local);
+            if (known_id > 0) {
+                songs = ScreenNetease::query_catalog({}, error, 0, known_id, &liked_offset, &liked_total);
+                const auto found = std::find_if(songs.begin(), songs.end(), [known_id](const Song &song) {
+                    return song.id == known_id;
+                });
+                if (found != songs.end()) {
+                    chosen = *found;
+                    favorites = true;
+                }
+            }
+        }
+        if (!chosen.id) {
+            if (!queue_netease_voice([track = *local](ScreenNetease &screen) { screen.play_voice_local(track); })) {
+                return make_camera_error_result("播放器忙，请重试");
+            }
+            return {.success = true, .data = service::FunctionValue(std::string(kMusicConfirm))};
+        }
+    } else if (favorites) {
+        songs = ScreenNetease::query_catalog({}, error, 0, 0, &liked_offset, &liked_total);
+        if (!error.empty()) return make_camera_error_result(error);
+        if (songs.empty()) return make_camera_error_result("网易云「我喜欢」里还没有歌曲");
+        chosen = songs.front();
+    } else if (id.starts_with("ne:")) {
+        songs = remembered_netease_results();
+        const auto found = std::find_if(songs.begin(), songs.end(), [&](const Song &song) {
+            return "ne:" + std::to_string(song.id) == id;
+        });
+        if (found == songs.end()) return make_camera_error_result("请先用网易云重新搜索这首歌");
+        chosen = *found;
+    } else if (!query.empty()) {
+        songs = ScreenNetease::query_catalog(query, error);
+        if (!error.empty()) return make_camera_error_result(error);
+        const auto title = media::music_title_key(query);
+        const auto exact = [&](const Song &song) {
+            return title == media::music_title_key(song.title) ||
+                   title == media::music_title_key(song.artist + song.title);
+        };
+        const auto match = std::find_if(songs.begin(), songs.end(), exact);
+        if (match == songs.end() || std::find_if(match + 1, songs.end(), exact) != songs.end()) {
+            return show_mcp_music_search(query, "online", true, watch_config::MusicApp::Netease);
+        }
+        chosen = *match;
+    } else {
+        if (!queue_netease_voice([](ScreenNetease &screen) { screen.resume_voice_player(); })) {
+            return make_camera_error_result("播放器忙，请重试");
+        }
+        return {.success = true, .data = service::FunctionValue(std::string(kMusicConfirm))};
+    }
+    if (!queue_netease_voice([song = std::move(chosen), queue = std::move(songs), favorites, liked_offset, liked_total,
+                             url = local ? local->url : std::string{}](ScreenNetease &screen) mutable {
+            screen.play_voice_online(std::move(song), std::move(queue), favorites, std::move(url),
+                                     liked_offset, liked_total);
+        })) return make_camera_error_result("播放器忙，请重试");
+    return {.success = true, .data = service::FunctionValue(std::string(kMusicConfirm))};
 }
 
 static service::FunctionResult music_play_callback(service::FunctionParameterMap &&params)
 {
-    VoiceMusicRequest request{get_string_param(params, "track_id"), get_string_param(params, "query"),
-                              to_lower_ascii(get_string_param(params, "source", "auto"))};
+    VoiceMusicRequest request{
+        .track_id = get_string_param(params, "track_id"),
+        .query = get_string_param(params, "query"),
+        .source = to_lower_ascii(get_string_param(params, "source", "auto")),
+        .search_error = {},
+    };
+    if (s_voice_search_active.load(std::memory_order_acquire) && !request.query.empty()) {
+        finish_voice_search_internal(0, request.query, "", true);
+        return service::FunctionResult{
+            .success = true,
+            .data = service::FunctionValue(std::string("已按设备搜歌接口跳转至搜索结果页")),
+        };
+    }
     auto &music = media::MusicSession::get_instance();
+    const bool favorites = get_string_param(params, "library") == "liked" ||
+                           request.query == "我喜欢的音乐" || request.query == "我喜欢";
+    const auto app = favorites || request.track_id.starts_with("ne:") ? watch_config::MusicApp::Netease :
+                     selected_music_app(to_lower_ascii(get_string_param(params, "app")));
+    if (app == watch_config::MusicApp::Unset) return ask_music_app();
+    if (favorites || request.track_id.starts_with("ne:")) return play_netease_voice({}, request.track_id, favorites, {});
     if (!request.track_id.empty() && !music.find_track_by_id(request.track_id)) {
         music.scan_local_tracks();
         if (!music.find_track_by_id(request.track_id)) {
@@ -2813,20 +3669,42 @@ static service::FunctionResult music_play_callback(service::FunctionParameterMap
             request.track_id.clear();
         }
     }
-    if (request.track_id.empty() && !request.query.empty() && (request.source.empty() || request.source == "auto")) {
+    if (request.track_id.empty() && !request.query.empty() && request.source != "online") {
         const auto local = music.search_sync(request.query, "local");
-        if (local.candidates.empty()) return show_mcp_music_search(request.query, "online", true);
+        if (local.candidates.empty()) {
+            const auto tracks = music.cached_local_tracks();
+            if (tracks.empty()) {
+                if (request.source == "local") return make_camera_error_result(local.error);
+                return show_mcp_music_search(request.query, "online", true, app);
+            }
+            auto review = local_music_page(tracks, 0);
+            review["status"] = "review_local";
+            review["query"] = request.query;
+            review["next_step"] = request.source == "local"
+                ? "检查曲库歌名、歌手、谐音和简称。明确唯一则再次调用 Music.Play 并传 track_id，多个合理则询问，确无匹配则说明本地未找到。"
+                : "先检查曲库歌名、歌手、谐音和简称。明确唯一则再次调用 Music.Play 并传 track_id，多个合理则询问。确无匹配就告诉用户本地未找到，并立即调用 Music.Search(source=online) 搜索原关键词。";
+            return {.success = true, .data = service::FunctionValue(boost::json::serialize(review))};
+        }
         const auto &first = local.candidates.front();
-        if (local.candidates.size() > 1 && to_lower_ascii(first.title) != to_lower_ascii(request.query)) {
+        if (!local.unique_local_match) {
             boost::json::array choices;
             for (const auto &track : local.candidates) choices.emplace_back(track_to_json(track));
             return {.success = true, .data = service::FunctionValue(boost::json::serialize(
-                     boost::json::object{{"ok", true}, {"status", "choose"}, {"candidates", std::move(choices)}}))};
+                     boost::json::object{{"ok", true}, {"status", "choose"}, {"candidates", std::move(choices)},
+                                         {"next_step", "请确认曲目，得到确认后用对应 track_id 调用 Music.Play。"}}))};
         }
         request.track_id = first.track_id;
     }
+    if (app == watch_config::MusicApp::Netease) {
+        const auto local = music.find_track_by_id(request.track_id);
+        return play_netease_voice(request.query, request.track_id, false,
+                                  local && local->source == media::MusicSource::Local ? local : std::nullopt);
+    }
     if (request.track_id.empty() && !request.query.empty() && request.source == "online" && !music.has_online_api_key()) {
         return make_camera_error_result("请在 VoCat 控制台的设备设置中配置在线音乐密钥");
+    }
+    if (const auto local = music.find_track_by_id(request.track_id); local && local->source == media::MusicSource::Local) {
+        request.local_queue = local_favorite_queue(*local);
     }
     ai_agents_invalidate_music_resume();
     {
@@ -2838,19 +3716,29 @@ static service::FunctionResult music_play_callback(service::FunctionParameterMap
         return make_camera_error_result("播放器忙，请重试");
     }
     return {.success = true, .data = service::FunctionValue(
-             std::string("已安排播放。请用一句话确认，设备会在你说完后停止本轮收音并开始播放。"))};
+             std::string(kMusicConfirm))};
 }
 
 static service::FunctionResult music_control_callback(service::FunctionParameterMap &&params)
 {
     const std::string action = get_string_param(params, "action");
     const std::string low_act = to_lower_ascii(action);
-    if (low_act == "resume" || low_act == "play") return music_play_callback({});
+    if (low_act == "play") return music_play_callback({});
+    if (low_act == "resume") {
+        const auto state = media::MusicSession::get_instance().snapshot(false).state;
+        if (state == media::PlayStatus::Idle) return music_play_callback({});
+        if (state == media::PlayStatus::Paused) {
+            if (!queue_terminal_voice_action([] { media::MusicSession::get_instance().control("resume"); })) {
+                return make_camera_error_result("播放器忙，请重试");
+            }
+            return {.success = true, .data = service::FunctionValue(std::string(kMusicConfirm))};
+        }
+    }
     if (low_act == "seek") {
         const double pos = get_number_param(params, "position_seconds", -1);
         const auto current = media::MusicSession::get_instance().snapshot(true);
         if (!std::isfinite(pos) || pos < 0 || !current.duration_ms || pos * 1000 > current.duration_ms ||
-                current.source == media::MusicSource::Bluetooth) return make_camera_error_result("该位置或音源无法调整进度");
+                !current.play_url.starts_with("file://")) return make_camera_error_result("该位置或音源无法调整进度");
         if (!GeneralServices::seek_playback(static_cast<uint32_t>(pos * 1000), current.duration_ms)) {
             return make_camera_error_result("未提交进度调整");
         }
@@ -2889,9 +3777,57 @@ static service::FunctionResult music_status_callback(service::FunctionParameterM
 
 static service::FunctionResult music_download_callback(service::FunctionParameterMap &&params)
 {
-    const std::string track_id = get_string_param(params, "track_id");
+    std::string track_id = get_string_param(params, "track_id");
+    const auto query = get_string_param(params, "query");
+    const auto app = track_id.starts_with("ne:") ? watch_config::MusicApp::Netease :
+                     selected_music_app(to_lower_ascii(get_string_param(params, "app")));
+    if (app == watch_config::MusicApp::Unset) return ask_music_app();
+    if (app == watch_config::MusicApp::Netease) {
+        auto songs = remembered_netease_results();
+        std::string error;
+        if (track_id.empty() && !query.empty()) songs = ScreenNetease::query_catalog(query, error);
+        if (!error.empty()) return make_camera_error_result(error);
+        const auto title = media::music_title_key(query);
+        const auto snapshot = media::MusicSession::get_instance().snapshot(false);
+        auto matches = [&](const ScreenNetease::OnlineSong &s) {
+            if (!track_id.empty()) return "ne:" + std::to_string(s.id) == track_id;
+            if (!title.empty()) return media::music_title_key(s.title) == title;
+            return s.id == snapshot.netease_song_id;
+        };
+        const auto found = std::find_if(songs.begin(), songs.end(), matches);
+        if (found == songs.end() || std::find_if(found + 1, songs.end(), matches) != songs.end()) {
+            if (track_id.empty() && title.empty() && snapshot.netease_song_id > 0) {
+                songs = {{.id = snapshot.netease_song_id, .title = snapshot.title, .artist = snapshot.artist, .album = snapshot.album}};
+                const auto song = songs.front();
+                if (!queue_netease_voice([song](ScreenNetease &screen) { screen.download_voice_song(song); })) {
+                    return make_camera_error_result("下载任务繁忙，请重试");
+                }
+                return music_json({{"ok", true}, {"status", "queued"}});
+            }
+            return make_camera_error_result("请先用网易云搜索并选择要下载的歌曲");
+        }
+        if (!queue_netease_voice([song = *found](ScreenNetease &screen) { screen.download_voice_song(song); })) {
+            return make_camera_error_result("下载任务繁忙，请重试");
+        }
+        return music_json({{"ok", true}, {"status", "queued"}});
+    }
+    auto &music = media::MusicSession::get_instance();
+    if (track_id.empty() && !query.empty()) {
+        const auto search = music.search_sync(query, "online");
+        if (!search.ok || search.candidates.empty()) return make_camera_error_result(search.error);
+        const auto title = media::music_title_key(query);
+        const auto matches = [&](const media::TrackItem &song) {
+            return title == media::music_title_key(song.title) ||
+                   title == media::music_title_key(song.artist + song.title);
+        };
+        const auto found = std::find_if(search.candidates.begin(), search.candidates.end(), matches);
+        if (found == search.candidates.end() || std::find_if(found + 1, search.candidates.end(), matches) != search.candidates.end()) {
+            return make_camera_error_result("请先搜索并确认要下载的歌曲");
+        }
+        track_id = found->track_id;
+    }
     show_emote_system_hint("下载音乐中");
-    const auto job = media::MusicSession::get_instance().download_track(track_id);
+    const auto job = music.download_track(track_id);
     boost::json::object resp{
         {"ok", job.ok},
         {"request_id", static_cast<int64_t>(job.request_id)},
@@ -3111,6 +4047,8 @@ static service::FunctionResult device_control_callback(service::FunctionParamete
             const auto changed = BtSpeakerHelper::call_function_sync(
                 requested == 1 ? BtSpeakerHelper::FunctionId::Start : BtSpeakerHelper::FunctionId::Stop);
             if (!changed) return make_camera_error_result("蓝牙开关失败");
+            const bool en = (requested == 1);
+            watch_config::update_and_save([en](watch_config::Config &c) { c.bt_enabled = en; });
         }
         const auto state = BtSpeakerHelper::call_function_sync<boost::json::object>(BtSpeakerHelper::FunctionId::GetState);
         if (!state) return make_camera_error_result("蓝牙状态不可用");
@@ -3199,23 +4137,75 @@ static service::FunctionResult weather_city_callback(service::FunctionParameterM
     return mcp_object({{"ok", true}, {"cities", std::move(names)}, {"active_index", weather.active_city_index()}});
 }
 
+static service::FunctionResult memo_add_callback(service::FunctionParameterMap &&params)
+{
+    const std::string text = get_string_param(params, "text");
+    if (text.empty()) return make_camera_error_result("请提供便签内容");
+    const uint16_t id = watch_memo::MemoManager::get_instance().add(text);
+    if (id == 0) return make_camera_error_result("保存便签失败，请稍后重试");
+    show_emote_system_hint("已记便签: " + text);
+    return mcp_object({{"ok", true}, {"id", static_cast<int64_t>(id)}, {"text", text}});
+}
+
+static service::FunctionResult memo_list_callback(service::FunctionParameterMap &&)
+{
+    const auto memos = watch_memo::MemoManager::get_instance().list();
+    boost::json::array arr;
+    for (const auto &m : memos) {
+        arr.push_back(boost::json::object{
+            {"id", static_cast<int64_t>(m.id)},
+            {"text", m.text},
+            {"done", m.done},
+        });
+    }
+    return mcp_object({{"ok", true}, {"count", static_cast<int64_t>(arr.size())}, {"memos", std::move(arr)}});
+}
+
+static service::FunctionResult memo_done_callback(service::FunctionParameterMap &&params)
+{
+    const double raw_id = get_number_param(params, "id", 0.0);
+    const double raw_done = get_number_param(params, "done", 1.0);
+    if (!std::isfinite(raw_id) || raw_id < 1 || raw_id > 65535 || std::trunc(raw_id) != raw_id) {
+        return make_camera_error_result("请先用 Memo.List 查便签编号");
+    }
+    const bool ok = watch_memo::MemoManager::get_instance().set_done(static_cast<uint16_t>(raw_id), raw_done != 0.0);
+    if (!ok) return make_camera_error_result("未找到该便签");
+    return mcp_object({{"ok", true}, {"id", static_cast<int64_t>(raw_id)}, {"done", raw_done != 0.0}});
+}
+
+static service::FunctionResult memo_delete_callback(service::FunctionParameterMap &&params)
+{
+    const double raw_id = get_number_param(params, "id", 0.0);
+    if (!std::isfinite(raw_id) || raw_id < 1 || raw_id > 65535 || std::trunc(raw_id) != raw_id) {
+        return make_camera_error_result("请先用 Memo.List 查便签编号");
+    }
+    const bool ok = watch_memo::MemoManager::get_instance().remove(static_cast<uint16_t>(raw_id));
+    if (!ok) return make_camera_error_result("未找到该便签");
+    return mcp_object({{"ok", true}, {"id", static_cast<int64_t>(raw_id)}});
+}
+
 static service::FunctionResult timer_callback(service::FunctionParameterMap &&params)
 {
     const auto action = get_string_param(params, "action");
     auto &display = Display::get_instance();
     if (action == "status") {
         const auto state = display.timer_snapshot();
-        return mcp_object({{"ok", true}, {"running", state.running}, {"finished", state.finished},
+        const char *mode = state.is_pomodoro ? (state.is_break ? "pomodoro_break" : "pomodoro_focus")
+                           : (state.is_countdown ? "countdown" : "stopwatch");
+        return mcp_object({{"ok", true}, {"mode", mode}, {"is_pomodoro", state.is_pomodoro},
+                           {"is_break", state.is_break}, {"round", static_cast<int64_t>(state.round)},
+                           {"running", state.running}, {"finished", state.finished},
                            {"remaining_ms", state.remaining_ms}, {"target_ms", state.target_ms}});
     }
-    if (action != "start" && action != "pause" && action != "resume" && action != "reset") {
+    if (action != "start" && action != "pomodoro" && action != "pomodoro_break" &&
+            action != "pause" && action != "resume" && action != "reset") {
         return make_camera_error_result("不支持的计时操作");
     }
     const auto seconds = get_number_param(params, "seconds", 0);
     if (!std::isfinite(seconds) || seconds < 0 || seconds > 86400 ||
             (action == "start" && seconds < 1)) return make_camera_error_result("倒计时范围为 1 秒至 24 小时");
     if (!display.control_timer(action, static_cast<uint32_t>(seconds))) return make_camera_error_result("计时器暂不可用");
-    if (action == "start") end_voice_after_page_reply();
+    if (action == "start" || action == "pomodoro" || action == "pomodoro_break") end_voice_after_page_reply();
     return mcp_object({{"ok", true}, {"state", "queued"}});
 }
 
@@ -3230,7 +4220,7 @@ static bool add_watch_mcp_tools()
     tools.push_back(mcp_utils::CustomTool{
         .schema = {
             .name = "App.Open",
-            .description = "打开应用。相册是 album。打开相机用 Camera.Open，拍照用 Camera.TakePhoto，问镜头里的内容用 Camera.Inspect。应用名：emote, launcher, control_center, notifications, minus_one, alarm, weather, music, album, files, timer, game, settings, wifi, about.",
+            .description = "打开应用：普通音乐 music，网易云 netease，电子木鱼 woodfish，便签 memo，计时 timer，相册 album，设置 settings，其他 emote, launcher, control_center, notifications, minus_one, alarm, weather, files, game, wifi, about。拍照用 Camera.TakePhoto。",
             .parameters = {
                 {
                     .name = "app_id",
@@ -3245,16 +4235,17 @@ static bool add_watch_mcp_tools()
     tools.push_back(mcp_utils::CustomTool{
         .schema = {
             .name = "Music.Search",
-            .description = "搜索音乐。默认搜在线曲库并打开结果页，等用户选择在线播放或下载。只搜索时不要自动播放或下载。返回候选 track_id。",
+            .description = "【必须使用本设备接口搜歌，严禁使用小智内置/平台自带搜歌】当用户搜歌、找歌，或在手表搜歌页只说歌名/歌手名或说“我想听XX/搜XX”时，必须从原话中判断并提取歌名关键词作为 query 调用本工具。仅打开搜索结果页，不自动播放。",
             .parameters = {
+                {.name = "app", .description = "只有用户明确指定时用 netease 或 music，未指定留空。", .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string())},
                 {
                     .name = "query",
-                    .description = "Song title or keyword to search.",
+                    .description = "Extracted song title or artist + song title keyword (e.g. 晴天, 周杰伦 稻香).",
                     .type = service::FunctionValueType::String,
                 },
                 {
                     .name = "source",
-                    .description = "Search source: local, online, or auto.",
+                    .description = "Search source: online (default), local, or auto.",
                     .type = service::FunctionValueType::String,
                     .default_value = service::FunctionValue(std::string("online")),
                 },
@@ -3266,7 +4257,11 @@ static bool add_watch_mcp_tools()
     tools.push_back(mcp_utils::CustomTool{
         .schema = {
             .name = "Music.List",
-            .description = "查看设备上有哪些音乐，列出本地曲库和歌曲编号。",
+            .description = "查看手表本地SD卡曲库里有哪些已保存的歌曲及编号。在回答“本地有没有某首歌”前必须先调用本工具或 Music.Play，严禁凭空说没有这首歌。",
+            .parameters = {{
+                .name = "offset", .description = "下一页使用上次返回的 next_offset。",
+                .type = service::FunctionValueType::Number, .default_value = service::FunctionValue(0.0),
+            }},
             .require_scheduler = false,
         },
         .callback = music_list_callback,
@@ -3274,23 +4269,25 @@ static bool add_watch_mcp_tools()
     tools.push_back(mcp_utils::CustomTool{
         .schema = {
             .name = "Music.Play",
-            .description = "播放音乐并打开播放器。用户直接说歌名时必须传 query，默认先找本地，找不到便搜索在线并等待用户决定。track_id 只能用本轮查询返回的有效编号。不指定歌曲时续播。",
+            .description = "点歌默认先匹配 SD 卡。收到 choose_player 就询问默认播放器。收到 review_local 先看曲库和 Music.List，用唯一实际 track_id；有歧义请确认；确认本地没有才告知并调用 Music.Search(source=online)，保留指定 app。播放我喜欢用 library=liked。",
             .parameters = {
+                {.name = "app", .description = "用户明确指定时用 netease 或 music，未指定留空。", .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string())},
+                {.name = "library", .description = "用户要播放网易云「我喜欢」时传 liked，其余留空。", .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string())},
                 {
                     .name = "track_id",
-                    .description = "Exact ID from this conversation's search or list. Omit when the user supplies a title.",
+                    .description = "Use the returned track_id when you have selected a specific song from the device library or search results. Never invent an ID.",
                     .type = service::FunctionValueType::String,
                     .default_value = service::FunctionValue(std::string("")),
                 },
                 {
                     .name = "query",
-                    .description = "Use the song title exactly as requested, including punctuation, e.g. 12.31.",
+                    .description = "Use the title as spoken, or the exact title/track_id returned by Music.List. For example, 5点20AM and 5:20AM match the same local title.",
                     .type = service::FunctionValueType::String,
                     .default_value = service::FunctionValue(std::string("")),
                 },
                 {
                     .name = "source",
-                    .description = "Preferred source when searching by query: local, online, or auto.",
+                    .description = "auto 优先 SD；明确只听本地用 local，明确只在线用 online。",
                     .type = service::FunctionValueType::String,
                     .default_value = service::FunctionValue(std::string("auto")),
                 },
@@ -3329,6 +4326,8 @@ static bool add_watch_mcp_tools()
             .name = "Music.Download",
             .description = "仅在用户明确选择下载后，将在线歌曲保存到 SD 卡。track_id 留空时使用最近的在线歌曲。",
             .parameters = {
+                {.name = "app", .description = "用户明确指定时用 netease 或 music。", .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string())},
+                {.name = "query", .description = "没有 track_id 时可传完整歌名。", .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string())},
                 {
                     .name = "track_id",
                     .description = "Track ID from Music.Search (empty for current online song).",
@@ -3359,13 +4358,13 @@ static bool add_watch_mcp_tools()
     tools.push_back(mcp_utils::CustomTool{
         .schema = {
             .name = "Alarm.Set",
-            .description = "新建或修改闹钟。修改时先用 Alarm.List 查编号，只传需要修改的字段。",
+            .description = "新建或修改定时闹钟。只要用户说了具体提醒时间（如“明早8点提醒我吃药”“记得下午3点叫我开会”），必须调用本工具并把提醒内容填入 label；若没有具体提醒时间只是随手记事，请改用 Memo.Add。修改时先用 Alarm.List 查编号。",
             .parameters = {
                 {.name = "id", .description = "ID to edit. Omit to create.", .type = service::FunctionValueType::Number, .default_value = service::FunctionValue(0.0)},
                 {.name = "hour", .description = "Hour in 24h format (0-23).", .type = service::FunctionValueType::Number, .default_value = service::FunctionValue(-1.0)},
                 {.name = "minute", .description = "Minute (0-59).", .type = service::FunctionValueType::Number, .default_value = service::FunctionValue(-1.0)},
                 {.name = "repeat", .description = "once, daily, weekday or weekend.", .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string())},
-                {.name = "label", .description = "Short alarm label.", .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string())},
+                {.name = "label", .description = "提醒事项或闹钟内容（如“开会”“吃药”“取快递”），用户说了提醒什么就必须填写。", .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string())},
             },
             .require_scheduler = false,
         },
@@ -3435,12 +4434,38 @@ static bool add_watch_mcp_tools()
              .type = service::FunctionValueType::Number, .default_value = service::FunctionValue(91.0)},
         },
         weather_city_callback);
-    add("Timer.Control", "设置、暂停、继续、重置或查询倒计时。开始需传秒数。",
+    add("Timer.Control", "控制倒计时与番茄钟（开始倒计时、开启番茄专注或番茄休息、暂停、继续、重置、查状态）。",
         {
-            {.name = "action", .description = "start, pause, resume, reset, status.", .type = service::FunctionValueType::String},
-            {.name = "seconds", .description = "Duration for start.", .type = service::FunctionValueType::Number,
-             .default_value = service::FunctionValue(0.0)},
+            {.name = "action", .description = "start (countdown), pomodoro (25m focus), pomodoro_break (5m break), pause, resume, reset, status.",
+             .type = service::FunctionValueType::String},
+            {.name = "seconds", .description = "Required for start; optional custom seconds for pomodoro/pomodoro_break.",
+             .type = service::FunctionValueType::Number, .default_value = service::FunctionValue(0.0)},
         }, timer_callback);
+    add("Memo.Add", "添加语音便签/备忘录。仅用于没有具体提醒时间的记事（如“记住买牛奶”“帮我记一下快递单号”）；若用户说了具体时间要提醒（如“记得晚上8点提醒我买牛奶”），必须改用 Alarm.Set 并填 label，切勿用本工具。",
+        {
+            {.name = "text", .description = "需要记录的便签内容。", .type = service::FunctionValueType::String},
+        }, memo_add_callback);
+    add("Memo.List", "查看手表上保存的全部语音便签/备忘录（含编号、内容与是否已完成）。", {}, memo_list_callback);
+    add("Music.Preferences", "查询或保存默认音乐播放器，只有用户明确确认设置时才传 app。收到 choose_player 应先询问，保存后继续原请求。",
+        {{.name = "app", .description = "music 原音乐，netease 网易云，unset 清除，留空查询。",
+          .type = service::FunctionValueType::String, .default_value = service::FunctionValue(std::string())}},
+        music_preferences_callback);
+    add("Woodfish.Strike", "敲一下电子木鱼并计数。只打开木鱼用 App.Open(woodfish)。", {}, [](service::FunctionParameterMap &&) {
+        if (!queue_terminal_voice_action([] { Display::get_instance().strike_woodfish(); })) {
+            return make_camera_error_result("木鱼操作繁忙");
+        }
+        return music_json({{"ok", true}, {"status", "queued"}});
+    });
+    add("Memo.Done", "将指定编号的便签标记为已完成或未完成。先用 Memo.List 查编号。",
+        {
+            {.name = "id", .description = "Memo ID from Memo.List.", .type = service::FunctionValueType::Number},
+            {.name = "done", .description = "1 for done, 0 for undone.", .type = service::FunctionValueType::Number,
+             .default_value = service::FunctionValue(1.0)},
+        }, memo_done_callback);
+    add("Memo.Delete", "删除指定编号的语音便签。先用 Memo.List 查编号。",
+        {
+            {.name = "id", .description = "Memo ID from Memo.List.", .type = service::FunctionValueType::Number},
+        }, memo_delete_callback);
     auto result = XiaoZhiHelper::call_function_sync<boost::json::array>(
         XiaoZhiHelper::FunctionId::AddMCP_ToolsWithCustomFunction,
         BROOKESIA_DESCRIBE_TO_JSON(tools).as_array());

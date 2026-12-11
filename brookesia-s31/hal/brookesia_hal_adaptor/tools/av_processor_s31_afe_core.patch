@@ -1,0 +1,14 @@
+--- a/src/audio_processor.c
++++ b/src/audio_processor.c
+@@ -1226,6 +1226,11 @@ static esp_err_t recorder_setup_afe_config(audio_recorder_handle_t rec)
+     }
+     rec->afe_cfg->agc_init = agc_enable;
+     rec->afe_cfg->wakenet_init = wakeup_mode;
++#if CONFIG_IDF_TARGET_ESP32S31
++    /* ESP32-S31 PIE SIMD exists only on Core 1; start AFE SE directly there. */
++    rec->afe_cfg->afe_perferred_core = 1;
++    rec->afe_cfg->afe_perferred_priority = 5;
++#endif
+
+     esp_gmf_afe_manager_cfg_t afe_manager_cfg = DEFAULT_GMF_AFE_MANAGER_CFG(rec->afe_cfg, NULL, NULL, NULL, NULL);
+     if (rec->config.afe_feed_task_config.task_stack > 0) {

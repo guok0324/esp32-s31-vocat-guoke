@@ -191,6 +191,8 @@ public:
     bool open_voice_capture();
     void close_voice_capture();
     bool read_voice_pcm(int16_t *samples, size_t count, int16_t *reference = nullptr);
+    bool is_voice_capture_active() const;
+    bool is_encoder_started() const;
 
     /**
      * @brief Returns the process-wide singleton audio device.

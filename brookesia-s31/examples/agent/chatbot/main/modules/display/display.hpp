@@ -33,6 +33,9 @@ namespace media { struct TrackItem; }
 class ScreenFiles;
 class ScreenTimer;
 class ScreenGame;
+class ScreenMemo;
+class ScreenWoodfish;
+class ScreenNetease;
 class ScreenAbout;
 
 class Display {
@@ -48,6 +51,9 @@ class Display {
     friend class ScreenFiles;
     friend class ScreenTimer;
     friend class ScreenGame;
+    friend class ScreenMemo;
+    friend class ScreenWoodfish;
+    friend class ScreenNetease;
     friend class ScreenAbout;
 
 public:
@@ -79,12 +85,24 @@ public:
     bool prepare_startup();
     bool start(const Config &config);
 
+    struct PendingWifiInfo {
+        std::string ssid;
+        bool is_connected = false;
+        bool is_saved = false;
+        bool locked = true;
+        int rssi = 0;
+    };
+
     /* Open the Wi-Fi password editor for a specific AP (used by the AP list). */
     void open_wifi_editor(const std::string &ssid);
     std::string take_pending_ssid();
     void open_wifi_info(const std::string &ssid);
+    void open_wifi_info(const PendingWifiInfo &info);
     std::string take_pending_info_ssid();
+    PendingWifiInfo take_pending_wifi_info();
     void open_bluetooth_settings_direct();
+    void open_cloud_bind_direct();
+    void open_monitor_settings();
     bool show_video();
     bool show_emote();
     const std::string &output_name() const
@@ -105,6 +123,9 @@ public:
     }
     struct TimerSnapshot {
         bool is_countdown = false;
+        bool is_pomodoro = false;
+        bool is_break = false;
+        uint8_t round = 1;
         bool running = false;
         bool finished = false;
         uint64_t remaining_ms = 0;
@@ -113,12 +134,16 @@ public:
 
     bool send_display_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
     bool send_storage_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
-    bool refresh_storage_screens();
+    bool refresh_storage_screens(bool media_saved = false);
     bool post_backend_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
     bool trigger_ui_action(const std::string &action);
+    void reveal_from(lv_obj_t *anchor, std::function<void()> open, uint32_t duration_ms = 155);
+    void reveal_action(lv_event_t *event, DisplayAction action);
     bool open_app(const std::string &app_id, std::string &active_app, std::string &error, bool keep_agent_awake = false,
                   std::function<void()> on_open = {});
     void show_music_player(bool bluetooth);
+    bool run_netease(std::function<void(ScreenNetease &)> action);
+    bool strike_woodfish();
     bool show_captured_photo(std::shared_ptr<uint16_t> pixels);
     void show_music_search(std::string query, const media::TrackItem *track, std::string error);
     void open_notifications_for_alert();
@@ -188,7 +213,7 @@ private:
     void cancel_pointer_press();
     void handle_gesture(const GestureInfo &info);
     void queue_gesture(const GestureInfo &info);
-    bool send_camera_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task);
+    bool send_camera_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task, int delay_ms = 0);
 
     bool start_ui_state_machine();
     void start_boot_splash();
@@ -219,7 +244,7 @@ private:
     std::shared_ptr<GestureSample> pending_gesture_move_;
 
     std::string pending_wifi_ssid_;
-    std::string pending_info_ssid_;
+    PendingWifiInfo pending_wifi_info_{};
     std::unique_ptr<esp_brookesia::lib_utils::StateMachine> ui_state_machine_;
     bool gesture_consumed_ = true;
     bool gesture_moved_ = false;
@@ -244,9 +269,13 @@ private:
     lv_indev_t *pointer_indev_ = nullptr;
     lv_indev_read_cb_t orig_indev_read_cb_ = nullptr;
     std::atomic<int64_t> input_block_until_us_{0};
+    lv_obj_t *reveal_overlay_ = nullptr;
+    lv_area_t reveal_origin_{};
+    lv_color_t reveal_color_{};
+    std::function<void()> reveal_open_;
     std::atomic<int64_t> last_scroll_us_{0};
     bool wait_indev_release_ = false;
-    bool pointer_pressed_ = false;
+    std::atomic<bool> pointer_pressed_{false};
     bool pointer_moved_ = false;
     bool press_braked_scroll_ = false;
     int pointer_travel_px_ = 0;
@@ -263,7 +292,7 @@ private:
     std::atomic<bool> follow_active_{false};
     int follow_start_pos_ = 0;
     std::atomic<int> follow_offset_{0};
-    bool follow_settling_ = false;
+    std::atomic<bool> follow_settling_{false};
     int64_t follow_settling_since_us_ = 0;
     void heal_stale_follow_settling();
     bool handle_follow_pressing(const GestureInfo &info);
@@ -285,6 +314,9 @@ private:
     std::shared_ptr<ScreenFiles> screen_files_;
     std::shared_ptr<ScreenTimer> screen_timer_;
     std::shared_ptr<ScreenGame> screen_game_;
+    std::shared_ptr<ScreenMemo> screen_memo_;
+    std::shared_ptr<ScreenWoodfish> screen_woodfish_;
+    std::shared_ptr<ScreenNetease> screen_netease_;
     std::atomic<bool> suppress_next_agent_sleep_{false};
     /* Which page opened each shared sub-screen, so "back" returns to its caller. */
     std::string settings_entry_screen_;
@@ -293,5 +325,7 @@ private:
     std::string alarm_entry_screen_;
     std::string weather_entry_screen_;
     std::string music_entry_screen_;
+    std::string netease_entry_screen_;
     std::string timer_entry_screen_;
+    std::string memo_entry_screen_;
 };

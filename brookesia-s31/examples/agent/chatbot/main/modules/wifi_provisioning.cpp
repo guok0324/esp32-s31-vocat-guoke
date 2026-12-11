@@ -171,7 +171,7 @@ void WifiProvisioning::start_sta_connect_flow()
     };
 
     /* Do NOT automatically switch to SoftAP provisioning when saved APs exist!
-       SvcWiFi already loads LastAp first, retries 3 times, and iterates saved APs.
+       SvcWiFi scans for saved APs and retries a selected connection on failure.
        Previously, switching to SoftAP on the first transient Disconnected caused
        TriggerSoftApProvisionStop to disconnect the STA right after it connected. */
     auto on_sta_general_event = [this, post_reset_active_conn](

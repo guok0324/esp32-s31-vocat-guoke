@@ -22,7 +22,11 @@
 #include <vector>
 
 #if defined(ESP_PLATFORM)
+#include "sdkconfig.h"
+#include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #endif
@@ -48,7 +52,7 @@ constexpr uint32_t INVALID_TOUCH_ID = 0;
 constexpr float PI = 3.14159265358979323846F;
 #if defined(ESP_PLATFORM)
 constexpr const char *TOUCH_INTERRUPT_TASK_NAME = "svc_display_touch_irq";
-constexpr uint32_t TOUCH_INTERRUPT_TASK_STACK_SIZE = 3 * 1024;
+constexpr uint32_t TOUCH_INTERRUPT_TASK_STACK_SIZE = 4 * 1024;
 constexpr UBaseType_t TOUCH_INTERRUPT_TASK_PRIORITY = 5;
 #endif
 
@@ -107,10 +111,20 @@ struct Display::TouchInterruptBridge {
             return false;
         }
         running = true;
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && CONFIG_SPIRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        /* Touch IRQ task only performs I2C reads (zero Flash/NVS): keep its 3 KiB stack in PSRAM
+           and pin it to Core 1 at prio 10 alongside LVGL for low-latency touch response. */
+        const auto task_ret = xTaskCreatePinnedToCoreWithCaps(
+                                  TouchInterruptBridge::task_entry, TOUCH_INTERRUPT_TASK_NAME,
+                                  TOUCH_INTERRUPT_TASK_STACK_SIZE, this, 10, &task, 1,
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                              );
+#else
         const auto task_ret = xTaskCreate(
                                   TouchInterruptBridge::task_entry, TOUCH_INTERRUPT_TASK_NAME,
                                   TOUCH_INTERRUPT_TASK_STACK_SIZE, this, TOUCH_INTERRUPT_TASK_PRIORITY, &task
                               );
+#endif
         if (task_ret != pdPASS) {
             running = false;
             BROOKESIA_LOGE("Failed to create Display touch interrupt task");
@@ -206,6 +220,13 @@ struct Display::TouchInterruptBridge {
         if (bridge != nullptr) {
             bridge->task_loop();
         }
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && CONFIG_SPIRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        uint8_t *stk = xTaskGetStackStart(nullptr);
+        if (stk != nullptr && !esp_ptr_internal(stk)) {
+            vTaskDeleteWithCaps(nullptr);
+            return;
+        }
+#endif
         vTaskDelete(nullptr);
     }
 #endif

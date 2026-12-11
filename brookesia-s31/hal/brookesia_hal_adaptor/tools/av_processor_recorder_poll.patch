@@ -1,0 +1,63 @@
+--- a/src/audio_processor.c
++++ b/src/audio_processor.c
+@@ -2358,7 +2358,7 @@
+     return ESP_OK;
+ }
+
+-esp_err_t audio_recorder_read_data(audio_recorder_handle_t rec, uint8_t *data, int data_size)
++static esp_err_t audio_recorder_read(audio_recorder_handle_t rec, uint8_t *data, int data_size, TickType_t ticks)
+ {
+     if (!rec || !data || data_size <= 0) {
+         ESP_LOGE(TAG, "Invalid parameters for recorder read");
+@@ -2368,8 +2368,20 @@
+         ESP_LOGW(TAG, "Recorder not available for reading, state: %d, fifo: %p", rec->state, rec->fifo);
+         return ESP_FAIL;
+     }
++    if (ticks == 0) {
++        uint32_t available = 0;
++        if (esp_gmf_fifo_get_filled_size(rec->fifo, &available) != ESP_GMF_ERR_OK) {
++            return ESP_FAIL;
++        }
++        if (available == 0) {
++            return 0;
++        }
++    }
+     esp_gmf_data_bus_block_t blk = {0};
+-    int ret = esp_gmf_fifo_acquire_read(rec->fifo, &blk, data_size, portMAX_DELAY);
++    int ret = esp_gmf_fifo_acquire_read(rec->fifo, &blk, data_size, ticks);
++    if (ticks == 0 && ret == ESP_GMF_IO_TIMEOUT) {
++        return 0;
++    }
+     if (ret < 0) {
+         ESP_LOGE(TAG, "Failed to acquire read from recorder FIFO (%d)", ret);
+         return ret;
+@@ -2387,6 +2399,17 @@
+ #endif  /* CONFIG_MEDIA_DUMP_ENABLE && CONFIG_MEDIA_DUMP_AUDIO_AFTER_AEC */
+     return bytes_to_copy;
+ }
++
++esp_err_t audio_recorder_read_data(audio_recorder_handle_t rec, uint8_t *data, int data_size)
++{
++    return audio_recorder_read(rec, data, data_size, portMAX_DELAY);
++}
++
++esp_err_t audio_recorder_try_read_data(audio_recorder_handle_t rec, uint8_t *data, int data_size)
++{
++    return audio_recorder_read(rec, data, data_size, 0);
++}
++
+ esp_err_t audio_feeder_feed_data(audio_feeder_handle_t fd, uint8_t *data, int data_size)
+ {
+     if (!fd || !data || data_size <= 0) {
+--- a/include/audio_processor.h
++++ b/include/audio_processor.h
+@@ -553,6 +553,9 @@
+  */
+ esp_err_t audio_recorder_read_data(audio_recorder_handle_t handle, uint8_t *data, int data_size);
+
++/* Read one available frame, or return 0 if no frame is ready. Serialize with close. */
++esp_err_t audio_recorder_try_read_data(audio_recorder_handle_t handle, uint8_t *data, int data_size);
++
+ /**
+  * @brief  Opens the audio feeder system
+  *

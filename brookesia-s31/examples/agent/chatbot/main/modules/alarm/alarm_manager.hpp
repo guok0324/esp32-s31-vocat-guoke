@@ -36,8 +36,17 @@ struct NotificationItem {
     uint32_t id = 0;
     std::string title;
     std::string body;
-    std::string source; /* "系统", "小智", "网页", "计时器", etc. */
+    std::string source; /* "系统", "小智", "网页", "计时器", "传输", etc. */
     int64_t created_us = 0;
+};
+
+struct ActivityProgress {
+    std::string key;    /* Unique channel: "usb_xfer", "lan_xfer", "cloud_xfer", "music_dl", "ota_dl", "cam_rec" */
+    std::string title;  /* Short header: e.g. "USB 上传", "局域网下载", "云端上传", "音乐下载" */
+    std::string detail; /* Filename / bytes / state */
+    int percent = -1;   /* 0..100, or -1 for indeterminate */
+    int speed_kbps = 0; /* >0 shows "xxx KB/s" */
+    int64_t updated_us = 0;
 };
 
 std::string format_repeat_mask(uint8_t mask);
@@ -72,6 +81,12 @@ public:
     bool dismiss_notification(uint32_t id);
     void clear_notifications();
     size_t unread_count() const;
+
+    /* Live ongoing progress cards in Notification Center (USB/LAN/Cloud transfers, music/OTA download, recording). */
+    void update_activity(const std::string &key, const std::string &title, const std::string &detail,
+                         int percent, int speed_kbps = 0);
+    void finish_activity(const std::string &key);
+    std::vector<ActivityProgress> list_activities() const;
 
 private:
     AlarmManager() = default;

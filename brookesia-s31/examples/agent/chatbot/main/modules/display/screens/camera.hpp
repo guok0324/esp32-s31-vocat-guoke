@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <array>
 #include <string>
 
 #include "lvgl.h"
@@ -39,4 +40,5 @@ private:
     lv_obj_t *image_ = nullptr;
     lv_obj_t *title_ = nullptr;
     lv_obj_t *status_ = nullptr;
+    std::array<lv_obj_t *, 3> capture_controls_{};
 };

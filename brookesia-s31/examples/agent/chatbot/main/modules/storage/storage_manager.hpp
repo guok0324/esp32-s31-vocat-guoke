@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -34,6 +35,9 @@ private:
 
 bool sd_ready();
 
+// SDMMC can read and write directly from aligned PSRAM. Release with heap_caps_free().
+uint8_t *allocate_sd_io_buffer(size_t size);
+
 /* Directory that holds user media: /sdcard when a card is present, /littlefs
    otherwise. Never returns a trailing slash. */
 const std::string &media_root();
@@ -49,6 +53,7 @@ size_t total_kb();
 bool normalize_user_sd_path(const std::string &raw, std::string &out);
 
 int delete_user_path(const std::string &raw, std::string &error);
+int rename_user_path(const std::string &raw, const std::string &name, std::string &error);
 bool save_photo(const uint8_t *jpeg, size_t size, std::string &path);
 
 enum class PublishResult { Saved, Exists, Failed };

@@ -181,7 +181,7 @@ private:
     void notify_softap_event(wifi::SoftApEvent event);
     void notify_softap_params_updated(const wifi::SoftApParams &params);
 
-    bool on_wifi_event(uint8_t event, bool scan_failed);
+    bool on_wifi_event(uint8_t event, bool scan_failed, int disc_reason = -1, int disc_rssi = 0);
     bool on_ip_event(uint8_t event);
 
     bool update_scan_ap_infos();
@@ -209,6 +209,11 @@ private:
     void *ip_event_handler_instance_ = nullptr;
     bool station_link_up_ = false;
     bool station_ip_ready_ = false;
+#if CONFIG_IDF_TARGET_ESP32S31 && !CONFIG_ESP_HOSTED_ENABLED
+    std::string compatibility_ssid_;
+    uint8_t default_station_protocols_ = 0;
+    bool station_compatibility_active_ = false;
+#endif
     uint64_t connected_since_ms_ = 0;
     wifi::ConnectApInfo target_connect_ap_info_{};
     wifi::ConnectApInfo last_connected_ap_info_{};

@@ -13,6 +13,8 @@
 
 #include "lvgl.h"
 #include "brookesia/lib_utils/state_base.hpp"
+#include "modules/display/ui/media_decoder.hpp"
+#include "modules/display/ui/round_keyboard.hpp"
 #include "common.hpp"
 
 class ScreenFiles : public esp_brookesia::lib_utils::StateBase {
@@ -63,14 +65,20 @@ private:
     void cancel_dir_load();
     void open_entry(const Entry &e);
     void open_photo(const std::string &path, const std::string &name);
-    void open_mjpg(const std::string &path, const std::string &name);
+    void open_video(const std::string &path, const std::string &name);
     void open_audio(const std::string &path, const std::string &name, bool is_mp4);
     void open_text(const std::string &path, const std::string &name);
     void close_media();
     void refresh_audio_status();
     void toggle_audio();
-    void step_mjpg_frame();
-    struct MjpgStream;
+    void toggle_video_pause();
+    void toggle_video_fit();
+    void open_action_modal(const Entry &e);
+    void close_action_modals();
+    void open_delete_confirm();
+    void execute_delete_selected();
+    void open_rename_modal();
+    void execute_rename_selected(const std::string &new_name);
 
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
@@ -82,17 +90,45 @@ private:
     lv_obj_t *dir_info_ = nullptr;
     lv_obj_t *file_list_ = nullptr;
 
-    /* Image / MJPG viewer */
+    /* Image / Video (MP4 + MJPG) viewer */
     lv_obj_t *media_view_ = nullptr;
     lv_obj_t *media_img_ = nullptr;
     lv_obj_t *media_hud_ = nullptr;
     lv_obj_t *media_title_ = nullptr;
+    lv_obj_t *media_vid_hud_ = nullptr;
+    lv_obj_t *media_vid_bar_ = nullptr;
+    lv_obj_t *media_vid_time_ = nullptr;
+    lv_obj_t *media_back_btn_ = nullptr;
+    lv_obj_t *media_play_btn_ = nullptr;
+    lv_obj_t *media_play_lbl_ = nullptr;
+    lv_obj_t *media_fit_btn_ = nullptr;
+    lv_obj_t *media_fit_lbl_ = nullptr;
     std::shared_ptr<uint16_t> photo_pixels_;
     std::shared_ptr<std::atomic<uint32_t>> media_request_ = std::make_shared<std::atomic<uint32_t>>(0);
     lv_image_dsc_t frame_dsc_{};
-    std::shared_ptr<MjpgStream> mjpg_stream_;
-    lv_timer_t *mjpg_timer_ = nullptr;
-    bool mjpg_paused_ = false;
+    std::shared_ptr<const uint16_t> video_pixels_;
+    std::shared_ptr<media_decoder::VideoPlayer> video_player_;
+    media_decoder::FitMode video_fit_mode_ = media_decoder::FitMode::Auto;
+    media_decoder::FitMode video_effective_fit_ = media_decoder::FitMode::FillCircle;
+    bool video_paused_ = false;
+    bool video_audio_started_ = false;
+
+    /* Long-press file/folder action menu, delete confirm modal, and circular rename keyboard */
+    lv_obj_t *action_modal_ = nullptr;
+    lv_obj_t *action_title_ = nullptr;
+    lv_obj_t *action_sub_ = nullptr;
+    lv_obj_t *confirm_modal_ = nullptr;
+    lv_obj_t *confirm_title_ = nullptr;
+    lv_obj_t *confirm_sub_ = nullptr;
+    lv_obj_t *rename_modal_ = nullptr;
+    lv_obj_t *rename_field_lbl_ = nullptr;
+    lv_obj_t *rename_hint_ = nullptr;
+    watch_ui::RoundKeyboard rename_kb_{};
+    std::string rename_text_;
+    void update_rename_display();
+    Entry selected_entry_{};
+    bool has_selected_entry_ = false;
+    bool long_press_consumed_ = false;
 
     /* Inline Audio viewer */
     lv_obj_t *audio_view_ = nullptr;

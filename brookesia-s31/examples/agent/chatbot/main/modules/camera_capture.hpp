@@ -21,6 +21,7 @@ enum class Lease : uint32_t {
     WebStream   = 1u << 1,
     Snapshot    = 1u << 2,
     CloudStream = 1u << 3,
+    Recording   = 1u << 4,
 };
 
 constexpr int kInWidth = 1280;
@@ -77,10 +78,26 @@ uint32_t drop_count();
 bool get_frame(uint16_t *dst, int dst_stride);
 
 /**
- * @brief Zero-copy triple-buffer handoff: swaps @p *ui_buf with the newest
- *        converted frame buffer.
+ * @brief Copy the latest converted frame to a buffer owned exclusively by the UI.
  */
-bool swap_frame(uint16_t **ui_buf, int *y_begin = nullptr, int *y_end = nullptr);
+bool copy_preview_frame(uint16_t *ui_buf, int *y_begin = nullptr, int *y_end = nullptr);
+
+/**
+ * @brief Zero-copy triple-buffer pointer swap of the latest preview frame (both buffers must be kFrameBytes PSRAM).
+ */
+bool swap_preview_frame(uint16_t *&ui_buf, int *y_begin = nullptr, int *y_end = nullptr);
+
+struct RecordingFrame {
+    uint32_t sequence = 0;
+    int64_t captured_us = 0;
+    int64_t convert_us = 0;
+};
+
+// The recorder owns both buffers (swapped zero-copy via wait_record_frame).
+// stop_record_frames() returns the buffer currently held as staging so the caller can free both.
+bool start_record_frames(uint8_t *staging, int width, int height, bool fullscreen);
+bool wait_record_frame(uint8_t *&dst, RecordingFrame &frame);
+uint8_t *stop_record_frames();
 
 /**
  * @brief Capture a single HD RGB565 snapshot (720x720 in fullscreen mode, or

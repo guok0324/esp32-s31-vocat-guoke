@@ -27,7 +27,7 @@ public:
     void settle_drag(bool commit, bool dismissing = false);
 
 private:
-    static constexpr int kCardCount = 3;
+    static constexpr int kCardCount = 4;
 
     void build_ui();
     void destroy_ui();
@@ -74,14 +74,22 @@ private:
     lv_obj_t *alarm_disc_ = nullptr;
     lv_obj_t *alarm_disc_ico_ = nullptr;
 
-    /* Card 2: Timer */
+    /* Card 2: Timer / Pomodoro */
     lv_obj_t *timer_disc_ = nullptr;
     lv_obj_t *timer_disc_ico_ = nullptr;
     lv_obj_t *timer_title_label_ = nullptr;
     lv_obj_t *timer_sub_label_ = nullptr;
 
+    /* Card 3: Voice Memos */
+    lv_obj_t *memo_disc_ = nullptr;
+    lv_obj_t *memo_disc_ico_ = nullptr;
+    lv_obj_t *memo_title_label_ = nullptr;
+    lv_obj_t *memo_sub_label_ = nullptr;
+
     int32_t saved_scroll_y_ = 0;
     lv_timer_t *refresh_timer_ = nullptr;
     uint32_t theme_listener_ = 0;
+    uint32_t applied_theme_ = 0xFFFFFFFFu;
+    bool deferred_enter_refresh_ = false;
     std::atomic<bool> is_active_{false};
 };

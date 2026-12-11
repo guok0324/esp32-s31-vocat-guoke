@@ -20,6 +20,22 @@ LOADER = ROOT / "brookesia-s31" / "examples" / "agent" / "ota_loader"
 OUT_DIR = ROOT / "release"
 
 
+def app_partitions(table_path: Path) -> tuple[str, str]:
+    addresses: dict[int, int] = {}
+    for magic, kind, subtype, offset, *_ in struct.iter_unpack("<HBBII16sI", table_path.read_bytes()):
+        if magic in (0xEBEB, 0xFFFF):
+            break
+        if magic != 0x50AA:
+            raise SystemExit("Invalid partition table entry")
+        if kind == 0 and subtype in (0, 0x10):
+            addresses[subtype] = offset
+    layout = (addresses.get(0x10), addresses.get(0))
+    if layout not in ((0x70000, 0xB70000), (0x70000, 0xC30000)):
+        raise SystemExit("Unsupported VoCat application layout")
+    app, recovery = layout
+    return hex(app), hex(recovery)
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -32,14 +48,16 @@ def main() -> None:
     py = sys.executable
     bdir = CHATBOT / "build"
     ldir = LOADER / "build"
+    partition_table = bdir / "partition_table" / "partition-table.bin"
+    app_offset, recovery_offset = app_partitions(partition_table)
 
     segments: list[tuple[str, Path]] = [
         ("0x2000", bdir / "bootloader" / "bootloader.bin"),
-        ("0x8000", bdir / "partition_table" / "partition-table.bin"),
+        ("0x8000", partition_table),
         ("0x10000", bdir / "ota_data_initial.bin"),
         ("0x12000", bdir / "srmodels" / "srmodels.bin"),
-        ("0x70000", bdir / "example_agent_chatbot.bin"),       # ota_0 (11 MB main Watch OS)
-        ("0xb70000", ldir / "vocat_ota_loader.bin"),           # factory (1.25 MB Recovery OTA Loader)
+        (app_offset, bdir / "example_agent_chatbot.bin"),
+        (recovery_offset, ldir / "vocat_ota_loader.bin"),
         ("0xcb0000", bdir / "littlefs_data.bin"),
         ("0xd2d000", bdir / "anim_icon.bin"),
     ]

@@ -44,6 +44,7 @@ private:
     lv_obj_t *add_lbl_ = nullptr;
 
     lv_obj_t *editor_view_ = nullptr;
+    lv_obj_t *ed_title_label_ = nullptr;
     lv_obj_t *ed_hour_label_ = nullptr;
     lv_obj_t *ed_min_label_ = nullptr;
     lv_obj_t *ed_repeat_label_ = nullptr;

@@ -63,7 +63,18 @@ bool PackedAnimation::decode(unsigned frame, std::span<uint16_t> pixels)
     const size_t end = read32(offset + sizeof(uint32_t)) & ~Rgb565Frame;
     if (end <= start || end > bytes_.size() - data_start) return false;
 
-    if (!workspace_) workspace_ = heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!workspace_) {
+        // Use internal SRAM for the temporary ~11 KiB tinfl state ONLY when ample internal heap
+        // is free (e.g. boot splash at ~188 KiB free; freed via release_workspace() on finish).
+        // Runtime animations like MusicOverlay automatically stay in PSRAM to protect SRAM headroom.
+        constexpr size_t kMinInternalLargestForSramWorkspace = 120 * 1024;
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= kMinInternalLargestForSramWorkspace) {
+            workspace_ = heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+        if (!workspace_) {
+            workspace_ = heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+    }
     if (!workspace_) return false;
     auto *inflater = static_cast<tinfl_decompressor *>(workspace_);
     tinfl_init(inflater);

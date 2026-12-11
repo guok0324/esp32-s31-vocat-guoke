@@ -216,6 +216,16 @@ bool AudioDevice::read_voice_pcm(int16_t *samples, size_t count, int16_t *refere
     return processor_core_ && processor_core_->read_voice_pcm(samples, count, reference);
 }
 
+bool AudioDevice::is_voice_capture_active() const
+{
+    return processor_core_ && processor_core_->is_voice_capture_active();
+}
+
+bool AudioDevice::is_encoder_started() const
+{
+    return processor_core_ && processor_core_->is_encoder_started();
+}
+
 bool AudioDevice::init_processor()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();

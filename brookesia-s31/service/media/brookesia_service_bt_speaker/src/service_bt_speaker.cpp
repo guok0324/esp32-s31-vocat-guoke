@@ -803,6 +803,14 @@ void BtSpeaker::handle_stream_state_changed(const std::string &state)
                         impl_->state.stream_state != BtHelper::StreamState::Started &&
                         impl_->config && impl_->config->stop_local_playback_on_connect;
         impl_->state.stream_state = stream_state;
+        if ((stream_state == BtHelper::StreamState::Stopped || stream_state == BtHelper::StreamState::Idle) &&
+                impl_->state.playback_status == BtHelper::PlaybackStatus::Playing) {
+            impl_->state.playback_status = BtHelper::PlaybackStatus::Paused;
+        } else if (stream_state == BtHelper::StreamState::Started &&
+                (impl_->state.playback_status == BtHelper::PlaybackStatus::Paused ||
+                 impl_->state.playback_status == BtHelper::PlaybackStatus::Stopped)) {
+            impl_->state.playback_status = BtHelper::PlaybackStatus::Playing;
+        }
         impl_->state.is_music_active = is_music_active(stream_state, impl_->state.playback_status);
     }
     publish_event(BROOKESIA_DESCRIBE_ENUM_TO_STR(Helper::EventId::StreamStateChanged), {state});

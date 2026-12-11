@@ -7,16 +7,22 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <string>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "src/misc/cache/instance/lv_image_cache.h"
 
 #include "private/utils.hpp"
 #include "brookesia/service_helper.hpp"
+#include "modules/cloud/intercom.hpp"
+#include "modules/diag/netease_trace.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_transition.hpp"
@@ -36,6 +42,9 @@ extern lv_font_t font_icons_28;
 
 namespace {
 
+constexpr int kReturnPreviewSize = round_ui::kScreenSize / 2;
+constexpr uint32_t kNeteaseIconHoldMs = 55;
+
 struct Entry {
     const char *icon;
     const char *title;
@@ -47,17 +56,21 @@ struct Entry {
 const Entry kEntries[] = {
     {WI_CHAT,     "对话", "语音交互",     watch_ui::C_BLUE,   "BackToEmote"},
     {WI_CAMERA,   "相机", "拍照与录像",   watch_ui::C_CORAL,  "OpenCamera"},
-    {WI_PICTURES, "相册", "照片与录像",   0xFF8A5A,           "OpenAlbum"},
+    {WI_ALBUM,    "相册", "照片与录像",   0xFF8A5A,           "OpenAlbum"},
     {WI_MUSIC,    "音乐", "在线与本地",   watch_ui::C_GREEN,  "OpenMusic"},
+    {WI_MUSIC,    "网易云", "我喜欢与离线", 0xE60026,          "OpenNetease"},
     {WI_ALBUM,    "文件", "查看SD卡文件", 0x39BEF7,           "OpenFiles"},
-    {WI_CLOCK,    "闹钟", "日程提醒",     watch_ui::C_AMBER,  "OpenAlarm"},
-    {WI_TIMER,    "计时", "秒表倒计时",   watch_ui::C_AMBER,  "OpenTimer"},
+    {LV_SYMBOL_BELL, "闹钟", "日程提醒", watch_ui::C_AMBER, "OpenAlarm"},
+    {WI_TIMER,    "计时", "秒表倒计番茄", watch_ui::C_CYAN,  "OpenTimer"},
+    {WI_PEN,      "便签", "语音备忘录",   0xF59E0B,           "OpenMemo"},
     {WI_CLOUD,    "天气", "彩云实时预报", watch_ui::C_CYAN,   "OpenWeather"},
+    {WI_SOUND,    "木鱼", "敲敲积功德",   0xD97836,           "OpenWoodfish"},
     {WI_GAME,     "2048", "益智小游戏",   watch_ui::C_BLUE,   "OpenGame"},
     {WI_SETTINGS, "设置", "主题网络蓝牙", watch_ui::C_PURPLE, "OpenSettings"},
     {WI_INFO,     "关于", "硬件电量存储", watch_ui::C_TEAL,   "OpenAbout"},
 };
 
+constexpr int kIconDiameter = 50;
 constexpr int kItemW = 286;
 constexpr int kMaxCapsuleInset = 36;
 constexpr int kCapsuleFalloff = 136;
@@ -65,14 +78,201 @@ constexpr int kItemH = 78;
 constexpr int kItemGap = 10;
 constexpr int kItemCount = sizeof(kEntries) / sizeof(kEntries[0]);
 
+lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
+{
+    /* Crisp solid vector icon badge (no alpha border blend overhead) */
+    lv_obj_t *circle = lv_obj_create(parent);
+    lv_obj_remove_style_all(circle);
+    lv_obj_set_size(circle, kIconDiameter, kIconDiameter);
+    lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(circle, lv_color_hex(entry.tint), 0);
+    lv_obj_set_style_bg_opa(circle, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(circle, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(circle, LV_OBJ_FLAG_SCROLLABLE);
+
+    if (std::strcmp(entry.action, "OpenWoodfish") == 0) {
+        /* Crisp miniature wooden fish + mallet silhouette inside the 50x50 circular badge */
+        lv_obj_t *m_head = lv_obj_create(circle);
+        lv_obj_remove_style_all(m_head);
+        lv_obj_set_size(m_head, 7, 7);
+        lv_obj_set_pos(m_head, 23, 8);
+        lv_obj_set_style_radius(m_head, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(m_head, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(m_head, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(m_head, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(m_head, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *m_stick = lv_obj_create(circle);
+        lv_obj_remove_style_all(m_stick);
+        lv_obj_set_size(m_stick, 13, 3);
+        lv_obj_set_pos(m_stick, 28, 10);
+        lv_obj_set_style_radius(m_stick, 2, 0);
+        lv_obj_set_style_bg_color(m_stick, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(m_stick, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(m_stick, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(m_stick, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *wf_body = lv_obj_create(circle);
+        lv_obj_remove_style_all(wf_body);
+        lv_obj_set_size(wf_body, 30, 21);
+        lv_obj_set_pos(wf_body, 10, 19);
+        lv_obj_set_style_radius(wf_body, 10, 0);
+        lv_obj_set_style_bg_color(wf_body, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(wf_body, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(wf_body, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(wf_body, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *wf_slit = lv_obj_create(wf_body);
+        lv_obj_remove_style_all(wf_slit);
+        lv_obj_set_size(wf_slit, 18, 4);
+        lv_obj_set_pos(wf_slit, 11, 10);
+        lv_obj_set_style_radius(wf_slit, 2, 0);
+        lv_obj_set_style_bg_color(wf_slit, lv_color_hex(entry.tint), 0);
+        lv_obj_set_style_bg_opa(wf_slit, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(wf_slit, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(wf_slit, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *wf_eye = lv_obj_create(wf_body);
+        lv_obj_remove_style_all(wf_eye);
+        lv_obj_set_size(wf_eye, 7, 7);
+        lv_obj_set_pos(wf_eye, 8, 8);
+        lv_obj_set_style_radius(wf_eye, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(wf_eye, lv_color_hex(entry.tint), 0);
+        lv_obj_set_style_bg_opa(wf_eye, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(wf_eye, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(wf_eye, LV_OBJ_FLAG_SCROLLABLE);
+    } else if (std::strcmp(entry.action, "OpenMemo") == 0) {
+        /* Crisp vector notepad card inside 50x50 amber circle (WI_PEN missing in font_icons_28) */
+        lv_obj_t *binder = lv_obj_create(circle);
+        lv_obj_remove_style_all(binder);
+        lv_obj_set_size(binder, 10, 3);
+        lv_obj_set_pos(binder, 20, 9);
+        lv_obj_set_style_radius(binder, 1, 0);
+        lv_obj_set_style_bg_color(binder, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(binder, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(binder, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(binder, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *pad = lv_obj_create(circle);
+        lv_obj_remove_style_all(pad);
+        lv_obj_set_size(pad, 22, 26);
+        lv_obj_set_pos(pad, 14, 12);
+        lv_obj_set_style_radius(pad, 4, 0);
+        lv_obj_set_style_bg_color(pad, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(pad, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(pad, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(pad, LV_OBJ_FLAG_SCROLLABLE);
+
+        static constexpr int kLineW[3] = {12, 12, 8};
+        for (int li = 0; li < 3; ++li) {
+            lv_obj_t *ln = lv_obj_create(pad);
+            lv_obj_remove_style_all(ln);
+            lv_obj_set_size(ln, kLineW[li], 2);
+            lv_obj_set_pos(ln, 5, 7 + li * 6);
+            lv_obj_set_style_radius(ln, 1, 0);
+            lv_obj_set_style_bg_color(ln, lv_color_hex(entry.tint), 0);
+            lv_obj_set_style_bg_opa(ln, LV_OPA_COVER, 0);
+            lv_obj_remove_flag(ln, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_remove_flag(ln, LV_OBJ_FLAG_SCROLLABLE);
+        }
+    } else if (std::strcmp(entry.action, "OpenNetease") == 0) {
+        /* Crisp white NetEase Cloud Music spiral-clef vector emblem inside 50x50 crimson disc */
+        auto make_arc = [&](int sz, int16_t a1, int16_t a2) {
+            lv_obj_t *arc = lv_arc_create(circle);
+            lv_obj_remove_style_all(arc);
+            lv_obj_set_size(arc, sz, sz);
+            lv_obj_center(arc);
+            lv_arc_set_bg_angles(arc, a1, a2);
+            lv_arc_set_angles(arc, a1, a2);
+            lv_obj_set_style_arc_width(arc, 3, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_color(arc, lv_color_white(), LV_PART_INDICATOR);
+            lv_obj_set_style_arc_rounded(arc, true, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_opa(arc, LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(arc, LV_OPA_TRANSP, LV_PART_KNOB);
+            lv_obj_remove_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_remove_flag(arc, LV_OBJ_FLAG_SCROLLABLE);
+        };
+        make_arc(34, 120, 20);
+        make_arc(19, 330, 235);
+
+        lv_obj_t *stem = lv_obj_create(circle);
+        lv_obj_remove_style_all(stem);
+        lv_obj_set_size(stem, 3, 17);
+        lv_obj_set_pos(stem, 25, 10);
+        lv_obj_set_style_radius(stem, 2, 0);
+        lv_obj_set_style_bg_color(stem, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(stem, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(stem, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(stem, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *ndot = lv_obj_create(circle);
+        lv_obj_remove_style_all(ndot);
+        lv_obj_set_size(ndot, 6, 6);
+        lv_obj_center(ndot);
+        lv_obj_set_style_radius(ndot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(ndot, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(ndot, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(ndot, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(ndot, LV_OBJ_FLAG_SCROLLABLE);
+    } else if (std::strcmp(entry.action, "OpenFiles") == 0) {
+        /* Crisp vector folder silhouette inside 50x50 blue circle */
+        lv_obj_t *tab = lv_obj_create(circle);
+        lv_obj_remove_style_all(tab);
+        lv_obj_set_size(tab, 12, 6);
+        lv_obj_set_pos(tab, 10, 13);
+        lv_obj_set_style_radius(tab, 2, 0);
+        lv_obj_set_style_bg_color(tab, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(tab, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(tab, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(tab, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *body = lv_obj_create(circle);
+        lv_obj_remove_style_all(body);
+        lv_obj_set_size(body, 30, 20);
+        lv_obj_set_pos(body, 10, 16);
+        lv_obj_set_style_radius(body, 4, 0);
+        lv_obj_set_style_bg_color(body, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(body, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(body, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *crease = lv_obj_create(body);
+        lv_obj_remove_style_all(crease);
+        lv_obj_set_size(crease, 24, 2);
+        lv_obj_set_pos(crease, 3, 5);
+        lv_obj_set_style_radius(crease, 1, 0);
+        lv_obj_set_style_bg_color(crease, lv_color_hex(entry.tint), 0);
+        lv_obj_set_style_bg_opa(crease, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(crease, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(crease, LV_OBJ_FLAG_SCROLLABLE);
+    } else {
+        lv_obj_t *glyph = lv_label_create(circle);
+        lv_label_set_text(glyph, entry.icon);
+        lv_obj_set_style_text_font(glyph, std::strcmp(entry.action, "OpenAlarm") == 0
+            ? &lv_font_montserrat_14 : &font_icons_28, 0);
+        lv_obj_set_style_text_color(glyph, lv_color_white(), 0);
+        lv_obj_center(glyph);
+    }
+    return circle;
+}
+
 constexpr int capsule_inset(int center_distance)
 {
     const int dist = std::min(center_distance, kCapsuleFalloff);
     const int inset = kMaxCapsuleInset * dist * dist / (kCapsuleFalloff * kCapsuleFalloff);
-    return inset & ~1;
+    return (inset + 2) & ~3;
 }
 
 static_assert(capsule_inset(0) == 0 && capsule_inset(kCapsuleFalloff) == kMaxCapsuleInset);
+
+int16_t s_last_inset[kItemCount];
+
+void reset_capsule_cache()
+{
+    for (int i = 0; i < kItemCount; ++i) {
+        s_last_inset[i] = -1000;
+    }
+}
 
 void update_capsule_widths(lv_obj_t *list)
 {
@@ -82,14 +282,22 @@ void update_capsule_widths(lv_obj_t *list)
     const auto count = lv_obj_get_child_count(list);
     for (uint32_t i = 0; i < count; ++i) {
         auto *slot = lv_obj_get_child(list, static_cast<int32_t>(i));
+        if (!slot) continue;
         lv_area_t area;
         lv_obj_get_coords(slot, &area);
         if (area.y2 < viewport.y1 - kItemH || area.y1 > viewport.y2 + kItemH) {
             continue;
         }
         auto *item = lv_obj_get_child(slot, 0);
-        const int inset = capsule_inset(std::abs((area.y1 + area.y2) / 2 - center_y));
-        if (lv_obj_get_style_transform_width(item, LV_PART_MAIN) != -inset) {
+        if (!item) continue;
+        const int16_t inset = static_cast<int16_t>(
+            capsule_inset(std::abs((area.y1 + area.y2) / 2 - center_y)));
+        if (i < static_cast<uint32_t>(kItemCount)) {
+            if (s_last_inset[i] != inset) {
+                s_last_inset[i] = inset;
+                lv_obj_set_style_transform_width(item, -inset, LV_PART_MAIN);
+            }
+        } else if (lv_obj_get_style_transform_width(item, LV_PART_MAIN) != -inset) {
             lv_obj_set_style_transform_width(item, -inset, LV_PART_MAIN);
         }
     }
@@ -121,7 +329,10 @@ void update_focused_item(lv_obj_t *list)
     auto update_color = [list](int32_t index, uint32_t color) {
         if (index >= 0) {
             auto *slot = lv_obj_get_child(list, index);
-            lv_obj_set_style_bg_color(lv_obj_get_child(slot, 0), lv_color_hex(color), 0);
+            auto *item = slot ? lv_obj_get_child(slot, 0) : nullptr;
+            if (item) {
+                lv_obj_set_style_bg_color(item, lv_color_hex(color), 0);
+            }
         }
     };
     const auto &t = watch_ui::theme();
@@ -192,8 +403,13 @@ void ScreenLauncher::set_drag_offset(int offset)
         return;
     }
     const int clamped = std::clamp(offset, 0, round_ui::kScreenSize);
-    if (clamped != 0 && bg_emote_img_ != nullptr && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
-        show_frozen_emote(true);
+    if (clamped != 0) {
+        if (menu_ != nullptr) {
+            lv_obj_stop_scroll_anim(menu_);
+        }
+        if (bg_emote_img_ != nullptr && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
+            show_frozen_emote(true);
+        }
     }
     watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Horizontal, clamped);
 }
@@ -211,7 +427,7 @@ void ScreenLauncher::settle_drag(bool commit, bool dismissing)
     const int to = go_emote ? round_ui::kScreenSize : 0;
     const int distance = std::abs(to - from);
     const uint32_t duration = std::clamp(85 + distance / 4, 85, 175);
-    if (go_emote) {
+    if (go_emote && bg_emote_img_ != nullptr && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
         show_frozen_emote(true);
     }
     display.begin_transition_sample(true, go_emote);
@@ -225,6 +441,7 @@ void ScreenLauncher::settle_drag(bool commit, bool dismissing)
     lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
     lv_anim_set_exec_cb(&anim, [](void *var, int32_t value) {
         auto *p = static_cast<lv_obj_t *>(var);
+        if (!p) return;
         auto *r = lv_obj_get_parent(p);
         lv_obj_t *bg = (r && lv_obj_get_child_count(r) > 0) ? lv_obj_get_child(r, 0) : nullptr;
         watch_ui::apply_round_dial_drag(p, bg, watch_ui::DragAxis::Horizontal, value);
@@ -232,6 +449,10 @@ void ScreenLauncher::settle_drag(bool commit, bool dismissing)
     const auto complete = [](lv_anim_t *a) {
         auto *self = static_cast<ScreenLauncher *>(lv_anim_get_user_data(a));
         auto &display = Display::get_instance();
+        if (!self || !self->panel_ || !self->is_active_.load(std::memory_order_acquire)) {
+            display.follow_settling_ = false;
+            return;
+        }
         const bool exiting = lv_obj_get_style_x(self->panel_, LV_PART_MAIN) >= round_ui::kScreenSize;
         display.end_transition_sample(true, exiting);
         watch_ui::reset_round_dial_drag(self->panel_, self->bg_emote_img_);
@@ -370,6 +591,7 @@ void ScreenLauncher::build_ui()
     menu_ = list;
 
     s_focused_index = -1;
+    reset_capsule_cache();
     for (int i = 0; i < kItemCount; ++i) {
         const auto &entry = kEntries[i];
 
@@ -393,21 +615,8 @@ void ScreenLauncher::build_ui()
            and make LVGL auto-scroll the list even when the finger is completely still! */
         lv_obj_remove_flag(item, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
 
-        /* Crisp solid vector icon badge (no alpha border blend overhead) */
-        lv_obj_t *circle = lv_obj_create(item);
-        lv_obj_remove_style_all(circle);
-        lv_obj_set_size(circle, 50, 50);
-        lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(circle, lv_color_hex(entry.tint), 0);
-        lv_obj_set_style_bg_opa(circle, LV_OPA_COVER, 0);
+        auto *circle = create_app_icon(item, entry);
         lv_obj_align(circle, LV_ALIGN_LEFT_MID, 14 + kMaxCapsuleInset, 0);
-        lv_obj_remove_flag(circle, LV_OBJ_FLAG_CLICKABLE);
-
-        lv_obj_t *glyph = lv_label_create(circle);
-        lv_label_set_text(glyph, entry.icon);
-        lv_obj_set_style_text_font(glyph, &font_icons_28, 0);
-        lv_obj_set_style_text_color(glyph, lv_color_white(), 0);
-        lv_obj_center(glyph);
 
         lv_obj_t *title = lv_label_create(item);
         lv_label_set_text(title, entry.title);
@@ -446,7 +655,9 @@ void ScreenLauncher::build_ui()
             if (action == nullptr || action[0] == '\0') {
                 return;
             }
-            Display::get_instance().trigger_ui_action(action);
+            auto *capsule = static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+            auto &display = Display::get_instance();
+            display.screen_launcher_->open_from_icon(action, lv_obj_get_child(capsule, 0));
         }, LV_EVENT_SHORT_CLICKED, const_cast<char *>(entry.action));
     }
 
@@ -480,6 +691,7 @@ void ScreenLauncher::build_ui()
 void ScreenLauncher::apply_theme_styles()
 {
     if (!panel_) return;
+    applied_theme_ = static_cast<uint32_t>(watch_ui::current_theme_id());
     const auto &t = watch_ui::theme();
     watch_ui::apply_screen_bg(panel_);
     if (top_bar_) {
@@ -512,6 +724,17 @@ void ScreenLauncher::apply_theme_styles()
 
 void ScreenLauncher::destroy_ui()
 {
+    clear_app_motion();
+    clear_app_frame();
+    heap_caps_free(app_frame_);
+    app_frame_ = nullptr;
+    if (exit_snapshot_.data) {
+        lv_image_cache_drop(&exit_snapshot_);
+        heap_caps_free(exit_snapshot_.data);
+        exit_snapshot_ = {};
+    }
+    applied_theme_ = 0xFFFFFFFFu;
+    reset_capsule_cache();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
@@ -523,6 +746,213 @@ void ScreenLauncher::destroy_ui()
     wifi_icon_ = nullptr;
     bt_icon_ = nullptr;
     batt_body_ = batt_fill_ = batt_nub_ = nullptr;
+}
+
+void ScreenLauncher::open_from_icon(const char *action, lv_obj_t *icon)
+{
+    auto &display = Display::get_instance();
+    if (app_motion_ || watch_intercom::foreground_call() || watch_intercom::monitor_page_visible()) return;
+    launch_action_.clear();
+    launched_state_.clear();
+    if (icon) {
+        lv_area_t area;
+        lv_obj_get_coords(icon, &area);
+        icon_origin_ = {(area.x1 + area.x2 + 1) / 2, (area.y1 + area.y2 + 1) / 2};
+        source_icon_ = icon;
+        launch_action_ = action;
+        ESP_LOGI("LauncherMotion", "Opening %s", action);
+        start_app_motion(true);
+        return;
+    }
+    display.trigger_ui_action(action);
+}
+
+void ScreenLauncher::clear_app_frame()
+{
+    capture_app_frame_ = false;
+    app_frame_screen_ = nullptr;
+    app_frame_rows_.reset();
+}
+
+void ScreenLauncher::cache_app_frame(lv_display_t *display, const lv_area_t &area)
+{
+    if (!capture_app_frame_ || !app_frame_) return;
+    auto *active = lv_display_get_screen_active(display);
+    if (active == root_ || active == init_screen_) return;
+    if (app_frame_screen_ && app_frame_screen_ != active) return;
+    constexpr int edge = round_ui::kScreenSize;
+    const auto *buf = lv_display_get_buf_active(display);
+    if (!buf || !buf->data || buf->header.cf != LV_COLOR_FORMAT_RGB565) return;
+    const int x = area.x1 - lv_display_get_offset_x(display);
+    const int y = area.y1 - lv_display_get_offset_y(display);
+    const int width = lv_area_get_width(&area);
+    const int height = lv_area_get_height(&area);
+    if (x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > edge || y + height > edge) return;
+    const bool partial = lv_display_get_render_mode(display) == LV_DISPLAY_RENDER_MODE_PARTIAL;
+    const int src_x = partial ? 0 : x;
+    const int src_y = partial ? 0 : y;
+    const size_t end = static_cast<size_t>(src_y + height - 1) * buf->header.stride +
+                       (src_x + width) * sizeof(uint16_t);
+    if (src_x + width > buf->header.w || src_y + height > buf->header.h ||
+        (src_x + width) * sizeof(uint16_t) > buf->header.stride || end > buf->data_size) return;
+    app_frame_screen_ = active;
+    // Keep only the pixels used by the return animation, in screen coordinates.
+    for (int row = y & 1; row < height; row += 2) {
+        const auto *src = buf->data + (src_y + row) * buf->header.stride + src_x * sizeof(uint16_t);
+        auto *dst = app_frame_ + (y + row) / 2 * kReturnPreviewSize;
+        for (int col = x & 1; col < width; col += 2) {
+            std::memcpy(&dst[(x + col) / 2], src + col * sizeof(uint16_t), sizeof(uint16_t));
+        }
+        if (width == edge) app_frame_rows_.set((y + row) / 2);
+    }
+}
+
+void ScreenLauncher::prepare_app_return()
+{
+    frozen_preview_ready_ = false;
+    if (!app_frame_ || !app_frame_rows_.all()) return;
+    constexpr int edge = kReturnPreviewSize;
+    const auto stride = lv_draw_buf_width_to_stride(edge, LV_COLOR_FORMAT_ARGB8888);
+    const auto bytes = stride * edge;
+    if (!exit_snapshot_.data) {
+        auto *pixels = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!pixels) return;
+        if (lv_draw_buf_init(&exit_snapshot_, edge, edge, LV_COLOR_FORMAT_ARGB8888,
+                             stride, pixels, bytes) != LV_RESULT_OK) {
+            heap_caps_free(pixels);
+            exit_snapshot_ = {};
+            return;
+        }
+    }
+    lv_image_cache_drop(&exit_snapshot_);
+    std::memset(exit_snapshot_.data, 0, bytes);
+    // Mask the frozen frame to the round LCD.
+    constexpr int radius = edge / 2;
+    for (int y = 0; y < edge; ++y) {
+        const float dy = y + .5f - radius;
+        const float boundary = radius - std::sqrt(radius * radius - dy * dy);
+        const int crop = static_cast<int>(boundary);
+        const auto edge_alpha = static_cast<uint8_t>((1.0f + crop - boundary) * 255.0f);
+        auto *dst = reinterpret_cast<lv_color32_t *>(exit_snapshot_.data + y * stride);
+        const auto *src = app_frame_ + y * edge;
+        for (int x = crop; x < edge - crop; ++x) {
+            const uint16_t pixel = src[x];
+            const uint8_t red = pixel >> 11;
+            const uint8_t green = (pixel >> 5) & 63;
+            const uint8_t blue = pixel & 31;
+            dst[x] = {static_cast<uint8_t>((blue << 3) | (blue >> 2)),
+                      static_cast<uint8_t>((green << 2) | (green >> 4)),
+                      static_cast<uint8_t>((red << 3) | (red >> 2)), 255};
+        }
+        dst[crop].alpha = edge_alpha;
+        dst[edge - 1 - crop].alpha = edge_alpha;
+    }
+    frozen_preview_ready_ = true;
+}
+
+void ScreenLauncher::position_app_motion(int progress)
+{
+    constexpr int kCenter = round_ui::kScreenSize / 2;
+    constexpr int kExpandedDiameter = 86;
+    const int x = icon_origin_.x + (kCenter - icon_origin_.x) * progress / 256;
+    const int y = icon_origin_.y + (kCenter - icon_origin_.y) * progress / 256;
+    if (motion_icon_) {
+        const int diameter = kIconDiameter + (kExpandedDiameter - kIconDiameter) * progress / 256;
+        lv_obj_set_size(motion_icon_, diameter, diameter);
+        lv_obj_set_pos(motion_icon_, x - diameter / 2, y - diameter / 2);
+        lv_obj_set_style_bg_opa(app_motion_, std::min(255, progress * 2), 0);
+    }
+    if (motion_page_) {
+        // A single opaque frozen frame contracts to the exact size and location of the app icon.
+        const int minimum_scale = (kIconDiameter * 256 + kReturnPreviewSize / 2) / kReturnPreviewSize;
+        lv_obj_set_pos(motion_page_, x - kReturnPreviewSize / 2, y - kReturnPreviewSize / 2);
+        lv_image_set_scale(motion_page_, minimum_scale + (512 - minimum_scale) * progress / 256);
+    }
+}
+
+void ScreenLauncher::clear_app_motion()
+{
+    if (app_open_hold_) {
+        lv_timer_delete(app_open_hold_);
+        app_open_hold_ = nullptr;
+    }
+    if (app_motion_) {
+        lv_obj_delete(app_motion_);
+        app_motion_ = motion_icon_ = motion_page_ = nullptr;
+    }
+    if (source_icon_) {
+        lv_obj_set_style_opa(source_icon_, LV_OPA_COVER, 0);
+        source_icon_ = nullptr;
+    }
+    frozen_preview_ready_ = false;
+}
+
+void ScreenLauncher::finish_app_motion()
+{
+    auto &display = Display::get_instance();
+    if (opening_app_) {
+        netease_trace::mark(netease_trace::Step::Launcher, 3);
+        ESP_LOGI("LauncherMotion", "Opening %s: animation complete", launch_action_.c_str());
+        if (display.trigger_ui_action(launch_action_)) return;
+    }
+    clear_app_motion();
+}
+
+void ScreenLauncher::start_app_motion(bool opening)
+{
+    opening_app_ = opening;
+    app_motion_ = lv_obj_create(root_);
+    lv_obj_remove_style_all(app_motion_);
+    lv_obj_set_size(app_motion_, round_ui::kScreenSize, round_ui::kScreenSize);
+    lv_obj_set_style_bg_color(app_motion_, lv_color_black(), 0);
+    lv_obj_remove_flag(app_motion_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(app_motion_, LV_OBJ_FLAG_CLICKABLE);
+    if (opening) {
+        const auto entry = std::find_if(std::begin(kEntries), std::end(kEntries), [this](const Entry &e) {
+            return launch_action_ == e.action;
+        });
+        if (entry == std::end(kEntries)) {
+            finish_app_motion();
+            return;
+        }
+        netease_trace::mark(netease_trace::Step::Launcher, 2, static_cast<int>(entry - std::begin(kEntries)));
+        // Grow an opaque circle around the original vector glyph at its native resolution.
+        motion_icon_ = lv_obj_create(app_motion_);
+        lv_obj_remove_style_all(motion_icon_);
+        lv_obj_remove_flag(motion_icon_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_radius(motion_icon_, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(motion_icon_, lv_color_hex(entry->tint), 0);
+        lv_obj_set_style_bg_opa(motion_icon_, LV_OPA_COVER, 0);
+        lv_obj_center(create_app_icon(motion_icon_, *entry));
+    } else if (frozen_preview_ready_) {
+        motion_page_ = lv_image_create(app_motion_);
+        lv_image_set_src(motion_page_, &exit_snapshot_);
+        lv_image_set_pivot(motion_page_, kReturnPreviewSize / 2, kReturnPreviewSize / 2);
+        lv_image_set_antialias(motion_page_, false);
+    }
+    if (source_icon_) lv_obj_set_style_opa(source_icon_, LV_OPA_TRANSP, 0);
+    const uint32_t duration = opening ? 185 : 205;
+    const bool hold_icon = opening && launch_action_ == "OpenNetease";
+    Display::get_instance().lock_input_for_ms(duration + (hold_icon ? kNeteaseIconHoldMs : 0) + 16);
+    if (!watch_ui::animate_progress(app_motion_, this, opening ? 0 : 256, opening ? 256 : 0,
+            duration, [](lv_anim_t *a, int32_t progress) {
+                static_cast<ScreenLauncher *>(lv_anim_get_user_data(a))->position_app_motion(progress);
+            }, [](lv_anim_t *a) {
+                auto *self = static_cast<ScreenLauncher *>(lv_anim_get_user_data(a));
+                if (self->opening_app_ && self->launch_action_ == "OpenNetease") {
+                    self->app_open_hold_ = lv_timer_create([](lv_timer_t *timer) {
+                        auto *launcher = static_cast<ScreenLauncher *>(lv_timer_get_user_data(timer));
+                        launcher->app_open_hold_ = nullptr;
+                        launcher->finish_app_motion();
+                    }, kNeteaseIconHoldMs, self);
+                    if (self->app_open_hold_) {
+                        lv_timer_set_repeat_count(self->app_open_hold_, 1);
+                        ESP_LOGI("LauncherMotion", "Opening OpenNetease: icon centered");
+                        return;
+                    }
+                }
+                self->finish_app_motion();
+            })) finish_app_motion();
 }
 
 void ScreenLauncher::refresh_header()
@@ -601,17 +1031,27 @@ bool ScreenLauncher::on_enter(const std::string &from_state, const std::string &
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
     BROOKESIA_LOGI("Entering '%1%' from '%2%' with action '%3%'", get_name(), from_state, action);
+    netease_trace::mark(netease_trace::Step::Launcher, 1);
 
     is_active_.store(true, std::memory_order_release);
     if (root_ == nullptr) {
         init_screen_ = lv_screen_active();
         build_ui();
     }
-    apply_theme_styles();
+    if (applied_theme_ != static_cast<uint32_t>(watch_ui::current_theme_id())) {
+        apply_theme_styles();
+    }
 
     auto &display = Display::get_instance();
     const bool follow = display.is_follow_drag();
     const bool from_emote = from_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote);
+    const bool app_return = !launched_state_.empty() && launched_state_ == from_state;
+    if (app_return) {
+        prepare_app_return();
+        ESP_LOGI("LauncherMotion", "Return from %s: cached frame=%s", from_state.c_str(),
+                 frozen_preview_ready_ ? "ready" : "unavailable");
+    }
+    clear_app_frame();
     if (panel_ != nullptr) {
         lv_anim_delete(panel_, nullptr);
         if (follow || from_emote) {
@@ -619,8 +1059,6 @@ bool ScreenLauncher::on_enter(const std::string &from_state, const std::string &
             show_frozen_emote(true);
             watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Horizontal, offset);
         } else {
-            /* Returning from any child app (Album/Settings/Music/etc.): never apply right-offset
-             * Emote bounce! Reveal cleanly from left (-26 -> 0) matching right-swipe back physics. */
             show_frozen_emote(false);
             watch_ui::reset_round_dial_drag(panel_, bg_emote_img_);
             lv_obj_set_x(panel_, 0);
@@ -629,16 +1067,29 @@ bool ScreenLauncher::on_enter(const std::string &from_state, const std::string &
     lv_screen_load(root_);
     if (!follow) {
         refresh_header();
-        if (!from_emote && panel_ != nullptr) {
-            watch_ui::slide_in_x(panel_, -26, 130);
-        }
     }
     if (menu_ != nullptr) {
-        lv_obj_update_layout(menu_);
         const int32_t target_y = from_emote ? 0 : std::max<int32_t>(0, saved_scroll_y_);
-        lv_obj_scroll_to_y(menu_, target_y, LV_ANIM_OFF);
-        update_capsule_widths(menu_);
-        update_focused_item(menu_);
+        if (lv_obj_get_scroll_y(menu_) != target_y) {
+            lv_obj_update_layout(menu_);
+            lv_obj_scroll_to_y(menu_, target_y, LV_ANIM_OFF);
+            update_capsule_widths(menu_);
+            update_focused_item(menu_);
+        }
+    }
+    if (app_return && menu_ && frozen_preview_ready_) {
+        const auto count = lv_obj_get_child_count(menu_);
+        for (uint32_t i = 0; i < count && i < kItemCount; ++i) {
+            if (launch_action_ != kEntries[i].action) continue;
+            auto *slot = lv_obj_get_child(menu_, static_cast<int32_t>(i));
+            auto *item = slot ? lv_obj_get_child(slot, 0) : nullptr;
+            source_icon_ = item ? lv_obj_get_child(item, 0) : nullptr;
+            break;
+        }
+        launched_state_.clear();
+        start_app_motion(false);
+    } else {
+        launched_state_.clear();
     }
 
     if (!display.set_active_source_role(Display::DrawSource::Lvgl, [this, follow, from_emote]() {
@@ -685,6 +1136,7 @@ bool ScreenLauncher::on_enter(const std::string &from_state, const std::string &
 
 bool ScreenLauncher::on_exit(const std::string &to_state, const std::string &action)
 {
+    netease_trace::mark(netease_trace::Step::Launcher, 0);
     Display::get_instance().cancel_transition_sample(true);
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
     BROOKESIA_LOGI("Exiting '%1%' to '%2%' with action '%3%'", get_name(), to_state, action);
@@ -697,6 +1149,19 @@ bool ScreenLauncher::on_exit(const std::string &to_state, const std::string &act
     auto &display = Display::get_instance();
     display.follow_settling_ = false;
     const bool to_emote = to_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote);
+    if (app_motion_) {
+        if (opening_app_ && !to_emote && action == launch_action_) {
+            launched_state_ = to_state;
+            clear_app_frame();
+            // The camera owns a live capture buffer. Keep its media path outside the page cache.
+            capture_app_frame_ = launch_action_ != "OpenCamera";
+            if (capture_app_frame_ && !app_frame_) {
+                app_frame_ = static_cast<uint16_t *>(heap_caps_malloc(
+                    kReturnPreviewSize * kReturnPreviewSize * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            }
+        }
+        clear_app_motion();
+    }
     if (menu_ != nullptr) {
         saved_scroll_y_ = to_emote ? 0 : std::max<int32_t>(0, lv_obj_get_scroll_y(menu_));
     }

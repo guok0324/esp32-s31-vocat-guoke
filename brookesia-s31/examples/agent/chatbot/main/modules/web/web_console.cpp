@@ -1,5 +1,11 @@
 #include "modules/web/web_console.hpp"
+#include "sdkconfig.h"
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+#include "miniz.h"
+#include "web_console_gzip.hpp"
+#else
 #include "modules/web/web_console_html.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -23,7 +29,6 @@
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
-#include "esp_private/esp_cache_private.h"
 #include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_system.h"
@@ -58,7 +63,7 @@ using DisplayHelper = service::helper::Display;
 constexpr const char *TAG = "WebConsole";
 constexpr uint16_t kControlPort = 80;
 constexpr uint16_t kStreamPort = 81;
-constexpr size_t kChunkBytes = 4096;
+constexpr size_t kChunkBytes = 64 * 1024;
 constexpr size_t kUploadChunkBytes = 64 * 1024;
 constexpr size_t kMaxJsonBodyBytes = 4096;
 constexpr size_t kMaxListEntries = 128;
@@ -241,18 +246,6 @@ bool is_valid_filename(const std::string &name)
     return true;
 }
 
-bool has_audio_ext(const std::string &name)
-{
-    static const char *const kExts[] = {".mp3", ".wav", ".aac", ".flac", ".ogg", ".m4a"};
-    for (const char *ext : kExts) {
-        const size_t el = std::strlen(ext);
-        if (name.size() > el && strcasecmp(name.c_str() + name.size() - el, ext) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 const char *mime_for_path(const std::string &path)
 {
     auto ends = [&](const char *ext) {
@@ -282,31 +275,260 @@ const char *mime_for_path(const std::string &path)
 esp_err_t handle_index(httpd_req_t *req)
 {
     if (!valid_host(req)) return send_error_json(req, "403 Forbidden", "Use the watch IP address");
-    static constexpr const char *pair_page = R"html(<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>喵伴局域网管理</title>
-<style>*{box-sizing:border-box}body{font:16px/1.6 system-ui;background:#edf3f7;color:#142e41;margin:8vh auto;padding:16px;max-width:480px}
-main{background:#fff;border:1px solid #d4e1eb;border-radius:16px;padding:clamp(16px,5vw,30px)}h1{margin-top:0}
-label{display:block;font-weight:650}input,button{font:inherit;padding:.55em .8em;margin:.35em .3em .2em 0;border-radius:8px;border:1px solid #a9bdcc}
-input{width:100%;letter-spacing:.15em}button{background:#146495;color:#fff;cursor:pointer}button+button{background:#f0f6fa;color:#142e41}
-:focus-visible{outline:2px solid #146495;outline-offset:3px}[role=status]{color:#4f6678}</style>
-<main><h1>连接喵伴</h1><p>输入桌宠显示的配对码。也可以在桌宠的「设置 → 局域网管理」里查看。</p>
-<form><label for="pairCode">六位配对码</label><input id="pairCode" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
-<button>连接</button><button type="button" id="showCode">在桌宠上显示</button><p role="status"></p></form></main>
-<script>const f=document.querySelector('form'),st=f.querySelector('[role=status]');
-async function showCode(){try{const r=await fetch('/api/local/pairing-prompt',{method:'POST',mode:'same-origin'});
-st.textContent=r.ok?'请查看桌宠屏幕。':'请在桌宠设置中打开局域网管理，或稍后重试。'}
-catch{st.textContent='请求未送达，请重试。'}}
-document.getElementById('showCode').onclick=showCode;
-if(window.top===window&&document.visibilityState==='visible')showCode();
-f.onsubmit=async e=>{e.preventDefault();try{const r=await fetch('/api/local/session',{method:'POST',
-headers:{'Content-Type':'application/json'},body:JSON.stringify({code:f.elements.code.value})});
-if(r.ok){location.reload();return}st.textContent='配对失败，请在手表重新获取配对码。'}
-catch{st.textContent='连接中断，请重试。'}};</script></html>)html";
+    static constexpr const char *pair_page = R"html(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#edf3f7"><title>连接喵伴 · 局域网管理</title>
+<style>
+:root{color-scheme:light;--bg:#edf3f7;--card:#ffffff;--card-hi:#f4f8fb;--border:#d3e0ea;--text:#122b3e;--sub:#526a7d;--accent:#146495;--accent-d:#0e4f78;--green:#137452;--red:#c0344c;--shadow:0 16px 40px rgba(18,43,62,.10)}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{min-height:100%}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  background:radial-gradient(120% 80% at 50% 0%,#dcecf7 0%,var(--bg) 56%,#e6eff5 100%);
+  color:var(--text);min-height:100dvh;display:flex;align-items:center;justify-content:center;
+  padding:max(20px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+  line-height:1.5;
+}
+.card{
+  width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);
+  border-radius:24px;padding:clamp(22px,6vw,34px) clamp(18px,5vw,30px);box-shadow:var(--shadow);
+}
+.hdr{display:flex;flex-direction:column;align-items:center;text-align:center;margin-bottom:24px}
+.orb{
+  width:56px;height:56px;border-radius:50%;
+  background:linear-gradient(145deg,#1976ae,#0f4c73);
+  color:#fff;font-weight:800;font-size:17px;letter-spacing:.4px;
+  display:grid;place-items:center;margin-bottom:14px;
+  box-shadow:0 8px 20px rgba(20,100,149,.26),0 0 0 5px rgba(20,100,149,.10);
+}
+h1{font-size:21px;font-weight:750;letter-spacing:-.2px;margin-bottom:6px}
+.lead{font-size:13.5px;color:var(--sub);max-width:300px}
+.otp-label{
+  display:flex;align-items:center;justify-content:space-between;
+  font-size:13px;font-weight:650;color:var(--text);margin-bottom:10px;
+}
+.otp-label span{font-size:12px;font-weight:500;color:var(--sub)}
+.otp-wrap{position:relative;margin-bottom:14px}
+.otp-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:clamp(6px,2.2vw,10px)}
+.slot{
+  height:clamp(50px,13vw,58px);border-radius:14px;border:1.5px solid var(--border);
+  background:var(--card-hi);display:flex;align-items:center;justify-content:center;
+  font-size:clamp(22px,6vw,26px);font-weight:750;font-variant-numeric:tabular-nums;
+  color:var(--text);transition:border-color .16s,background .16s,box-shadow .16s,transform .12s;
+  position:relative;user-select:none;
+}
+.slot.filled{background:#fff;border-color:#7ba8c7;transform:scale(1.02)}
+.slot.active{border-color:var(--accent);background:#fff;box-shadow:0 0 0 3.5px rgba(20,100,149,.16)}
+.slot.active::after{
+  content:"";width:2px;height:22px;border-radius:2px;background:var(--accent);
+  animation:blink 1s steps(1) infinite;
+}
+.slot.filled.active::after{display:none}
+.otp-grid.ok .slot{border-color:var(--green);background:#eefaf4;color:var(--green)}
+.otp-grid.err{animation:shake .38s ease}
+.otp-grid.err .slot{border-color:var(--red);background:#fff5f6;color:var(--red)}
+.otp-input{
+  position:absolute;inset:0;width:100%;height:100%;opacity:0;
+  font-size:16px;border:0;outline:none;background:transparent;color:transparent;
+  caret-color:transparent;z-index:2;
+}
+.status{
+  min-height:22px;font-size:13px;color:var(--sub);text-align:center;margin-bottom:16px;
+  display:flex;align-items:center;justify-content:center;gap:6px;
+}
+.status.err{color:var(--red);font-weight:600}
+.status.ok{color:var(--green);font-weight:600}
+.actions{display:flex;flex-direction:column;gap:10px}
+.btn{
+  width:100%;min-height:48px;border-radius:14px;border:1px solid transparent;
+  font:inherit;font-size:15px;font-weight:650;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  transition:background .16s,border-color .16s,transform .1s,opacity .16s;
+}
+.btn:active:not(:disabled){transform:scale(.985)}
+.btn-primary{background:var(--accent);color:#fff;box-shadow:0 6px 16px rgba(20,100,149,.22)}
+.btn-primary:hover:not(:disabled){background:var(--accent-d)}
+.btn-primary:disabled{opacity:.48;cursor:not-allowed;box-shadow:none}
+.btn-ghost{background:var(--card-hi);border-color:var(--border);color:var(--text);font-size:14px;font-weight:600}
+.btn-ghost:hover:not(:disabled){background:#e6f0f7;border-color:#b8cedf}
+.btn-ghost:disabled{opacity:.55;cursor:not-allowed}
+.foot{
+  margin-top:18px;padding-top:14px;border-top:1px solid #e7eff5;
+  font-size:12px;color:var(--sub);text-align:center;
+}
+.spin{
+  width:16px;height:16px;border-radius:50%;border:2px solid rgba(255,255,255,.35);
+  border-top-color:#fff;animation:spin .7s linear infinite;display:none;
+}
+.loading .spin{display:inline-block}
+@keyframes blink{0%,49%{opacity:1}50%,100%{opacity:0}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes shake{0%,100%{transform:translateX(0)}20%,60%{transform:translateX(-6px)}40%,80%{transform:translateX(6px)}}
+@media(max-width:380px){.card{border-radius:20px;padding:20px 15px}.orb{width:48px;height:48px;font-size:15px}h1{font-size:19px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style></head><body>
+<main class="card">
+  <div class="hdr">
+    <div class="orb">S31</div>
+    <h1>连接喵伴控制台</h1>
+    <p class="lead">输入桌宠屏幕上显示的 6 位配对码，输满后将自动验证进入</p>
+  </div>
+  <form id="pairForm" novalidate>
+    <div class="otp-label"><label for="pairCode">六位配对码</label><span id="lenHint">0 / 6</span></div>
+    <div class="otp-wrap" id="otpWrap">
+      <div class="otp-grid" id="otpGrid" aria-hidden="true">
+        <div class="slot"></div><div class="slot"></div><div class="slot"></div>
+        <div class="slot"></div><div class="slot"></div><div class="slot"></div>
+      </div>
+      <input class="otp-input" id="pairCode" name="code" type="tel" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" enterkeyhint="done" aria-label="六位数字配对码" autofocus required>
+    </div>
+    <p class="status" id="st" role="status" aria-live="polite">正在通知桌宠显示配对码...</p>
+    <div class="actions">
+      <button type="submit" class="btn btn-primary" id="btnSubmit" disabled><span class="spin" aria-hidden="true"></span><span id="btnText">连接控制台</span></button>
+      <button type="button" class="btn btn-ghost" id="showCode">在桌宠上重新显示配对码</button>
+    </div>
+  </form>
+  <p class="foot">也可在桌宠「设置 → 局域网管理」中查看 · 配对码 2 分钟内有效</p>
+</main>
+<script>
+const f=document.getElementById('pairForm'),inp=document.getElementById('pairCode'),
+grid=document.getElementById('otpGrid'),slots=[...grid.children],st=document.getElementById('st'),
+btn=document.getElementById('btnSubmit'),btnTxt=document.getElementById('btnText'),
+showBtn=document.getElementById('showCode'),lenHint=document.getElementById('lenHint');
+let busy=false,lastTried='',autoTimer=null,cdTimer=null;
+function setStatus(msg,cls=''){st.textContent=msg;st.className='status'+(cls?' '+cls:'');}
+function render(focused){
+  const v=inp.value;
+  lenHint.textContent=v.length+' / 6';
+  slots.forEach((s,i)=>{
+    const ch=v[i]||'';
+    s.textContent=ch;
+    s.classList.toggle('filled',!!ch);
+    const isActive=focused&&!busy&&(i===v.length||(v.length===6&&i===5));
+    s.classList.toggle('active',isActive);
+  });
+  btn.disabled=busy||v.length!==6;
+}
+function setBusy(on){
+  busy=on;
+  btn.classList.toggle('loading',on);
+  btnTxt.textContent=on?'正在验证...':'连接控制台';
+  btn.disabled=on||inp.value.length!==6;
+}
+async function submitCode(code){
+  if(busy||code.length!==6)return;
+  clearTimeout(autoTimer);
+  lastTried=code;
+  grid.classList.remove('err','ok');
+  setBusy(true);
+  setStatus('正在验证配对码...');
+  try{
+    const r=await fetch('/api/local/session',{method:'POST',mode:'same-origin',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
+    if(r.ok){
+      grid.classList.add('ok');
+      setStatus('配对成功，正在进入控制台...','ok');
+      btnTxt.textContent='已连接';
+      setTimeout(()=>location.reload(),180);
+      return;
+    }
+    setBusy(false);
+    grid.classList.remove('err');void grid.offsetWidth;grid.classList.add('err');
+    setStatus('配对码错误或已过期，请核对桌宠屏幕','err');
+    setTimeout(()=>{
+      grid.classList.remove('err');
+      if(inp.value===code){inp.value='';lastTried='';render(document.activeElement===inp);}
+      inp.focus();
+    },460);
+  }catch{
+    setBusy(false);
+    lastTried='';
+    setStatus('连接中断，请确认与桌宠在同一 Wi-Fi 后重试','err');
+  }
+}
+function startCooldown(){
+  clearInterval(cdTimer);
+  let sec=5;
+  showBtn.disabled=true;
+  showBtn.textContent=`已在桌宠显示（${sec}s）`;
+  cdTimer=setInterval(()=>{
+    if(--sec<=0){clearInterval(cdTimer);showBtn.disabled=false;showBtn.textContent='在桌宠上重新显示配对码';}
+    else showBtn.textContent=`已在桌宠显示（${sec}s）`;
+  },1000);
+}
+async function showCode(manual){
+  if(manual)startCooldown();
+  try{
+    const r=await fetch('/api/local/pairing-prompt',{method:'POST',mode:'same-origin'});
+    if(r.ok){setStatus('请查看桌宠屏幕上的 6 位配对码');if(!manual)startCooldown();}
+    else setStatus('请在桌宠「设置 → 局域网管理」中查看配对码');
+  }catch{setStatus('请求未送达，请确认与桌宠在同一局域网','err');}
+}
+inp.addEventListener('input',()=>{
+  const cleaned=inp.value.replace(/\D/g,'').slice(0,6);
+  if(inp.value!==cleaned)inp.value=cleaned;
+  grid.classList.remove('err','ok');
+  if(cleaned.length<6)lastTried='';
+  render(true);
+  clearTimeout(autoTimer);
+  if(cleaned.length===6&&!busy&&cleaned!==lastTried){
+    autoTimer=setTimeout(()=>submitCode(cleaned),80);
+  }
+});
+inp.addEventListener('focus',()=>render(true));
+inp.addEventListener('blur',()=>render(false));
+document.getElementById('otpWrap').addEventListener('click',()=>inp.focus());
+f.addEventListener('submit',e=>{e.preventDefault();submitCode(inp.value.replace(/\D/g,'').slice(0,6));});
+showBtn.onclick=()=>{showCode(true);inp.focus();};
+render(document.activeElement===inp);
+if(window.top===window&&document.visibilityState==='visible')showCode(false);
+setTimeout(()=>{try{inp.focus();}catch{}},120);
+</script></body></html>)html";
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
     const bool authorized = session_matches(header(req, "Cookie", 512));
-    return httpd_resp_send(req, authorized ? kWebConsoleHtml : pair_page, HTTPD_RESP_USE_STRLEN);
+    if (!authorized) return httpd_resp_send(req, pair_page, HTTPD_RESP_USE_STRLEN);
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
+    const auto encodings = header(req, "Accept-Encoding", 160);
+    for (size_t pos = 0; pos < encodings.size();) {
+        const auto start = encodings.find_first_not_of(" \t", pos);
+        if (start == std::string::npos) break;
+        const auto end = encodings.find(',', start);
+        const auto token_end = encodings.find_first_of("; ,\t", start);
+        if ((token_end == std::string::npos ? encodings.size() : token_end) - start == 4 &&
+            strncasecmp(encodings.c_str() + start, "gzip", 4) == 0) {
+            const auto quality = encodings.find("q=", start + 4);
+            if (quality == std::string::npos || (end != std::string::npos && quality > end) ||
+                std::strtof(encodings.c_str() + quality + 2, nullptr) > 0) {
+                httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+                return httpd_resp_send(req, reinterpret_cast<const char *>(kWebConsoleGzip), sizeof(kWebConsoleGzip));
+            }
+        }
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+
+    // gzip.compress emits a ten-byte header and an eight-byte trailer.
+    auto *inflate = static_cast<tinfl_decompressor *>(heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_SPIRAM));
+    auto *html = static_cast<unsigned char *>(heap_caps_malloc(kWebConsoleLength, MALLOC_CAP_SPIRAM));
+    bool decoded = false;
+    if (inflate && html) {
+        tinfl_init(inflate);
+        size_t input = sizeof(kWebConsoleGzip) - 18, output = kWebConsoleLength;
+        decoded = tinfl_decompress(inflate, kWebConsoleGzip + 10, &input, html, html, &output,
+                                   TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) == TINFL_STATUS_DONE &&
+                  output == kWebConsoleLength;
+    }
+    heap_caps_free(inflate);
+    const esp_err_t result = decoded ? httpd_resp_send(req, reinterpret_cast<const char *>(html), kWebConsoleLength)
+                                     : send_error_json(req, "503 Service Unavailable", "无法加载局域网控制台");
+    heap_caps_free(html);
+    return result;
+#else
+    return httpd_resp_send(req, kWebConsoleHtml, HTTPD_RESP_USE_STRLEN);
+#endif
 }
 
 esp_err_t handle_pairing_prompt(httpd_req_t *req)
@@ -1263,12 +1485,12 @@ esp_err_t handle_files_raw(httpd_req_t *req)
     if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) {
         return send_error_json(req, "404 Not Found", "文件不存在");
     }
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f) {
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
         return send_error_json(req, "500 Internal Server Error", "无法打开文件");
     }
-    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-        fclose(f);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
         return send_error_json(req, "500 Internal Server Error", "无法读取文件信息");
     }
     const size_t total_size = static_cast<size_t>(st.st_size);
@@ -1280,15 +1502,15 @@ esp_err_t handle_files_raw(httpd_req_t *req)
     char range_hdr[64] = {};
     if (partial && (httpd_req_get_hdr_value_str(req, "Range", range_hdr, sizeof(range_hdr)) != ESP_OK ||
                     !parse_file_range(range_hdr, total_size, range_start, range_end))) {
-        fclose(f);
+        close(fd);
         char content_range[48]{};
         snprintf(content_range, sizeof(content_range), "bytes */%zu", total_size);
         httpd_resp_set_hdr(req, "Content-Range", content_range);
         return send_error_json(req, "416 Range Not Satisfiable", "无效的文件字节范围");
     }
 
-    if (range_start > LONG_MAX || (range_start > 0 && fseek(f, static_cast<long>(range_start), SEEK_SET) != 0)) {
-        fclose(f);
+    if (range_start > LONG_MAX || (range_start > 0 && lseek(fd, static_cast<off_t>(range_start), SEEK_SET) < 0)) {
+        close(fd);
         return send_error_json(req, "500 Internal Server Error", "无法定位文件字节范围");
     }
 
@@ -1310,33 +1532,82 @@ esp_err_t handle_files_raw(httpd_req_t *req)
         httpd_resp_set_hdr(req, "Content-Range", cr_hdr);
     }
 
-    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(kChunkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    size_t chunk_bytes = kChunkBytes;
+    uint8_t *buf = storage::allocate_sd_io_buffer(chunk_bytes);
     if (!buf) {
-        fclose(f);
+        chunk_bytes = 16 * 1024;
+        buf = storage::allocate_sd_io_buffer(chunk_bytes);
+    }
+    if (!buf) {
+        close(fd);
         return send_error_json(req, "500 Internal Server Error", "OOM");
     }
 
+    const int sockfd = httpd_req_to_sockfd(req);
+    if (sockfd >= 0) {
+        int nodelay = 1;
+        setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    }
+    auto &downloader = media::MusicDownloader::get_instance();
+    downloader.set_lan_upload_boost(true);
+    struct RestoreDownloadWifi {
+        media::MusicDownloader &downloader;
+        ~RestoreDownloadWifi() { downloader.set_lan_upload_boost(false); }
+    } restore_wifi{downloader};
+
     size_t remaining = (total_size == 0) ? 0 : (range_end - range_start + 1);
+    const size_t xfer_total = remaining;
+    const size_t slash_pos = path.find_last_of('/');
+    const std::string fname = (slash_pos != std::string::npos) ? path.substr(slash_pos + 1) : path;
+    const bool track_dl = (xfer_total >= 32 * 1024) || (dl == "1");
+    auto &am = watch_alarm::AlarmManager::get_instance();
+    const int64_t dl_start_us = esp_timer_get_time();
+    int64_t last_ui_us = dl_start_us;
+    if (track_dl) {
+        am.update_activity("lan_xfer", "局域网下载", fname, 0, 0);
+    }
+    struct ClearLanDl {
+        watch_alarm::AlarmManager &am;
+        bool active;
+        ~ClearLanDl() { if (active) am.finish_activity("lan_xfer"); }
+    } clear_dl{am, track_dl};
+
     esp_err_t ret = ESP_OK;
+    bool read_err = false;
     while (remaining > 0) {
-        const size_t to_read = std::min(remaining, kChunkBytes);
-        const size_t rd = fread(buf, 1, to_read, f);
-        if (rd == 0) break;
-        ret = httpd_resp_send_chunk(req, reinterpret_cast<const char *>(buf), rd);
+        const size_t to_read = std::min(remaining, chunk_bytes);
+        const ssize_t rd = read(fd, buf, to_read);
+        if (rd <= 0) {
+            read_err = (rd < 0);
+            break;
+        }
+        ret = httpd_resp_send_chunk(req, reinterpret_cast<const char *>(buf), static_cast<size_t>(rd));
         if (ret != ESP_OK) break;
-        remaining -= rd;
+        remaining -= static_cast<size_t>(rd);
+        if (track_dl) {
+            const int64_t now_us = esp_timer_get_time();
+            if (now_us - last_ui_us >= 250000LL || remaining == 0) {
+                last_ui_us = now_us;
+                const size_t done = xfer_total - remaining;
+                const int pct = static_cast<int>((static_cast<uint64_t>(done) * 100ULL) / std::max<size_t>(1, xfer_total));
+                const int kbps = static_cast<int>((static_cast<uint64_t>(done) * 1000000ULL) /
+                                                  (1024ULL * std::max<int64_t>(1, now_us - dl_start_us)));
+                am.update_activity("lan_xfer", "局域网下载", fname, pct, kbps);
+            }
+        }
     }
     if (ret == ESP_OK) {
-        ret = remaining == 0 && !ferror(f) ? httpd_resp_send_chunk(req, nullptr, 0) : ESP_FAIL;
+        ret = (remaining == 0 && !read_err) ? httpd_resp_send_chunk(req, nullptr, 0) : ESP_FAIL;
     }
 
     heap_caps_free(buf);
-    fclose(f);
+    close(fd);
     return ret;
 }
 
 esp_err_t handle_files_upload(httpd_req_t *req)
 {
+    const auto started_us = esp_timer_get_time();
     storage::mount();
     storage::SdAccess sd;
     if (!sd) {
@@ -1371,31 +1642,63 @@ esp_err_t handle_files_upload(httpd_req_t *req)
     if (fd < 0) {
         return send_error_json(req, "500 Internal Server Error", "无法创建临时写入文件");
     }
-    constexpr uint32_t kUploadCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    size_t alignment = 0;
-    esp_cache_get_alignment(kUploadCaps, &alignment);
-    auto *buf = static_cast<uint8_t *>(heap_caps_aligned_alloc(std::max(alignment, alignof(void *)),
-                                                              kUploadChunkBytes, kUploadCaps));
+    size_t chunk_bytes = kUploadChunkBytes;
+    auto *buf = storage::allocate_sd_io_buffer(chunk_bytes);
+    if (!buf) {
+        chunk_bytes = 16 * 1024;
+        buf = storage::allocate_sd_io_buffer(chunk_bytes);
+    }
     if (!buf) {
         close(fd);
         unlink(part.c_str());
         return send_error_json(req, "500 Internal Server Error", "OOM");
     }
 
+    const auto prepared_us = esp_timer_get_time() - started_us;
+    size_t free_min = SIZE_MAX;
+    size_t largest_min = SIZE_MAX;
+    int64_t next_heap_sample_us = 0;
+    auto sample_heap = [&] {
+        multi_heap_info_t heap{};
+        heap_caps_get_info(&heap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        free_min = std::min(free_min, heap.total_free_bytes);
+        largest_min = std::min(largest_min, heap.largest_free_block);
+        next_heap_sample_us = esp_timer_get_time() + 250000;
+    };
+    sample_heap();
+    wifi_ap_record_t ap{};
+    const bool has_rssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+    const int sockfd = httpd_req_to_sockfd(req);
+    if (sockfd >= 0) {
+        int nodelay = 1;
+        setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    }
     auto &downloader = media::MusicDownloader::get_instance();
     downloader.set_lan_upload_boost(true);
-    const auto started_us = esp_timer_get_time();
+    struct RestoreWifiPowerSave {
+        media::MusicDownloader &downloader;
+        ~RestoreWifiPowerSave() { downloader.set_lan_upload_boost(false); }
+    } restore_wifi{downloader};
     int64_t receive_us = 0;
     int64_t write_us = 0;
-    size_t remaining = static_cast<size_t>(req->content_len);
+    const size_t total_len = static_cast<size_t>(req->content_len);
+    size_t remaining = total_len;
     size_t buffered = 0;
+    auto &am = watch_alarm::AlarmManager::get_instance();
+    am.update_activity("lan_xfer", "局域网上传", name, 0, 0);
+    struct ClearLanUp {
+        watch_alarm::AlarmManager &am;
+        ~ClearLanUp() { am.finish_activity("lan_xfer"); }
+    } clear_up{am};
+    int64_t last_ui_us = started_us;
     bool ok = true;
     std::string err;
     while (remaining > 0) {
-        const size_t want = std::min(remaining, kUploadChunkBytes - buffered);
+        const size_t want = std::min(remaining, chunk_bytes - buffered);
         const auto receive_start = esp_timer_get_time();
         const int r = httpd_req_recv(req, reinterpret_cast<char *>(buf + buffered), want);
         receive_us += esp_timer_get_time() - receive_start;
+        if (esp_timer_get_time() >= next_heap_sample_us) sample_heap();
         if (r <= 0) {
             ok = false;
             err = r == HTTPD_SOCK_ERR_TIMEOUT ? "上传接收超时" : "客户端连接中断";
@@ -1403,7 +1706,16 @@ esp_err_t handle_files_upload(httpd_req_t *req)
         }
         remaining -= static_cast<size_t>(r);
         buffered += static_cast<size_t>(r);
-        if (buffered == kUploadChunkBytes || remaining == 0) {
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - last_ui_us >= 250000LL || remaining == 0) {
+            last_ui_us = now_us;
+            const size_t done = total_len - remaining;
+            const int pct = static_cast<int>((static_cast<uint64_t>(done) * 100ULL) / std::max<size_t>(1, total_len));
+            const int kbps = static_cast<int>((static_cast<uint64_t>(done) * 1000000ULL) /
+                                              (1024ULL * std::max<int64_t>(1, now_us - started_us)));
+            am.update_activity("lan_xfer", "局域网上传", name, pct, kbps);
+        }
+        if (buffered == chunk_bytes || remaining == 0) {
             // Send aligned full blocks directly to FatFS, without a stdio staging buffer.
             const auto write_start = esp_timer_get_time();
             const auto written = write(fd, buf, buffered);
@@ -1417,32 +1729,41 @@ esp_err_t handle_files_upload(httpd_req_t *req)
         }
     }
 
-    downloader.set_lan_upload_boost(false);
+    const auto finish_started_us = esp_timer_get_time();
     const int close_rc = close(fd);
     heap_caps_free(buf);
+    const auto log_transfer = [&](const char *result) {
+        sample_heap();
+        const auto now = esp_timer_get_time();
+        ESP_LOGI(TAG, "LAN upload %s %zu/%zu B in %lld ms (prepare %lld, receive %lld, SD write %lld, finish %lld ms; buffer %zu B, RSSI %d dBm, SRAM min %zu B, largest min %zu B)",
+                 result, req->content_len - remaining, req->content_len, (now - started_us) / 1000,
+                 prepared_us / 1000, receive_us / 1000, write_us / 1000, (now - finish_started_us) / 1000,
+                 chunk_bytes, has_rssi ? ap.rssi : 0, free_min, largest_min);
+    };
     if (!ok || close_rc != 0) {
         unlink(part.c_str());
+        am.push_notification("局域网上传失败", name + " · " + (err.empty() ? "写入失败" : err), "局域网");
+        log_transfer(err.empty() ? "close_failed" : err.c_str());
         return send_error_json(req, "500 Internal Server Error", err.empty() ? "文件关闭刷盘失败" : err);
     }
 
     const auto commit = storage::publish_new_file(part, target, req->content_len);
     if (commit != storage::PublishResult::Saved) {
         unlink(part.c_str());
+        log_transfer(commit == storage::PublishResult::Exists ? "exists" : "commit_failed");
         if (commit == storage::PublishResult::Exists) {
             return send_error_json(req, "409 Conflict", "目标文件已存在");
         }
         return send_error_json(req, "500 Internal Server Error", "文件保存失败");
     }
 
+    log_transfer("saved");
     // Auto-refresh watch MusicSession library if an audio file was uploaded
-    if ((dir_path == "/sdcard/music" || dir_path == "/sdcard") && has_audio_ext(name)) {
+    if (media::MusicSession::is_indexed_sd_track(target)) {
         const auto refresh = [] { media::MusicSession::get_instance().scan_local_tracks(); };
         if (!Display::get_instance().send_storage_task(refresh)) refresh();
     }
 
-    ESP_LOGI(TAG, "LAN upload %u B in %lld ms (receive %lld ms, SD write %lld ms)",
-             static_cast<unsigned>(req->content_len), (esp_timer_get_time() - started_us) / 1000,
-             receive_us / 1000, write_us / 1000);
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);
     cJSON_AddStringToObject(root, "path", target.c_str());

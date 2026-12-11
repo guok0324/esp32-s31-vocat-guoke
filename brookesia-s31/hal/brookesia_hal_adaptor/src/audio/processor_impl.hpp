@@ -49,6 +49,10 @@ public:
     uint64_t get_stream_size() const;
     bool open_voice_capture();
     void close_voice_capture();
+    bool is_voice_capture_active() const
+    {
+        return voice_capture_active_.load();
+    }
     bool read_voice_pcm(int16_t *samples, size_t count, int16_t *reference = nullptr);
 
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
@@ -74,6 +78,11 @@ public:
         return is_decoder_started_;
     }
     bool feed_decoder_data(const uint8_t *data, size_t size);
+#else
+    bool is_encoder_started() const
+    {
+        return false;
+    }
 #endif
 
 private:
@@ -113,6 +122,8 @@ private:
     void *playback_handle_ = nullptr;
     std::atomic_bool voice_capture_active_ = false;
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
+    // Serializes recorder ownership and FIFO reads, independently of AFE callbacks.
+    std::mutex recorder_mutex_;
     void *recorder_handle_ = nullptr;
     audio::EncoderDynamicConfig recorder_config_{};
     bool recorder_parked_ = false;
@@ -138,6 +149,7 @@ private:
     bool rx_cal_logged_ = false;
     int32_t rx_cal_peak_[4]{};
     uint64_t rx_cal_sum_sq_[4]{};
+    int64_t rx_cal_cross_13_ = 0;
 #endif
 };
 

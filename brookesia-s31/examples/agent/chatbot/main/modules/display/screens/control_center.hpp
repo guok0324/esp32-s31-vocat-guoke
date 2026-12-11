@@ -54,6 +54,8 @@ private:
     void update_brightness_ui();
     void update_volume_ui();
     void show_frozen_emote(bool show);
+    void sync_batt_ring_visibility();
+    void run_deferred_refresh();
 
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
@@ -70,6 +72,8 @@ private:
     /* Row 1: Wi-Fi | Battery Ring | Bluetooth */
     lv_obj_t *wifi_btn_ = nullptr;
     lv_obj_t *wifi_icon_ = nullptr;
+    lv_obj_t *wifi_arcs_[3]{};
+    lv_obj_t *wifi_dot_ = nullptr;
     bool wifi_long_pressed_ = false;
 
     lv_obj_t *batt_arc_ = nullptr;
@@ -109,6 +113,8 @@ private:
 
     lv_timer_t *refresh_timer_ = nullptr;
     uint32_t theme_listener_ = 0;
+    uint32_t applied_theme_ = 0xFFFFFFFFu;
+    bool deferred_enter_refresh_ = false;
     std::atomic<bool> is_active_{false};
     std::atomic<bool> slider_dragging_{false};
 

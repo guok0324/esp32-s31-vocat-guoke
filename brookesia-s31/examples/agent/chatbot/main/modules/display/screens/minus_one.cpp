@@ -13,6 +13,7 @@
 
 #include "private/utils.hpp"
 #include "modules/alarm/alarm_manager.hpp"
+#include "modules/memo/memo_manager.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_transition.hpp"
@@ -46,6 +47,7 @@ constexpr int kHeroY      = 6;
 constexpr int kMusicY     = kHeroY + kHeroH + kCardGap;          /* 98 */
 constexpr int kAlarmY     = kMusicY + kMusicH + kCardGap;        /* 216 */
 constexpr int kTimerY     = kAlarmY + kSmallH + kCardGap;        /* 312 */
+constexpr int kMemoY      = kTimerY + kSmallH + kCardGap;        /* 408 */
 
 } // namespace
 
@@ -109,7 +111,7 @@ void ScreenMinusOne::build_ui()
     /* Bottom scroll spacer so the lowest card rises comfortably into center focus */
     lv_obj_t *spacer = lv_obj_create(scroll_);
     lv_obj_remove_style_all(spacer);
-    lv_obj_set_size(spacer, 1, kTimerY + kSmallH + 56);
+    lv_obj_set_size(spacer, 1, kMemoY + kSmallH + 56);
     lv_obj_set_pos(spacer, 0, 0);
     lv_obj_remove_flag(spacer, LV_OBJ_FLAG_CLICKABLE);
 
@@ -183,8 +185,41 @@ void ScreenMinusOne::build_ui()
         lv_obj_set_style_text_font(timer_sub_label_, &font_ui_14, 0);
         lv_obj_set_width(timer_sub_label_, 162);
         lv_label_set_long_mode(timer_sub_label_, LV_LABEL_LONG_DOT);
-        lv_label_set_text(timer_sub_label_, "点击打开秒表或倒计时");
+        lv_label_set_text(timer_sub_label_, "秒表 · 倒计 · 番茄钟");
         lv_obj_set_pos(timer_sub_label_, 68, 48);
+    }
+
+    /* ================= Card 3: Voice Memos ================= */
+    {
+        lv_obj_t *c = lv_obj_create(scroll_);
+        lv_obj_remove_style_all(c);
+        lv_obj_set_size(c, kCardW, kSmallH);
+        lv_obj_set_pos(c, (360 - kCardW) / 2, kMemoY);
+        lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(c, LV_OBJ_FLAG_SCROLL_CHAIN);
+        lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(c, [](lv_event_t *) {
+            if (Display::get_instance().is_click_allowed()) {
+                Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenMemo));
+            }
+        }, LV_EVENT_SHORT_CLICKED, nullptr);
+        deck_cards_[3] = c;
+
+        memo_title_label_ = lv_label_create(c);
+        lv_obj_set_style_text_font(memo_title_label_, &font_ui_20, 0);
+        lv_label_set_text(memo_title_label_, "语音便签");
+        lv_obj_set_pos(memo_title_label_, 16, 18);
+
+        memo_sub_label_ = lv_label_create(c);
+        lv_obj_set_style_text_font(memo_sub_label_, &font_ui_14, 0);
+        lv_obj_set_width(memo_sub_label_, 156);
+        lv_label_set_long_mode(memo_sub_label_, LV_LABEL_LONG_DOT);
+        lv_label_set_text(memo_sub_label_, "点击查看或语音记事");
+        lv_obj_set_pos(memo_sub_label_, 16, 48);
+
+        memo_disc_ = watch_ui::create_solid_icon_disc(
+            c, 42, watch_ui::theme().accent, 0x000810, WI_PEN, &font_icons, &memo_disc_ico_);
+        lv_obj_align(memo_disc_, LV_ALIGN_RIGHT_MID, -14, 0);
     }
 
     /* ================= Card 1: Alarm (clean non-overlapping slot) ================= */
@@ -216,7 +251,7 @@ void ScreenMinusOne::build_ui()
         lv_obj_set_pos(alarm_sub_label_, 16, 48);
 
         alarm_disc_ = watch_ui::create_solid_icon_disc(
-            c, 42, watch_ui::theme().warn, 0x100800, WI_CLOCK, &font_icons, &alarm_disc_ico_);
+            c, 42, watch_ui::theme().warn, 0x100800, LV_SYMBOL_BELL, &lv_font_montserrat_14, &alarm_disc_ico_);
         lv_obj_align(alarm_disc_, LV_ALIGN_RIGHT_MID, -14, 0);
     }
 
@@ -316,6 +351,7 @@ void ScreenMinusOne::build_ui()
 void ScreenMinusOne::apply_theme_styles()
 {
     if (!panel_) return;
+    applied_theme_ = static_cast<uint32_t>(watch_ui::current_theme_id());
     const auto &t = watch_ui::theme();
 
     watch_ui::apply_screen_bg(panel_);
@@ -368,6 +404,11 @@ void ScreenMinusOne::apply_theme_styles()
     if (timer_disc_ico_) lv_obj_set_style_text_color(timer_disc_ico_, lv_color_hex(0x001008), 0);
     if (timer_title_label_) lv_obj_set_style_text_color(timer_title_label_, watch_ui::lv_col(t.text), 0);
     if (timer_sub_label_) lv_obj_set_style_text_color(timer_sub_label_, watch_ui::lv_col(t.text_sub), 0);
+
+    if (memo_disc_) lv_obj_set_style_bg_color(memo_disc_, watch_ui::lv_col(t.accent), 0);
+    if (memo_disc_ico_) lv_obj_set_style_text_color(memo_disc_ico_, watch_ui::lv_col(t.accent_fg), 0);
+    if (memo_title_label_) lv_obj_set_style_text_color(memo_title_label_, watch_ui::lv_col(t.text), 0);
+    if (memo_sub_label_) lv_obj_set_style_text_color(memo_sub_label_, watch_ui::lv_col(t.text_sub), 0);
 }
 
 void ScreenMinusOne::layout_stacked_deck(bool)
@@ -377,6 +418,8 @@ void ScreenMinusOne::layout_stacked_deck(bool)
 
 void ScreenMinusOne::destroy_ui()
 {
+    applied_theme_ = 0xFFFFFFFFu;
+    deferred_enter_refresh_ = false;
     music_eq_.destroy();
     if (root_) {
         lv_obj_delete(root_);
@@ -389,6 +432,7 @@ void ScreenMinusOne::destroy_ui()
     music_prev_btn_ = music_play_btn_ = music_next_btn_ = music_play_label_ = nullptr;
     alarm_title_label_ = alarm_sub_label_ = alarm_disc_ = alarm_disc_ico_ = nullptr;
     timer_disc_ = timer_disc_ico_ = timer_title_label_ = timer_sub_label_ = nullptr;
+    memo_disc_ = memo_disc_ico_ = memo_title_label_ = memo_sub_label_ = nullptr;
 }
 
 void ScreenMinusOne::refresh_widgets()
@@ -450,8 +494,10 @@ void ScreenMinusOne::refresh_widgets()
     if (music_play_label_) {
         const bool playing = (msnap.state == media::PlayStatus::Playing || msnap.state == media::PlayStatus::Buffering);
         lv_label_set_text(music_play_label_, playing ? WI_PAUSE : WI_PLAY);
-        if (is_active_.load(std::memory_order_acquire)) {
+        if (is_active_.load(std::memory_order_acquire) && !Display::get_instance().is_follow_drag()) {
             music_eq_.set_playing(playing);
+        } else {
+            music_eq_.stop();
         }
     }
 
@@ -471,17 +517,71 @@ void ScreenMinusOne::refresh_widgets()
         }
     }
 
-    /* Card 2: Timer */
-    if (timer_sub_label_) {
+    /* Card 2: Timer / Pomodoro */
+    if (timer_title_label_ && timer_sub_label_) {
         const auto ts = Display::get_instance().timer_snapshot();
-        if (ts.is_countdown && ts.running && ts.remaining_ms > 0) {
+        const auto &t = watch_ui::theme();
+        if (ts.is_pomodoro && ts.running && ts.remaining_ms > 0) {
             const uint64_t s = (ts.remaining_ms + 999ULL) / 1000ULL;
+            const char *title = ts.is_break ? "番茄休息" : "番茄专注";
+            if (std::strcmp(lv_label_get_text(timer_title_label_), title) != 0) {
+                lv_label_set_text(timer_title_label_, title);
+            }
+            std::snprintf(buf, sizeof(buf), "第%u轮 · 剩余 %02llu:%02llu",
+                          static_cast<unsigned>(ts.round),
+                          static_cast<unsigned long long>(s / 60ULL),
+                          static_cast<unsigned long long>(s % 60ULL));
+            if (std::strcmp(lv_label_get_text(timer_sub_label_), buf) != 0) {
+                lv_label_set_text(timer_sub_label_, buf);
+            }
+            if (timer_disc_) lv_obj_set_style_bg_color(timer_disc_, watch_ui::lv_col(ts.is_break ? t.success : 0xFF6B4A), 0);
+        } else if (ts.is_countdown && ts.running && ts.remaining_ms > 0) {
+            const uint64_t s = (ts.remaining_ms + 999ULL) / 1000ULL;
+            if (std::strcmp(lv_label_get_text(timer_title_label_), "计时器") != 0) {
+                lv_label_set_text(timer_title_label_, "计时器");
+            }
             std::snprintf(buf, sizeof(buf), "倒计时剩余 %02llu:%02llu",
                           static_cast<unsigned long long>(s / 60ULL),
                           static_cast<unsigned long long>(s % 60ULL));
-            lv_label_set_text(timer_sub_label_, buf);
+            if (std::strcmp(lv_label_get_text(timer_sub_label_), buf) != 0) {
+                lv_label_set_text(timer_sub_label_, buf);
+            }
+            if (timer_disc_) lv_obj_set_style_bg_color(timer_disc_, watch_ui::lv_col(t.success), 0);
         } else {
-            lv_label_set_text(timer_sub_label_, "点击打开秒表或倒计时");
+            const char *title = ts.is_pomodoro ? "番茄钟" : "计时器";
+            if (std::strcmp(lv_label_get_text(timer_title_label_), title) != 0) {
+                lv_label_set_text(timer_title_label_, title);
+            }
+            const char *sub = "秒表 · 倒计 · 番茄钟";
+            if (std::strcmp(lv_label_get_text(timer_sub_label_), sub) != 0) {
+                lv_label_set_text(timer_sub_label_, sub);
+            }
+            if (timer_disc_) lv_obj_set_style_bg_color(timer_disc_, watch_ui::lv_col(t.success), 0);
+        }
+    }
+
+    /* Card 3: Voice Memos */
+    if (memo_title_label_ && memo_sub_label_) {
+        auto &mm = watch_memo::MemoManager::get_instance();
+        const size_t undone = mm.undone_count();
+        const auto latest = undone > 0 ? mm.latest_undone() : std::nullopt;
+        if (undone > 0 && latest.has_value()) {
+            std::snprintf(buf, sizeof(buf), "便签 · %u条", static_cast<unsigned>(undone));
+            if (std::strcmp(lv_label_get_text(memo_title_label_), buf) != 0) {
+                lv_label_set_text(memo_title_label_, buf);
+            }
+            const std::string sub = watch_ui::sanitize_text(latest->text, &font_ui_14);
+            if (std::strcmp(lv_label_get_text(memo_sub_label_), sub.c_str()) != 0) {
+                lv_label_set_text(memo_sub_label_, sub.c_str());
+            }
+        } else {
+            if (std::strcmp(lv_label_get_text(memo_title_label_), "语音便签") != 0) {
+                lv_label_set_text(memo_title_label_, "语音便签");
+            }
+            const char *sub = "暂无待办 · 点击记一条";
+            if (std::strcmp(lv_label_get_text(memo_sub_label_), sub) != 0) {
+                lv_label_set_text(memo_sub_label_, sub);
+            }
         }
     }
 }
@@ -515,9 +615,16 @@ void ScreenMinusOne::set_drag_offset(int offset)
 {
     if (!panel_) return;
     if (refresh_timer_) lv_timer_pause(refresh_timer_);
+    music_eq_.stop();
     lv_anim_delete(panel_, nullptr);
     const int clamped = std::clamp(offset, -round_ui::kScreenSize, 0);
-    show_frozen_emote(clamped < 0);
+    if (clamped < 0) {
+        if (bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
+            show_frozen_emote(true);
+        }
+    } else {
+        show_frozen_emote(false);
+    }
     watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Horizontal, clamped);
 }
 
@@ -538,20 +645,29 @@ void ScreenMinusOne::settle_drag(bool commit, bool dismissing)
         watch_ui::reset_round_dial_drag(panel_, bg_emote_img_);
         if (go_emote) {
             /* Keep frozen Emote visible until DrawSource::Emote takes over (zero black flash!) */
-            show_frozen_emote(true);
+            if (bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
+                show_frozen_emote(true);
+            }
             Display::get_instance().follow_settling_ = false;
             Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote));
             return;
         }
         show_frozen_emote(false);
         Display::get_instance().follow_settling_ = false;
+        if (deferred_enter_refresh_) {
+            deferred_enter_refresh_ = false;
+            watch_weather::WeatherService::get_instance().request_refresh(false);
+        }
+        refresh_widgets();
         if (refresh_timer_) {
             lv_timer_resume(refresh_timer_);
         }
         return;
     }
 
-    show_frozen_emote(true);
+    if (bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
+        show_frozen_emote(true);
+    }
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, panel_);
@@ -580,6 +696,11 @@ void ScreenMinusOne::settle_drag(bool commit, bool dismissing)
             lv_obj_set_x(self->panel_, 0);
         }
         self->show_frozen_emote(false);
+        if (self->deferred_enter_refresh_) {
+            self->deferred_enter_refresh_ = false;
+            watch_weather::WeatherService::get_instance().request_refresh(false);
+        }
+        self->refresh_widgets();
         if (self->refresh_timer_) {
             lv_timer_resume(self->refresh_timer_);
         }
@@ -592,6 +713,11 @@ void ScreenMinusOne::settle_drag(bool commit, bool dismissing)
             Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote));
         } else {
             show_frozen_emote(false);
+            if (deferred_enter_refresh_) {
+                deferred_enter_refresh_ = false;
+                watch_weather::WeatherService::get_instance().request_refresh(false);
+            }
+            refresh_widgets();
             if (refresh_timer_) lv_timer_resume(refresh_timer_);
         }
     }
@@ -604,19 +730,29 @@ bool ScreenMinusOne::on_enter(const std::string &from_state, const std::string &
         init_screen_ = lv_screen_active();
         build_ui();
     }
-    apply_theme_styles();
+    if (applied_theme_ != static_cast<uint32_t>(watch_ui::current_theme_id())) {
+        apply_theme_styles();
+    }
     if (scroll_) {
         if (from_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
             saved_scroll_y_ = 0;
         }
-        lv_obj_scroll_to_y(scroll_, saved_scroll_y_, LV_ANIM_OFF);
+        if (lv_obj_get_scroll_y(scroll_) != saved_scroll_y_) {
+            lv_obj_scroll_to_y(scroll_, saved_scroll_y_, LV_ANIM_OFF);
+        }
         layout_stacked_deck(true);
     }
-    watch_weather::WeatherService::get_instance().request_refresh(false);
-    refresh_widgets();
 
     auto &disp = Display::get_instance();
     const bool follow = disp.is_follow_drag();
+    if (follow) {
+        deferred_enter_refresh_ = true;
+        refresh_widgets();
+    } else {
+        deferred_enter_refresh_ = false;
+        watch_weather::WeatherService::get_instance().request_refresh(false);
+        refresh_widgets();
+    }
     const int init_x = follow ? std::clamp(disp.follow_offset(), -round_ui::kScreenSize, 0)
                               : (from_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote) ? -48 : 0);
     lv_anim_delete(panel_, nullptr);
@@ -676,6 +812,7 @@ bool ScreenMinusOne::on_enter(const std::string &from_state, const std::string &
 bool ScreenMinusOne::on_exit(const std::string &to_state, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
+    deferred_enter_refresh_ = false;
     music_eq_.stop();
     Display::get_instance().follow_settling_ = false;
     if (scroll_) {

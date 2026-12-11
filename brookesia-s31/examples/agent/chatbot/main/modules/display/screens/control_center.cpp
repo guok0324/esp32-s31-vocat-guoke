@@ -19,6 +19,7 @@
 #include "brookesia/service_helper.hpp"
 #include "brookesia/service_helper/media/bt_speaker.hpp"
 #include "modules/cloud/cloud_client.hpp"
+#include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_transition.hpp"
@@ -185,8 +186,47 @@ void ScreenControlCenter::build_ui()
     constexpr int kC2X = 180;
     constexpr int kC3X = 262;
 
-    /* (1,1) Wi-Fi: short click toggles, long press enters WifiList & returns to CC */
-    make_circle_tile(kC1X, kR1Y, WI_WIFI, &font_icons_28, &wifi_btn_, &wifi_icon_);
+    /* (1,1) Upright vertical Wi-Fi tile: short click toggles, long press enters WifiList & returns to CC */
+    {
+        constexpr int kW = 72;
+        constexpr int kH = 56;
+        lv_obj_t *b = lv_obj_create(scroll_);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_style_radius(b, 18, 0);
+        lv_obj_set_size(b, kW, kH);
+        lv_obj_set_pos(b, kC1X - kW / 2, kR1Y - kH / 2);
+        lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(b, LV_OBJ_FLAG_SCROLL_CHAIN);
+        lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+        wifi_btn_ = b;
+        wifi_icon_ = nullptr;
+
+        static constexpr int kArcSz[3] = {16, 28, 40};
+        for (int i = 0; i < 3; ++i) {
+            lv_obj_t *arc = lv_arc_create(b);
+            lv_obj_remove_style_all(arc);
+            lv_obj_set_size(arc, kArcSz[i], kArcSz[i]);
+            lv_arc_set_bg_angles(arc, 225, 315);
+            lv_arc_set_angles(arc, 0, 0);
+            lv_obj_set_style_arc_width(arc, 3, LV_PART_MAIN);
+            lv_obj_set_style_arc_color(arc, lv_color_white(), LV_PART_MAIN);
+            lv_obj_set_style_arc_opa(arc, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_set_style_arc_rounded(arc, true, LV_PART_MAIN);
+            lv_obj_set_style_arc_opa(arc, LV_OPA_TRANSP, LV_PART_INDICATOR);
+            lv_obj_set_style_bg_opa(arc, LV_OPA_TRANSP, LV_PART_KNOB);
+            lv_obj_align(arc, LV_ALIGN_CENTER, 0, 9);
+            lv_obj_remove_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+            wifi_arcs_[i] = arc;
+        }
+        wifi_dot_ = lv_obj_create(b);
+        lv_obj_remove_style_all(wifi_dot_);
+        lv_obj_set_size(wifi_dot_, 5, 5);
+        lv_obj_set_style_radius(wifi_dot_, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(wifi_dot_, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(wifi_dot_, LV_OPA_COVER, 0);
+        lv_obj_align(wifi_dot_, LV_ALIGN_CENTER, 0, 9);
+        lv_obj_remove_flag(wifi_dot_, LV_OBJ_FLAG_CLICKABLE);
+    }
     lv_obj_add_event_cb(wifi_btn_, [](lv_event_t *e) {
         auto *self = static_cast<ScreenControlCenter *>(lv_event_get_user_data(e));
         if (!self || !Display::get_instance().is_click_allowed()) return;
@@ -276,6 +316,9 @@ void ScreenControlCenter::build_ui()
         BtSpeakerHelper::call_function_async(
             next ? BtSpeakerHelper::FunctionId::Start : BtSpeakerHelper::FunctionId::Stop
         );
+        Display::get_instance().post_backend_task([next]() {
+            watch_config::update_and_save([next](watch_config::Config &c) { c.bt_enabled = next; });
+        });
     }, LV_EVENT_SHORT_CLICKED, this);
 
     /* ================= Row 2 (cy = 96): Mute | Weather | Settings ================= */
@@ -476,6 +519,17 @@ void ScreenControlCenter::build_ui()
     }, LV_EVENT_SHORT_CLICKED, nullptr);
 
     apply_theme_styles();
+    sync_batt_ring_visibility();
+}
+
+void ScreenControlCenter::sync_batt_ring_visibility()
+{
+    if (!orbital_ring_.arc) return;
+    if (watch_config::get().cc_batt_ring) {
+        lv_obj_remove_flag(orbital_ring_.arc, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(orbital_ring_.arc, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 lv_obj_t *ScreenControlCenter::status_card_at(int x, int y) const
@@ -575,6 +629,7 @@ void ScreenControlCenter::update_background_status()
 void ScreenControlCenter::apply_theme_styles()
 {
     if (!panel_) return;
+    applied_theme_ = static_cast<uint32_t>(watch_ui::current_theme_id());
     const auto &t = watch_ui::theme();
     lv_obj_set_style_radius(ota_card_, 17, 0);
     lv_obj_set_style_bg_color(ota_card_, col(t.surface_hi), 0);
@@ -614,13 +669,16 @@ void ScreenControlCenter::apply_theme_styles()
 
 void ScreenControlCenter::destroy_ui()
 {
+    applied_theme_ = 0xFFFFFFFFu;
+    deferred_enter_refresh_ = false;
     orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
     }
     bg_emote_img_ = panel_ = scroll_ = grab_bar_ = status_pill_ = status_banner_label_ = batt_ring_box_ = nullptr;
-    wifi_btn_ = wifi_icon_ = batt_arc_ = batt_sub_label_ = batt_pct_label_ = batt_bolt_line_ = nullptr;
+    wifi_btn_ = wifi_icon_ = wifi_dot_ = batt_arc_ = batt_sub_label_ = batt_pct_label_ = batt_bolt_line_ = nullptr;
+    for (int i = 0; i < 3; ++i) wifi_arcs_[i] = nullptr;
     bt_btn_ = bt_icon_ = mute_btn_ = mute_icon_ = nullptr;
     weather_btn_ = weather_icon_ = weather_temp_label_ = settings_btn_ = settings_icon_ = nullptr;
     bright_slider_ = bright_val_label_ = vol_slider_ = vol_icon_label_ = vol_val_label_ = nullptr;
@@ -633,7 +691,7 @@ void ScreenControlCenter::subscribe_services()
     if (WifiHelper::is_available()) {
         connections_.push_back(WifiHelper::subscribe_event(
             WifiHelper::EventId::GeneralEventHappened,
-            [this](const std::string &, const std::string &) {
+            [this](const std::string &, const std::string &, bool) {
                 if (!is_active_.load(std::memory_order_acquire)) return;
                 Display::get_instance().send_display_task([this]() {
                     if (!is_active_.load(std::memory_order_acquire)) return;
@@ -810,11 +868,13 @@ void ScreenControlCenter::refresh_battery()
 
     const int pct = std::clamp(b.percent, 0, 100);
     const auto &t = watch_ui::theme();
-    uint32_t arc_col = t.accent;
-    if (b.charging) arc_col = t.success;
-    else if (pct <= 15) arc_col = t.danger;
-    else if (pct <= 35) arc_col = t.warn;
-    orbital_ring_.set_progress(pct, arc_col);
+    if (watch_config::get().cc_batt_ring) {
+        uint32_t arc_col = t.accent;
+        if (b.charging) arc_col = t.success;
+        else if (pct <= 15) arc_col = t.danger;
+        else if (pct <= 35) arc_col = t.warn;
+        orbital_ring_.set_progress(pct, arc_col);
+    }
 
     char pbuf[12];
     std::snprintf(pbuf, sizeof(pbuf), "%d%%", pct);
@@ -864,9 +924,13 @@ void ScreenControlCenter::update_status_banner()
 void ScreenControlCenter::update_wifi_ui()
 {
     const auto &t = watch_ui::theme();
-    style_tile_solid(wifi_btn_, wifi_icon_,
-                     wifi_on_ ? t.accent : t.surface,
-                     wifi_on_ ? t.accent_fg : t.text);
+    const uint32_t bg = wifi_on_ ? t.accent : t.surface;
+    const uint32_t fg = wifi_on_ ? t.accent_fg : t.text;
+    style_tile_solid(wifi_btn_, wifi_icon_, bg, fg);
+    for (int i = 0; i < 3; ++i) {
+        if (wifi_arcs_[i]) lv_obj_set_style_arc_color(wifi_arcs_[i], col(fg), LV_PART_MAIN);
+    }
+    if (wifi_dot_) lv_obj_set_style_bg_color(wifi_dot_, col(fg), 0);
 }
 
 void ScreenControlCenter::update_bt_ui()
@@ -949,13 +1013,29 @@ void ScreenControlCenter::show_frozen_emote(bool show)
     }
 }
 
+void ScreenControlCenter::run_deferred_refresh()
+{
+    if (!deferred_enter_refresh_) return;
+    deferred_enter_refresh_ = false;
+    refresh_wifi_state();
+    refresh_bt_state();
+    refresh_brightness();
+    update_background_status();
+}
+
 void ScreenControlCenter::set_drag_offset(int offset)
 {
     if (!panel_) return;
     if (refresh_timer_) lv_timer_pause(refresh_timer_);
     lv_anim_delete(panel_, nullptr);
     const int clamped = std::clamp(offset, 0, round_ui::kScreenSize);
-    show_frozen_emote(clamped > 0);
+    if (clamped > 0) {
+        if (bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
+            show_frozen_emote(true);
+        }
+    } else {
+        show_frozen_emote(false);
+    }
     watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Vertical, clamped);
 }
 
@@ -976,20 +1056,25 @@ void ScreenControlCenter::settle_drag(bool commit, bool dismissing)
         watch_ui::reset_round_dial_drag(panel_, bg_emote_img_);
         if (go_emote) {
             /* Keep frozen Emote visible until DrawSource::Emote takes over (zero black flash!) */
-            show_frozen_emote(true);
+            if (bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
+                show_frozen_emote(true);
+            }
             Display::get_instance().follow_settling_ = false;
             Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote));
             return;
         }
         show_frozen_emote(false);
         Display::get_instance().follow_settling_ = false;
+        run_deferred_refresh();
         if (refresh_timer_) {
             lv_timer_resume(refresh_timer_);
         }
         return;
     }
 
-    show_frozen_emote(true);
+    if (bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
+        show_frozen_emote(true);
+    }
     Display::get_instance().begin_transition_sample(false, go_emote);
     lv_anim_t a;
     lv_anim_init(&a);
@@ -1020,6 +1105,7 @@ void ScreenControlCenter::settle_drag(bool commit, bool dismissing)
             lv_obj_set_y(self->panel_, 0);
         }
         self->show_frozen_emote(false);
+        self->run_deferred_refresh();
         if (self->refresh_timer_) {
             lv_timer_resume(self->refresh_timer_);
         }
@@ -1032,6 +1118,7 @@ void ScreenControlCenter::settle_drag(bool commit, bool dismissing)
             Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote));
         } else {
             show_frozen_emote(false);
+            run_deferred_refresh();
             if (refresh_timer_) lv_timer_resume(refresh_timer_);
         }
     }
@@ -1049,19 +1136,31 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
         init_screen_ = lv_screen_active();
         build_ui();
     }
-    apply_theme_styles();
+    if (applied_theme_ != static_cast<uint32_t>(watch_ui::current_theme_id())) {
+        apply_theme_styles();
+    }
+    auto &disp = Display::get_instance();
+    const bool follow = disp.is_follow_drag();
+
     refresh_volume();
+    sync_batt_ring_visibility();
     refresh_battery();
     update_wifi_ui();
     update_bt_ui();
     update_weather_tile();
     update_status_banner();
-    refresh_wifi_state();
-    refresh_bt_state();
-    refresh_brightness();
+    ota_card_dismissed_ = false;
+    download_card_dismissed_ = false;
+    if (follow) {
+        deferred_enter_refresh_ = true;
+    } else {
+        deferred_enter_refresh_ = false;
+        refresh_wifi_state();
+        refresh_bt_state();
+        refresh_brightness();
+        update_background_status();
+    }
 
-    auto &disp = Display::get_instance();
-    const bool follow = disp.is_follow_drag();
     const int init_y = follow ? std::clamp(disp.follow_offset(), 0, round_ui::kScreenSize)
                               : (from_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote) ? 48 : 0);
     lv_anim_delete(panel_, nullptr);
@@ -1069,9 +1168,6 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
     watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Vertical, init_y);
 
     lv_screen_load(root_);
-    ota_card_dismissed_ = false;
-    download_card_dismissed_ = false;
-    update_background_status();
 
     if (!refresh_timer_) {
         refresh_timer_ = lv_timer_create([](lv_timer_t *t) {
@@ -1129,6 +1225,7 @@ bool ScreenControlCenter::on_exit(const std::string &to_state, const std::string
 {
     is_active_.store(false, std::memory_order_release);
     slider_dragging_.store(false, std::memory_order_release);
+    deferred_enter_refresh_ = false;
     if (status_dismissing_) {
         lv_anim_delete(status_dismissing_, nullptr);
         lv_obj_set_style_translate_x(status_dismissing_, 0, 0);

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "esp_heap_caps.h"
+#include "sdkconfig.h"
 #include "gfx.h"
 #include "private/gfx_animation_timers.h"
 #include "expression_emote.h"
@@ -556,18 +557,33 @@ bool Emote::setup_display_source()
     const bool swap_color_bytes = output.byte_order == service::dataflow::VisualByteOrder::Swap16;
 
     if (!is_configured_) {
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && CONFIG_SPIRAM
+        // Binding starts the native renderer before the app's SetConfig call.
+        constexpr bool use_psram = true;
+#else
+        constexpr bool use_psram = false;
+#endif
         config_ = Config{
             .h_res = output.output.width,
             .v_res = output.output.height,
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && CONFIG_SPIRAM
+            /* 90-line PSRAM strip (64.8 KiB <= spi max_transfer_sz 129.6 KiB): 4 zero-split
+               QSPI DMA transfers/frame instead of 23, paired with 24 FPS matching 20 FPS assets. */
+            .buf_pixels = static_cast<size_t>(output.output.width * 90),
+            .fps = 24,
+            .task_priority = 8,
+#else
             .buf_pixels = static_cast<size_t>(output.output.width * 16),
             .fps = 30,
             .task_priority = 5,
+#endif
             .task_stack = 8 * 1024,
             .task_affinity = 1,
-            .task_stack_in_ext = false,
+            .task_stack_in_ext = use_psram,
             .flag_swap_color_bytes = swap_color_bytes,
             .flag_double_buffer = false,
             .flag_buff_dma = true,
+            .flag_buff_spiram = use_psram,
         };
         is_configured_ = true;
     } else {

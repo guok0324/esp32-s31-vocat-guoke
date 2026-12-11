@@ -18,6 +18,9 @@
 #include "brookesia/service_manager.hpp"
 #include "brookesia/service_helper.hpp"
 #include "private/utils.hpp"
+#include "modules/audio/wake_word_model.hpp"
+#include "modules/config/watch_config.hpp"
+#include "modules/media/music_downloader.hpp"
 #include "general_services.hpp"
 
 using namespace esp_brookesia;
@@ -72,8 +75,15 @@ void GeneralServices::init_audio()
             },
 #endif
             .player_task = {
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+                /* Zero PIE instructions in audio codecs: keep MP3/HTTP/SD playback on Core 0
+                   so Core 1 stays dedicated to LVGL UI, Emote, and PIE speech front-end. */
+                .core_id = 0,
+                .priority = 11,
+#else
                 .core_id = 1,
                 .priority = 12,
+#endif
                 .stack_size = 4 * 1024,
 #if CONFIG_SPIRAM_XIP_FROM_PSRAM
                 .stack_in_ext = true,
@@ -82,23 +92,67 @@ void GeneralServices::init_audio()
 #endif
             },
         },
-        .encoder = {},
+        .encoder = {
+            .recorder_task = {
+                .core_id = 0,
+                .priority = 10,
+                .stack_size = 4 * 1024,
+                .stack_in_ext = true,
+            },
+            .fetcher_task = {
+                .name = "EncoderFetcher",
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+                .core_id = 0,
+                .priority = 9,
+#else
+                .core_id = 1,
+                .priority = 12,
+#endif
+                .stack_size = 6 * 1024,
+                .stack_in_ext = true,
+            },
+        },
         .decoder = {
             .feeder_task = {
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+                .core_id = 0,
+                .priority = 12,
+#else
                 .core_id = 1,
                 .priority = 14,
+#endif
                 .stack_size = 40 * 1024,
                 .stack_in_ext = true,
             },
         },
         .afe = {
-            .vad = hal::AudioProcessorAFE_VAD_Config{},
-            .wakenet = hal::AudioProcessorAFE_WakeNetConfig{
-                .model_partition_label = AUDIO_WAKEUP_WORD_MODEL_PARTITION_LABEL,
-                .mn_language = AUDIO_WAKEUP_WORD_MN_LANGUAGE,
-                .start_timeout_ms = AUDIO_WAKEUP_START_TIMEOUT_MS,
-                .end_timeout_ms = AUDIO_WAKEUP_END_TIMEOUT_MS,
+            .feeder_task = {
+                .core_id = 1,
+                .priority = 6,
+                .stack_size = 40 * 1024,
+                .stack_in_ext = true,
             },
+            .fetcher_task = {
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+                /* ESP32-S31 PIE SIMD exists only on Core 1; keep AFE feed/SE/fetch together
+                   on Core 1 below LVGL(10)/swdraw(9)/Emote(8) to avoid Core 0 PIE traps. */
+                .core_id = 1,
+#else
+                .core_id = 0,
+#endif
+                .priority = 5,
+                .stack_size = 6 * 1024,
+                .stack_in_ext = true,
+            },
+            .vad = hal::AudioProcessorAFE_VAD_Config{},
+            .wakenet = watch_audio::wake_model::is_valid()
+                ? std::optional<hal::AudioProcessorAFE_WakeNetConfig>(hal::AudioProcessorAFE_WakeNetConfig{
+                    .model_partition_label = AUDIO_WAKEUP_WORD_MODEL_PARTITION_LABEL,
+                    .mn_language = AUDIO_WAKEUP_WORD_MN_LANGUAGE,
+                    .start_timeout_ms = AUDIO_WAKEUP_START_TIMEOUT_MS,
+                    .end_timeout_ms = AUDIO_WAKEUP_END_TIMEOUT_MS,
+                })
+                : std::nullopt,
         },
     };
     BROOKESIA_CHECK_FALSE_EXIT(
@@ -395,9 +449,10 @@ void GeneralServices::start_bt_speaker()
     }
     service_bindings_.push_back(std::move(binding));
 
+    const auto wcfg = watch_config::get();
     BtSpeakerHelper::Config config{
         .device = {
-            .device_name = "ESP-VoCat-S31",
+            .device_name = wcfg.bt_name,
             .discoverable = true,
             .connectable = true,
         },
@@ -420,9 +475,9 @@ void GeneralServices::start_bt_speaker()
     bt_connection_ = BtSpeakerHelper::subscribe_event(
         BtSpeakerHelper::EventId::ConnectionStateChanged,
         [this](const std::string &, const std::string &state, const boost::json::object &) {
-            bt_audio_connected_.store(
-                state == BROOKESIA_DESCRIBE_TO_STR(BtSpeakerHelper::ConnectionState::Connected),
-                std::memory_order_relaxed);
+            const bool connected = state == BROOKESIA_DESCRIBE_TO_STR(BtSpeakerHelper::ConnectionState::Connected);
+            bt_audio_connected_.store(connected, std::memory_order_relaxed);
+            media::MusicDownloader::get_instance().set_bluetooth_audio_connected(connected);
         });
     // The lower-level event is emitted for phone changes, so local AVRCP updates don't feed back.
     bt_volume_connection_ = BtHelper::subscribe_event(
@@ -431,6 +486,11 @@ void GeneralServices::start_bt_speaker()
             user_volume_.store(static_cast<int>(volume), std::memory_order_relaxed);
             AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::SetVolume, volume);
         });
+
+    if (!wcfg.bt_enabled) {
+        BROOKESIA_LOGI("BtSpeaker restored off from saved preference (name=%1%)", wcfg.bt_name);
+        return;
+    }
 
     auto start_result = BtSpeakerHelper::call_function_sync(BtSpeakerHelper::FunctionId::Start);
     if (!start_result) {

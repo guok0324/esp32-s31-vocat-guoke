@@ -7,17 +7,28 @@
 
 namespace watch_config {
 
+enum class MusicApp : uint8_t { Unset, Music, Netease };
+
 struct Config {
     std::string music_api_url = "https://jkapi.com/api/music";
     std::string music_api_key;      // Empty => fall back to compile-time WATCH_MUSIC_API_KEY
     std::string music_platform = "wy";
+    MusicApp default_music_app = MusicApp::Unset;
+    bool netease_high_quality = false;
+    std::string last_music_url;     // Last played local track URL (restored on Music reopen/reboot)
     std::string caiyun_api_token;   // Empty => fall back to compile-time WATCH_CAIYUN_API_TOKEN
     int cam_quality = 65;           // 35..92
     int cam_stream_fps = 15;        // 2..25
     int cam_orientation = 1;        // 0=none, 1=mirror_x, 2=mirror_y, 3=180
     bool monitor_auto_open = true;
+    bool remote_monitor_allowed = false;
     bool cam_fullscreen = false;
     bool web_stream_enabled = true; // Controls LAN Port 81 /stream availability
+    bool cc_batt_ring = false;      // Show outer 356px battery orbital ring in Control Center
+    bool bt_enabled = true;         // Remember last Bluetooth speaker on/off state across reboot
+    std::string bt_name = "ESP-VoCat-S31"; // Custom ASCII Bluetooth device name (1..31 chars)
+    uint32_t woodfish_count = 0;    // Persisted Electronic Wooden Fish merit counter
+    bool woodfish_muted = false;    // Mute wooden fish knock sound
     int ui_theme = 0;               // 0=Obsidian, 1=Nocturne, 2=Swiss
     std::string cloud_secret;       // 32-hex NVS auth secret for vocat.yqreal.top
     std::string ota_channel = "stable"; // "stable" or "beta"
@@ -38,6 +49,8 @@ void init();
 
 /** Get a thread-safe snapshot of the current runtime configuration. */
 Config get();
+bool remote_monitor_allowed();
+const char *music_app_label(MusicApp app);
 
 /** Returns runtime music_api_key if non-empty, otherwise compile-time WATCH_MUSIC_API_KEY. */
 std::string effective_music_api_key();

@@ -392,6 +392,18 @@ if(CONFIG_BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_IMPL)
             src/audio_processor.c
             REQUIRED
         )
+        brookesia_hal_adaptor_apply_component_patch(${_av_processor}
+            ${COMPONENT_DIR}/tools/av_processor_s31_afe_core.patch
+            src/audio_processor.c
+            REQUIRED
+        )
+        if(CONFIG_BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL)
+            brookesia_hal_adaptor_apply_component_patch(${_av_processor}
+                ${COMPONENT_DIR}/tools/av_processor_recorder_poll.patch
+                src/audio_processor.c
+                REQUIRED
+            )
+        endif()
     endforeach()
 endif()
 

@@ -6,15 +6,22 @@
 #include "notifications.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 
 #include <string_view>
 
+#include "esp_heap_caps.h"
+
 #include "brookesia/service_helper.hpp"
 #include "modules/alarm/alarm_manager.hpp"
+#include "modules/diag/netease_trace.hpp"
+#include "modules/memo/memo_manager.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/screens/apps_extra.hpp"
+#include "modules/display/screens/netease.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_transition.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
@@ -22,6 +29,8 @@
 #include "modules/media/music_session.hpp"
 #include "modules/cloud/intercom.hpp"
 #include "modules/cloud/cloud_client.hpp"
+#include "modules/cloud/monitor_history.hpp"
+#include "modules/web/web_console.hpp"
 
 extern lv_font_t font_ui_14;
 extern lv_font_t font_ui_20;
@@ -30,10 +39,74 @@ extern lv_font_t font_icons_28;
 
 namespace {
 
+namespace monitor = watch_cloud::monitor_history;
+constexpr uint32_t kMonitorNotice = 0x80000000u;
+constexpr int kPermissionTop = 66;
+constexpr int kPermissionHeight = 34;
+constexpr int kListTop = 66;
+constexpr int kListTopWithPermission = kPermissionTop + kPermissionHeight + 10;
+constexpr int kListBottom = 310;
+constexpr int kCloseHandleY = 330;
+constexpr int kCloseHandleHalfWidth = 54;
+
+const char *monitor_title(monitor::State state)
+{
+    switch (state) {
+    case monitor::State::Active: return "正在远程监控";
+    case monitor::State::Finished: return "远程监控已结束";
+    case monitor::State::Paused: return "远程监控已暂停";
+    case monitor::State::Offline: return "断线结束监控";
+    case monitor::State::Unavailable: return "摄像头未能启动";
+    case monitor::State::PermissionClosed: return "权限关闭，监控结束";
+    case monitor::State::Interrupted: return "重启中断监控";
+    }
+    return "远程监控记录";
+}
+
+std::string monitor_time(int64_t stamp)
+{
+    const std::time_t at = stamp;
+    std::tm local{};
+    char value[24];
+    if (!stamp || !localtime_r(&at, &local) || !std::strftime(value, sizeof(value), "%m-%d %H:%M:%S", &local)) {
+        return "时间未知";
+    }
+    return value;
+}
+
+void monitor_duration(lv_obj_t *label, const monitor::Record &record)
+{
+    char value[48];
+    if (record.state == monitor::State::Interrupted && !record.ended_at) {
+        std::snprintf(value, sizeof(value), "时长未知");
+    } else {
+        const auto s = record.duration_s;
+        if (s >= 3600) {
+            std::snprintf(value, sizeof(value), "时长 %lu:%02lu:%02lu",
+                static_cast<unsigned long>(s / 3600), static_cast<unsigned long>(s / 60 % 60),
+                static_cast<unsigned long>(s % 60));
+        } else {
+            std::snprintf(value, sizeof(value), "时长 %02lu:%02lu",
+                static_cast<unsigned long>(s / 60), static_cast<unsigned long>(s % 60));
+        }
+    }
+    if (std::strcmp(lv_label_get_text(label), value) != 0) lv_label_set_text(label, value);
+}
+
 uint32_t fnv_mix(uint32_t h, uint32_t v)
 {
     return (h ^ v) * 16777619u;
 }
+
+constexpr uint32_t kNotifNeCardBg = 0x302229;
+constexpr uint32_t kNotifNeBorder = 0x58343F;
+constexpr uint32_t kNotifNeRed    = 0xBC0020;
+constexpr uint32_t kNotifNeRedHi  = 0xE60026;
+constexpr uint32_t kNotifNeSub    = 0xD7BDC6;
+constexpr uint32_t kNotifNeBtnBg  = 0x302229;
+constexpr uint32_t kNotifNeBtnHi  = 0x542933;
+
+
 
 void fmt_mmss(char *out, size_t n, uint32_t ms)
 {
@@ -63,7 +136,7 @@ void ScreenNotifications::on_incoming_cloud_alert()
     last_dynamic_hash_ = 0;
     if (is_active_.load(std::memory_order_acquire)) {
         refresh_content();
-        if (list_ && !notice_swiping_ && !notice_dismissing_) {
+        if (list_ && !list_interaction_active() && !notice_swiping_ && !notice_dismissing_) {
             lv_obj_scroll_to_y(list_, 0, LV_ANIM_OFF);
         }
     }
@@ -170,9 +243,14 @@ void ScreenNotifications::show_frozen_emote(bool show)
 void ScreenNotifications::set_drag_offset(int offset)
 {
     if (!panel_) return;
+    if (refresh_timer_) lv_timer_pause(refresh_timer_);
     const int clamped = std::clamp(offset, -round_ui::kScreenSize, 0);
-    if (clamped != 0 && bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
-        show_frozen_emote(true);
+    if (clamped != 0) {
+        if (bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
+            show_frozen_emote(true);
+        }
+    } else {
+        show_frozen_emote(false);
     }
     watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Vertical, clamped);
 }
@@ -190,7 +268,7 @@ void ScreenNotifications::settle_drag(bool commit, bool dismissing)
     const int to = go_emote ? -round_ui::kScreenSize : 0;
     const int distance = std::abs(to - from);
     const uint32_t duration = std::clamp(85 + distance / 4, 85, 175);
-    if (go_emote) {
+    if (go_emote && bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
         show_frozen_emote(true);
     }
 
@@ -220,7 +298,18 @@ void ScreenNotifications::settle_drag(bool commit, bool dismissing)
         }
         self->show_frozen_emote(false);
         display.follow_settling_ = false;
+        if (self->deferred_enter_refresh_) {
+            self->deferred_enter_refresh_ = false;
+            watch_cloud::CloudClient::get_instance().refresh_xiaozhi_binding();
+            for (const auto &item : self->age_labels_) {
+                char age[32];
+                fmt_rel_age(age, sizeof(age), item.created_us);
+                const auto text = item.prefix + age;
+                if (text != lv_label_get_text(item.label)) lv_label_set_text(item.label, text.c_str());
+            }
+        }
         self->refresh_content();
+        if (self->refresh_timer_) lv_timer_resume(self->refresh_timer_);
     };
     lv_anim_set_completed_cb(&anim, complete);
     if (lv_anim_start(&anim) == nullptr) {
@@ -229,10 +318,74 @@ void ScreenNotifications::settle_drag(bool commit, bool dismissing)
     }
 }
 
-bool ScreenNotifications::is_at_bottom() const
+bool ScreenNotifications::can_drag_to_close(int x, int y) const
 {
-    if (!list_ || lv_obj_has_flag(list_, LV_OBJ_FLAG_HIDDEN)) return true;
-    return lv_obj_get_scroll_bottom(list_) <= 8;
+    return !announcement_detail_ && y >= kListBottom && y < round_ui::kScreenSize &&
+           std::abs(x - round_ui::kCenter) <= kCloseHandleHalfWidth;
+}
+
+bool ScreenNotifications::can_drag_short_content(int x, int y) const
+{
+    const int top = monitor_permission_ && !lv_obj_has_flag(monitor_permission_, LV_OBJ_FLAG_HIDDEN)
+                  ? kListTopWithPermission : kListTop;
+    if (announcement_detail_ || !list_ || notice_swiping_ || notice_dismissing_ ||
+        y < top || y >= kListBottom || std::abs(x - round_ui::kCenter) > 128 || owns_slider(x, y)) return false;
+    return lv_obj_has_flag(list_, LV_OBJ_FLAG_HIDDEN) ||
+           (lv_obj_get_scroll_top(list_) <= 0 && lv_obj_get_scroll_bottom(list_) <= 0);
+}
+
+void ScreenNotifications::set_short_drag_offset(int offset)
+{
+    if (!short_drag_target_) {
+        short_drag_target_ = lv_obj_has_flag(list_, LV_OBJ_FLAG_HIDDEN) ? empty_wrap_ : list_;
+    }
+    lv_obj_set_style_translate_y(short_drag_target_, offset, 0);
+}
+
+void ScreenNotifications::settle_short_drag()
+{
+    auto *target = short_drag_target_;
+    if (target && watch_ui::animate_progress(target, this, lv_obj_get_style_translate_y(target, LV_PART_MAIN),
+            0, 125, [](lv_anim_t *anim, int32_t offset) {
+                auto &self = *static_cast<ScreenNotifications *>(lv_anim_get_user_data(anim));
+                self.set_short_drag_offset(offset);
+            }, [](lv_anim_t *anim) {
+                auto &self = *static_cast<ScreenNotifications *>(lv_anim_get_user_data(anim));
+                self.short_drag_target_ = nullptr;
+                Display::get_instance().follow_settling_ = false;
+            })) return;
+    if (target) lv_obj_set_style_translate_y(target, 0, 0);
+    short_drag_target_ = nullptr;
+    Display::get_instance().follow_settling_ = false;
+}
+
+bool ScreenNotifications::can_tap_to_close(int x, int y) const
+{
+    if (announcement_detail_ || !list_ || notice_swiping_ || notice_dismissing_ ||
+        y < round_ui::kCenter || y >= round_ui::kScreenSize || std::abs(x - round_ui::kCenter) > 112) return false;
+
+    lv_area_t bounds{};
+    if (lv_obj_has_flag(list_, LV_OBJ_FLAG_HIDDEN)) {
+        if (!empty_wrap_) return false;
+        lv_obj_get_coords(empty_wrap_, &bounds);
+        return y > bounds.y2;
+    }
+    if (lv_obj_is_scrolling(list_) || lv_obj_get_scroll_top(list_) > 0 ||
+        lv_obj_get_scroll_bottom(list_) > 0) return false;
+
+    for (uint32_t index = 0; index < lv_obj_get_child_count(list_); ++index) {
+        auto *card = lv_obj_get_child(list_, index);
+        if (lv_obj_has_flag(card, LV_OBJ_FLAG_HIDDEN)) continue;
+        lv_obj_get_coords(card, &bounds);
+        if (y <= bounds.y2 + 4) return false;
+    }
+    return true;
+}
+
+bool ScreenNotifications::list_interaction_active() const
+{
+    auto &display = Display::get_instance();
+    return display.pointer_pressed_ || display.reveal_overlay_ || short_drag_target_ || (list_ && lv_obj_is_scrolling(list_));
 }
 
 void ScreenNotifications::build_ui()
@@ -260,6 +413,19 @@ void ScreenNotifications::build_ui()
     if (top_pill_) {
         lv_obj_set_height(top_pill_, 26);
     }
+    const auto &theme = watch_ui::theme();
+    monitor_permission_ = watch_ui::create_solid_pill(panel_, "远程访问摄像头已开启",
+        theme.surface_hi, theme.text, 224, kPermissionHeight, &monitor_permission_label_);
+    lv_obj_align(monitor_permission_, LV_ALIGN_TOP_MID, 0, kPermissionTop);
+    lv_obj_add_flag(monitor_permission_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(monitor_permission_, [](lv_event_t *event) {
+        auto &display = Display::get_instance();
+        netease_trace::mark(netease_trace::Step::MonitorUi, 1);
+        display.reveal_from(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), [&display] {
+            netease_trace::mark(netease_trace::Step::MonitorUi, 2);
+            display.open_monitor_settings();
+        });
+    }, LV_EVENT_SHORT_CLICKED, nullptr);
 
     /* ---------------- Empty State (Clean Solid Circular Disc, ZERO hollow outline!) ---------------- */
     empty_wrap_ = lv_obj_create(panel_);
@@ -292,22 +458,31 @@ void ScreenNotifications::build_ui()
     lv_label_set_text(empty_sub, "提醒与媒体播控显示在此");
     lv_obj_align(empty_sub, LV_ALIGN_TOP_MID, 0, 102);
 
-    /* ---------------- Scrollable Feed (W=228 inside the circular display!) ---------------- */
     list_ = lv_obj_create(panel_);
     lv_obj_remove_style_all(list_);
-    lv_obj_set_size(list_, 228, 242);
-    lv_obj_align(list_, LV_ALIGN_TOP_MID, 0, 62);
+    lv_obj_set_size(list_, 256, kListBottom - kListTop);
+    lv_obj_align(list_, LV_ALIGN_TOP_MID, 0, kListTop);
     lv_obj_set_flex_flow(list_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(list_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(list_, 10, 0);
     lv_obj_set_style_pad_top(list_, 4, 0);
-    lv_obj_set_style_pad_bottom(list_, 34, 0);
+    lv_obj_set_style_pad_bottom(list_, 18, 0);
     lv_obj_add_flag(list_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(list_, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list_, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_event_cb(list_, [](lv_event_t *) {
         Display::get_instance().notify_scroll_activity();
     }, LV_EVENT_SCROLL, nullptr);
+
+    /* Live ongoing activity progress cards (USB/LAN/Cloud transfers, downloads, recording) */
+    activity_box_ = lv_obj_create(list_);
+    lv_obj_remove_style_all(activity_box_);
+    lv_obj_set_size(activity_box_, 224, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(activity_box_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(activity_box_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(activity_box_, 8, 0);
+    lv_obj_remove_flag(activity_box_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(activity_box_, LV_OBJ_FLAG_HIDDEN);
 
     /* Dynamic container FIRST so pushed cloud alerts appear immediately front-and-center on auto-popup */
     dynamic_box_ = lv_obj_create(list_);
@@ -318,56 +493,72 @@ void ScreenNotifications::build_ui()
     lv_obj_set_style_pad_row(dynamic_box_, 10, 0);
     lv_obj_remove_flag(dynamic_box_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* ================= Solid Elevated Now-Playing Media Card (W=224, H=152) ================= */
     music_card_ = lv_obj_create(list_);
     lv_obj_remove_style_all(music_card_);
-    lv_obj_set_size(music_card_, 224, 152);
+    lv_obj_set_size(music_card_, 248, 154);
     lv_obj_remove_flag(music_card_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(music_card_, LV_OBJ_FLAG_SCROLL_CHAIN);
 
     /* Top clickable header opens full Music app */
     lv_obj_t *m_hdr = music_header_ = lv_obj_create(music_card_);
     lv_obj_remove_style_all(m_hdr);
-    lv_obj_set_size(m_hdr, 224, 56);
+    lv_obj_set_size(m_hdr, 248, 81);
     lv_obj_set_pos(m_hdr, 0, 0);
     lv_obj_add_flag(m_hdr, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(m_hdr, LV_OBJ_FLAG_SCROLL_CHAIN);
-    lv_obj_add_event_cb(m_hdr, [](lv_event_t *) {
-        if (Display::get_instance().is_click_allowed()) {
-            Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenMusic));
-        }
+    lv_obj_add_event_cb(m_hdr, [](lv_event_t *event) {
+        const auto snap = media::MusicSession::get_instance().snapshot(false);
+        Display::get_instance().reveal_action(event, snap.source == media::MusicSource::Netease
+                                             ? DisplayAction::OpenNetease : DisplayAction::OpenMusic);
     }, LV_EVENT_SHORT_CLICKED, nullptr);
 
-    /* Solid circular disc hosting live 3-bar KineticEq */
+    /* Shared music icon for each playback source. */
     music_disc_ = lv_obj_create(m_hdr);
     lv_obj_remove_style_all(music_disc_);
-    lv_obj_set_size(music_disc_, 38, 38);
-    lv_obj_set_style_radius(music_disc_, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_size(music_disc_, 31, 31);
+    lv_obj_set_style_radius(music_disc_, 9, 0);
     lv_obj_set_style_bg_opa(music_disc_, LV_OPA_COVER, 0);
-    lv_obj_set_pos(music_disc_, 12, 10);
+    lv_obj_set_pos(music_disc_, 15, 16);
     lv_obj_remove_flag(music_disc_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(music_disc_, LV_OBJ_FLAG_SCROLLABLE);
-    music_eq_.create(music_disc_, 3, 4, 3, 18);
-    if (music_eq_.wrap) lv_obj_center(music_eq_.wrap);
+    music_disc_ico_ = lv_label_create(music_disc_);
+    lv_obj_set_style_text_font(music_disc_ico_, &font_icons, 0);
+    lv_obj_set_style_text_color(music_disc_ico_, lv_color_white(), 0);
+    lv_label_set_text(music_disc_ico_, WI_MUSIC);
+    lv_obj_center(music_disc_ico_);
 
     music_title_ = lv_label_create(m_hdr);
-    lv_obj_set_style_text_font(music_title_, &font_ui_14, 0);
-    lv_obj_set_width(music_title_, 154);
+    lv_obj_set_style_text_font(music_title_, &font_ui_20, 0);
+    lv_obj_set_width(music_title_, 162);
     lv_label_set_long_mode(music_title_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_label_set_text(music_title_, "音乐");
-    lv_obj_set_pos(music_title_, 58, 11);
+    lv_obj_set_pos(music_title_, 55, 30);
 
     music_sub_ = lv_label_create(m_hdr);
     lv_obj_set_style_text_font(music_sub_, &font_ui_14, 0);
-    lv_obj_set_width(music_sub_, 154);
+    lv_obj_set_width(music_sub_, 162);
     lv_label_set_long_mode(music_sub_, LV_LABEL_LONG_DOT);
-    lv_label_set_text(music_sub_, "");
-    lv_obj_set_pos(music_sub_, 58, 31);
+    lv_label_set_text(music_sub_, "音乐");
+    lv_obj_set_pos(music_sub_, 55, 11);
+
+    music_lyric_ = lv_label_create(m_hdr);
+    lv_obj_set_style_text_font(music_lyric_, &font_ui_14, 0);
+    lv_obj_set_width(music_lyric_, 218);
+    lv_label_set_long_mode(music_lyric_, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_text(music_lyric_, "");
+    lv_obj_set_pos(music_lyric_, 15, 60);
+    lv_obj_set_ext_click_area(music_lyric_, 5);
+    lv_obj_add_event_cb(music_lyric_, [](lv_event_t *event) {
+        auto &display = Display::get_instance();
+        display.reveal_from(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), [&display] {
+            display.run_netease([](ScreenNetease &screen) { screen.show_current_lyrics(); });
+        });
+    }, LV_EVENT_SHORT_CLICKED, nullptr);
 
     /* Interactive Seekable Progress Bar */
     music_seek_ = lv_slider_create(music_card_);
-    lv_obj_set_size(music_seek_, 196, 7);
-    lv_obj_set_pos(music_seek_, 14, 64);
+    lv_obj_set_size(music_seek_, 218, 5);
+    lv_obj_set_pos(music_seek_, 15, 137);
     lv_slider_set_range(music_seek_, 0, 1000);
     lv_slider_set_value(music_seek_, 0, LV_ANIM_OFF);
     lv_obj_set_ext_click_area(music_seek_, 14);
@@ -415,19 +606,19 @@ void ScreenNotifications::build_ui()
     music_cur_lbl_ = lv_label_create(music_card_);
     lv_obj_set_style_text_font(music_cur_lbl_, &font_ui_14, 0);
     lv_label_set_text(music_cur_lbl_, "00:00");
-    lv_obj_set_pos(music_cur_lbl_, 14, 76);
+    lv_obj_set_pos(music_cur_lbl_, 15, 101);
 
     music_dur_lbl_ = lv_label_create(music_card_);
     lv_obj_set_style_text_font(music_dur_lbl_, &font_ui_14, 0);
     lv_label_set_text(music_dur_lbl_, "--:--");
-    lv_obj_align(music_dur_lbl_, LV_ALIGN_TOP_RIGHT, -14, 76);
+    lv_obj_align(music_dur_lbl_, LV_ALIGN_TOP_RIGHT, -15, 101);
 
     /* Solid circular transport controls (42 / 48 / 42) */
     auto make_media_btn = [&](int x, int d, const char *sym, const char *cmd, lv_obj_t **lbl_out = nullptr) {
         lv_obj_t *b = lv_obj_create(music_card_);
         lv_obj_remove_style_all(b);
         lv_obj_set_size(b, d, d);
-        lv_obj_set_pos(b, x, 96 + (48 - d) / 2);
+        lv_obj_set_pos(b, x, 82 + (50 - d) / 2);
         lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_user_data(b, const_cast<char *>(cmd));
@@ -438,21 +629,7 @@ void ScreenNotifications::build_ui()
             if (!self || !btn) return;
             const char *c = static_cast<const char *>(lv_obj_get_user_data(btn));
             if (!c) return;
-            if (self->music_command_pending_) return;
-            self->music_command_pending_ = true;
-            ++self->music_status_request_;
-            self->music_status_deadline_us_ = 0;
-            if (!Display::get_instance().post_backend_task([self, act = std::string(c)] {
-                    media::MusicSession::get_instance().control(act);
-                    if (!Display::get_instance().send_display_task([self] {
-                            self->music_command_pending_.store(false);
-                            if (self->is_active_.load(std::memory_order_acquire)) self->refresh_content();
-                        })) {
-                        self->music_command_pending_.store(false);
-                    }
-                })) {
-                self->music_command_pending_ = false;
-            }
+            self->dispatch_music_command(c);
         }, LV_EVENT_SHORT_CLICKED, this);
 
         lv_obj_t *l = lv_label_create(b);
@@ -463,18 +640,22 @@ void ScreenNotifications::build_ui()
         return b;
     };
 
-    music_prev_btn_ = make_media_btn(26, 42, WI_PREV, "previous");
-    music_play_btn_ = make_media_btn(88, 48, WI_PAUSE, "toggle", &music_play_lbl_);
-    music_next_btn_ = make_media_btn(156, 42, WI_NEXT, "next");
+    music_prev_btn_ = make_media_btn(44, 40, WI_PREV, "previous");
+    music_play_btn_ = make_media_btn(99, 50, WI_PAUSE, "toggle", &music_play_lbl_);
+    music_next_btn_ = make_media_btn(164, 40, WI_NEXT, "next");
+    lv_obj_add_flag(music_cur_lbl_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(music_dur_lbl_, LV_OBJ_FLAG_HIDDEN);
+
     lv_obj_add_flag(music_card_, LV_OBJ_FLAG_HIDDEN);
 
-    bottom_grab_ = watch_ui::create_grab_bar(panel_, 330);
+    bottom_grab_ = watch_ui::create_grab_bar(panel_, kCloseHandleY);
     apply_theme_styles();
 }
 
 void ScreenNotifications::apply_theme_styles()
 {
     if (!panel_) return;
+    applied_theme_ = static_cast<uint32_t>(watch_ui::current_theme_id());
     for (const auto &item : age_labels_) {
         char age[32];
         fmt_rel_age(age, sizeof(age), item.created_us);
@@ -484,8 +665,11 @@ void ScreenNotifications::apply_theme_styles()
     const auto &t = watch_ui::theme();
 
     watch_ui::apply_screen_bg(panel_);
-    music_eq_.restyle();
     watch_ui::restyle_top_pill(top_pill_, top_pill_lbl_, false);
+    if (monitor_permission_) {
+        lv_obj_set_style_bg_color(monitor_permission_, watch_ui::lv_col(t.surface_hi), 0);
+        lv_obj_set_style_text_color(monitor_permission_label_, watch_ui::lv_col(t.text), 0);
+    }
     watch_ui::restyle_grab_bar(bottom_grab_);
 
     if (empty_box_) {
@@ -499,51 +683,106 @@ void ScreenNotifications::apply_theme_styles()
     }
 
     if (music_card_) {
-        watch_ui::apply_theme_card(music_card_, true, 20);
+        lv_obj_set_style_bg_color(music_card_, watch_ui::lv_col(kNotifNeCardBg), 0);
+        lv_obj_set_style_bg_opa(music_card_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(music_card_, 1, 0);
+        lv_obj_set_style_border_color(music_card_, watch_ui::lv_col(kNotifNeBorder), 0);
+        lv_obj_set_style_radius(music_card_, 22, 0);
     }
-    if (music_disc_) {
-        lv_obj_set_style_bg_color(music_disc_, watch_ui::lv_col(t.surface), 0);
-    }
-    if (music_title_) lv_obj_set_style_text_color(music_title_, watch_ui::lv_col(t.text), 0);
-    if (music_sub_) lv_obj_set_style_text_color(music_sub_, watch_ui::lv_col(t.accent), 0);
-    if (music_cur_lbl_) lv_obj_set_style_text_color(music_cur_lbl_, watch_ui::lv_col(t.text_sub), 0);
-    if (music_dur_lbl_) lv_obj_set_style_text_color(music_dur_lbl_, watch_ui::lv_col(t.text_sub), 0);
-
-    watch_ui::style_seek_slider(music_seek_, t.accent);
-    watch_ui::apply_circle_button(music_prev_btn_, t.surface, t.surface_press);
-    watch_ui::apply_circle_button(music_next_btn_, t.surface, t.surface_press);
-    watch_ui::apply_circle_button(music_play_btn_, t.accent, t.surface_press);
-    if (music_prev_btn_) lv_obj_set_style_text_color(lv_obj_get_child(music_prev_btn_, 0), watch_ui::lv_col(t.text), 0);
-    if (music_next_btn_) lv_obj_set_style_text_color(lv_obj_get_child(music_next_btn_, 0), watch_ui::lv_col(t.text), 0);
-    if (music_play_lbl_) lv_obj_set_style_text_color(music_play_lbl_, watch_ui::lv_col(t.accent_fg), 0);
+    lv_obj_set_style_bg_color(music_disc_, watch_ui::lv_col(kNotifNeBtnHi), 0);
+    lv_obj_set_style_text_color(music_disc_ico_, watch_ui::lv_col(0xFF7187), 0);
+    lv_obj_set_style_text_color(music_title_, lv_color_white(), 0);
+    lv_obj_set_style_text_color(music_sub_, watch_ui::lv_col(kNotifNeSub), 0);
+    lv_obj_set_style_text_color(music_lyric_, watch_ui::lv_col(kNotifNeSub), 0);
+    lv_obj_set_style_text_color(music_cur_lbl_, watch_ui::lv_col(kNotifNeSub), 0);
+    lv_obj_set_style_text_color(music_dur_lbl_, watch_ui::lv_col(kNotifNeSub), 0);
+    watch_ui::style_seek_slider(music_seek_, kNotifNeRed);
+    watch_ui::apply_circle_button(music_prev_btn_, kNotifNeBtnBg, kNotifNeBtnHi);
+    watch_ui::apply_circle_button(music_next_btn_, kNotifNeBtnBg, kNotifNeBtnHi);
+    watch_ui::apply_circle_button(music_play_btn_, kNotifNeRedHi, kNotifNeRed);
+    lv_obj_set_style_text_color(lv_obj_get_child(music_prev_btn_, 0), lv_color_white(), 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(music_next_btn_, 0), lv_color_white(), 0);
+    lv_obj_set_style_text_color(music_play_lbl_, lv_color_white(), 0);
 }
 
 void ScreenNotifications::destroy_ui()
 {
+    applied_theme_ = 0xFFFFFFFFu;
+    deferred_enter_refresh_ = false;
     age_labels_.clear();
     announcement_titles_.clear();
-    announcement_detail_ = nullptr;
-    music_eq_.destroy();
+    activity_rows_.clear();
+    close_announcement(false);
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
     }
     bg_emote_img_ = panel_ = top_pill_ = top_pill_lbl_ = bottom_grab_ = nullptr;
+    monitor_permission_ = monitor_permission_label_ = active_monitor_duration_ = nullptr;
     empty_wrap_ = empty_box_ = empty_dot_ = empty_txt_ = list_ = nullptr;
     music_card_ = music_header_ = music_disc_ = music_disc_ico_ = music_title_ = music_sub_ = nullptr;
+    music_lyric_ = nullptr;
     music_seek_ = music_cur_lbl_ = music_dur_lbl_ = nullptr;
-    music_prev_btn_ = music_play_btn_ = music_next_btn_ = music_play_lbl_ = dynamic_box_ = countdown_label_ = nullptr;
+    music_prev_btn_ = music_play_btn_ = music_next_btn_ = music_play_lbl_ = activity_box_ = dynamic_box_ = countdown_label_ = nullptr;
 }
 
-void ScreenNotifications::close_announcement()
+void ScreenNotifications::position_announcement(int progress)
 {
-    if (announcement_detail_) {
-        lv_obj_delete(announcement_detail_);
-        announcement_detail_ = nullptr;
+    announcement_progress_ = progress;
+    watch_ui::position_card_reveal(announcement_clip_, announcement_origin_, 20, progress, announcement_detail_);
+    lv_obj_set_style_bg_color(announcement_clip_, lv_color_mix(watch_ui::lv_col(watch_ui::theme().bg),
+                               announcement_color_, progress * 255 / 256), 0);
+}
+
+bool ScreenNotifications::close_notice_detail()
+{
+    if (!announcement_clip_) return false;
+    close_announcement(true);
+    return true;
+}
+
+void ScreenNotifications::close_announcement(bool animate)
+{
+    if (!announcement_clip_) return;
+    if (animate) {
+        if (announcement_closing_) return;
+        announcement_closing_ = true;
+        auto &display = Display::get_instance();
+        display.lock_input_for_ms(170);
+        if (watch_ui::animate_progress(announcement_clip_, this, announcement_progress_, 0, 160,
+                [](lv_anim_t *a, int32_t p) {
+                    static_cast<ScreenNotifications *>(lv_anim_get_user_data(a))->position_announcement(p);
+                }, [](lv_anim_t *a) {
+                    static_cast<ScreenNotifications *>(lv_anim_get_user_data(a))->close_announcement(false);
+                })) return;
+    }
+    lv_obj_delete(announcement_clip_);
+    announcement_clip_ = announcement_detail_ = nullptr;
+    announcement_closing_ = false;
+    if (is_active_) refresh_announcement_titles();
+}
+
+void ScreenNotifications::dispatch_music_command(const std::string &act)
+{
+    if (music_command_pending_) return;
+    music_command_pending_ = true;
+    ++music_status_request_;
+    music_status_deadline_us_ = 0;
+    if (!Display::get_instance().post_backend_task([this, act] {
+            media::MusicSession::get_instance().control(act);
+            if (!Display::get_instance().send_display_task([this] {
+                    music_command_pending_.store(false);
+                    if (is_active_.load(std::memory_order_acquire)) refresh_content();
+                })) {
+                music_command_pending_.store(false);
+            }
+        })) {
+        music_command_pending_ = false;
     }
 }
 
-void ScreenNotifications::show_announcement(uint32_t id)
+
+void ScreenNotifications::show_announcement(uint32_t id, lv_obj_t *card)
 {
     if (announcement_detail_) return;
     const auto notices = watch_alarm::AlarmManager::get_instance().list_notifications();
@@ -551,18 +790,33 @@ void ScreenNotifications::show_announcement(uint32_t id)
     if (it == notices.end()) return;
 
     const auto &t = watch_ui::theme();
-    announcement_detail_ = lv_obj_create(root_);
+    lv_obj_get_coords(card, &announcement_origin_);
+    lv_area_t viewport;
+    lv_obj_get_content_coords(list_, &viewport);
+    auto &origin = announcement_origin_;
+    origin.x1 = std::max(origin.x1, viewport.x1);
+    origin.y1 = std::max(origin.y1, viewport.y1);
+    origin.x2 = std::min(origin.x2, viewport.x2);
+    origin.y2 = std::min(origin.y2, viewport.y2);
+    if (origin.x2 < origin.x1 || origin.y2 < origin.y1) return;
+    announcement_color_ = lv_obj_get_style_bg_color(card, LV_PART_MAIN);
+    announcement_clip_ = lv_obj_create(root_);
+    lv_obj_remove_style_all(announcement_clip_);
+    lv_obj_set_style_bg_opa(announcement_clip_, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(announcement_clip_, LV_OBJ_FLAG_SCROLLABLE);
+    announcement_detail_ = lv_obj_create(announcement_clip_);
     auto *detail = announcement_detail_;
     lv_obj_remove_style_all(detail);
     lv_obj_set_size(detail, 360, 360);
-    watch_ui::apply_screen_bg(detail);
     lv_obj_add_flag(detail, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(detail, LV_OBJ_FLAG_SCROLLABLE);
 
-    auto *back = watch_ui::create_solid_pill(detail, "返回公告", t.surface_hi, t.text, 120, 38);
+    auto *back = watch_ui::create_solid_pill(detail, "返回通知", t.surface_hi, t.text, 120, 38);
     lv_obj_align(back, LV_ALIGN_TOP_MID, 0, 42);
     lv_obj_add_event_cb(back, [](lv_event_t *e) {
-        static_cast<ScreenNotifications *>(lv_event_get_user_data(e))->close_announcement();
+        if (Display::get_instance().is_click_allowed()) {
+            static_cast<ScreenNotifications *>(lv_event_get_user_data(e))->close_announcement(true);
+        }
     }, LV_EVENT_SHORT_CLICKED, this);
 
     auto *scroll = lv_obj_create(detail);
@@ -574,19 +828,14 @@ void ScreenNotifications::show_announcement(uint32_t id)
     lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(scroll, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_add_flag(scroll, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(scroll, [](lv_event_t *e) {
-        auto *indev = lv_indev_active();
-        if (indev && lv_indev_get_gesture_dir(indev) == LV_DIR_RIGHT) {
-            static_cast<ScreenNotifications *>(lv_event_get_user_data(e))->close_announcement();
-        }
-    }, LV_EVENT_GESTURE, this);
-
     auto *title = lv_label_create(scroll);
     lv_obj_set_width(title, 218);
     lv_obj_set_style_text_font(title, &font_ui_20, 0);
     lv_obj_set_style_text_color(title, watch_ui::lv_col(t.accent), 0);
     lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
-    lv_label_set_text(title, watch_ui::sanitize_text(it->title.substr(std::string_view("公告：").size()), &font_ui_20).c_str());
+    std::string_view title_text = it->title;
+    if (title_text.starts_with("公告：")) title_text.remove_prefix(std::string_view("公告：").size());
+    lv_label_set_text(title, watch_ui::sanitize_text(std::string(title_text), &font_ui_20).c_str());
 
     auto *body = lv_label_create(scroll);
     lv_obj_set_width(body, 218);
@@ -595,6 +844,12 @@ void ScreenNotifications::show_announcement(uint32_t id)
     lv_obj_set_style_text_line_space(body, 5, 0);
     lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
     lv_label_set_text(body, watch_ui::sanitize_text(it->body, &font_ui_20).c_str());
+    Display::get_instance().lock_input_for_ms(220);
+    position_announcement(0);
+    if (!watch_ui::animate_progress(announcement_clip_, this, 0, 256, 210,
+            [](lv_anim_t *a, int32_t p) {
+                static_cast<ScreenNotifications *>(lv_anim_get_user_data(a))->position_announcement(p);
+            }, nullptr)) position_announcement(256);
     refresh_announcement_titles();
 }
 
@@ -682,6 +937,17 @@ lv_obj_t *ScreenNotifications::create_swipe_notice(uint32_t id)
     auto *card = lv_obj_create(row);
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
+    if ((id & kMonitorNotice) == 0) {
+        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(card, [](lv_event_t *e) {
+            if (!Display::get_instance().is_click_allowed()) return;
+            auto *card = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+            auto *row = lv_obj_get_parent(card);
+            if (lv_obj_get_scroll_x(row) != 0) return;
+            const auto id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(row)));
+            static_cast<ScreenNotifications *>(lv_event_get_user_data(e))->show_announcement(id, card);
+        }, LV_EVENT_SHORT_CLICKED, this);
+    }
     const auto &t = watch_ui::theme();
     auto *remove = watch_ui::create_solid_pill(row, "删除", t.danger, 0xFFFFFF, kActionWidth, 42);
     lv_obj_add_flag(remove, LV_OBJ_FLAG_CLICKABLE);
@@ -701,9 +967,11 @@ void ScreenNotifications::dismiss_swipe_notice(lv_obj_t *row)
     if (row == music_card_) {
         const auto music = media::MusicSession::get_instance().snapshot(false);
         dismissed_music_key_ = music.track_id + "\n" + music.url + "\n" + music.title;
+        dismissed_music_epoch_ = music.session_epoch;
     } else {
         const auto id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(row)));
-        watch_alarm::AlarmManager::get_instance().dismiss_notification(id);
+        if (id & kMonitorNotice) monitor::dismiss(id & ~kMonitorNotice);
+        else watch_alarm::AlarmManager::get_instance().dismiss_notification(id);
     }
     notice_dismissing_ = row;
     lv_anim_t anim;
@@ -737,14 +1005,16 @@ void ScreenNotifications::dismiss_swipe_notice(lv_obj_t *row)
 
 void ScreenNotifications::refresh_content()
 {
-    if (!panel_) return;
-    if (announcement_detail_) return;
+    if (!panel_ || announcement_detail_ || list_interaction_active()) return;
     const auto &t = watch_ui::theme();
 
     /* 1. Music Live Control Card (persists 10 minutes after pause!) */
     const auto msnap = media::MusicSession::get_instance().snapshot(false);
     const auto music_key = msnap.track_id + "\n" + msnap.url + "\n" + msnap.title;
-    if (!msnap.visible_in_notifications || dismissed_music_key_ != music_key) dismissed_music_key_.clear();
+    if (!msnap.visible_in_notifications || dismissed_music_key_ != music_key ||
+            dismissed_music_epoch_ != msnap.session_epoch) {
+        dismissed_music_key_.clear();
+    }
     const bool show_music = (notice_dismissing_ && notice_dismissing_ == music_card_) || (dismissed_music_key_.empty() &&
         (msnap.visible_in_notifications ||
         (music_command_pending_ && music_card_ && !lv_obj_has_flag(music_card_, LV_OBJ_FLAG_HIDDEN))));
@@ -756,32 +1026,25 @@ void ScreenNotifications::refresh_content()
                 lv_label_set_text(music_title_, title.c_str());
             }
             const bool is_playing = (msnap.state == media::PlayStatus::Playing || msnap.state == media::PlayStatus::Buffering);
-            std::string sub = watch_ui::sanitize_text(msnap.artist, &font_ui_14);
-            if (sub.empty()) {
-                sub = (msnap.source == media::MusicSource::Bluetooth) ? "蓝牙音频"
-                    : ((msnap.source == media::MusicSource::Online) ? "在线音乐" : "本地音乐");
+            const char *sub = msnap.state == media::PlayStatus::Buffering ? "音乐 · 缓冲中" : "音乐";
+            if (music_sub_ && std::strcmp(lv_label_get_text(music_sub_), sub) != 0) {
+                lv_label_set_text(music_sub_, sub);
             }
-            if (!is_playing && msnap.state == media::PlayStatus::Paused) {
-                const int remain_min = std::max(1, static_cast<int>((600000LL - msnap.paused_age_ms + 59999LL) / 60000LL));
-                char pbuf[64];
-                std::snprintf(pbuf, sizeof(pbuf), " · 暂停(%d分)", remain_min);
-                sub += pbuf;
-            }
-            if (music_sub_ && std::strcmp(lv_label_get_text(music_sub_), sub.c_str()) != 0) {
-                lv_label_set_text(music_sub_, sub.c_str());
+            const auto &line = msnap.current_lyric.empty() ? msnap.artist : msnap.current_lyric;
+            lv_obj_set_flag(music_lyric_, LV_OBJ_FLAG_CLICKABLE,
+                            msnap.source == media::MusicSource::Netease && !msnap.current_lyric.empty());
+            if (std::strcmp(lv_label_get_text(music_lyric_), line.c_str()) != 0) {
+                lv_label_set_text(music_lyric_, line.c_str());
             }
             const char *play_icon = is_playing ? WI_PAUSE : WI_PLAY;
             if (music_play_lbl_ && std::strcmp(lv_label_get_text(music_play_lbl_), play_icon) != 0) {
                 lv_label_set_text(music_play_lbl_, play_icon);
             }
-            if (is_active_.load(std::memory_order_acquire)) {
-                music_eq_.set_playing(is_playing);
-            }
-
             /* Keep track duration & live elapsed progress synchronized for the seek bar */
             const std::string active_url = !msnap.play_url.empty() ? msnap.play_url : msnap.url;
-            const bool can_seek = msnap.source != media::MusicSource::Bluetooth && !active_url.empty();
+            const bool can_seek = active_url.starts_with("file://") && !msnap.buffering;
             lv_obj_set_flag(music_seek_, LV_OBJ_FLAG_CLICKABLE, can_seek);
+            lv_obj_set_style_bg_opa(music_seek_, can_seek ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_KNOB);
             if (!can_seek || active_url != drag_url_) seek_dragging_.store(false);
             if (active_url != duration_url_) {
                 duration_url_ = active_url;
@@ -816,7 +1079,9 @@ void ScreenNotifications::refresh_content()
                             /* Fallback 128 kbps estimate for HTTP streams */
                             est_dur = static_cast<uint32_t>((st.stream_bytes * 8ULL) / 128ULL);
                         }
-                        update_music_progress_ui(st.elapsed_ms, est_dur);
+                        if (!media::MusicSession::get_instance().snapshot(false).buffering) {
+                            update_music_progress_ui(st.elapsed_ms, est_dur);
+                        }
                     });
                     if (!queued) music_status_deadline_us_ = 0;
                 }
@@ -824,17 +1089,136 @@ void ScreenNotifications::refresh_content()
                 update_music_progress_ui(msnap.elapsed_ms, msnap.duration_ms);
             }
         } else {
-            music_eq_.stop();
             lv_obj_add_flag(music_card_, LV_OBJ_FLAG_HIDDEN);
         }
     }
 
-    /* 2. Upcoming Alarms (<= 30 min), Active Countdown Timer, and System/Web Alerts */
+    /* 2. Live Ongoing Activities (USB/LAN/Cloud transfer progress, music/OTA download, recording) */
     auto &am = watch_alarm::AlarmManager::get_instance();
+    const auto activities = am.list_activities();
+    if (activity_box_) {
+        const uint32_t cur_theme = static_cast<uint32_t>(watch_ui::current_theme_id());
+        bool keys_changed = (activities.size() != activity_rows_.size()) || (last_activity_theme_ != cur_theme);
+        if (!keys_changed) {
+            for (size_t i = 0; i < activities.size(); ++i) {
+                if (activities[i].key != activity_rows_[i].key) {
+                    keys_changed = true;
+                    break;
+                }
+            }
+        }
+        if (keys_changed) {
+            last_activity_theme_ = cur_theme;
+            activity_rows_.clear();
+            lv_obj_clean(activity_box_);
+            for (const auto &act : activities) {
+                lv_obj_t *card = lv_obj_create(activity_box_);
+                lv_obj_remove_style_all(card);
+                watch_ui::apply_theme_card(card, true, 18);
+                lv_obj_set_size(card, 224, LV_SIZE_CONTENT);
+                lv_obj_set_style_pad_hor(card, 14, 0);
+                lv_obj_set_style_pad_ver(card, 10, 0);
+                lv_obj_set_style_pad_row(card, 6, 0);
+                lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+                lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
+                if (act.key == "ota_dl") {
+                    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+                    lv_obj_add_event_cb(card, [](lv_event_t *event) {
+                        auto &display = Display::get_instance();
+                        display.reveal_from(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), [&display] {
+                            display.open_binding_or_update(false);
+                        });
+                    }, LV_EVENT_SHORT_CLICKED, nullptr);
+                }
+
+                lv_obj_t *hdr = lv_obj_create(card);
+                lv_obj_remove_style_all(hdr);
+                lv_obj_set_size(hdr, 196, 22);
+                lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+                lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+
+                lv_obj_t *tl = lv_label_create(hdr);
+                lv_obj_set_style_text_font(tl, &font_ui_14, 0);
+                lv_obj_set_style_text_color(tl, watch_ui::lv_col(t.accent), 0);
+                lv_label_set_text(tl, "");
+
+                lv_obj_t *pl = lv_label_create(hdr);
+                lv_obj_set_style_text_font(pl, &font_ui_14, 0);
+                lv_obj_set_style_text_color(pl, watch_ui::lv_col(t.text), 0);
+                lv_label_set_text(pl, "");
+
+                lv_obj_t *dl = lv_label_create(card);
+                lv_obj_set_width(dl, 196);
+                lv_obj_set_style_text_font(dl, &font_ui_14, 0);
+                lv_obj_set_style_text_color(dl, watch_ui::lv_col(t.text_sub), 0);
+                lv_label_set_long_mode(dl, LV_LABEL_LONG_DOT);
+                lv_label_set_text(dl, "");
+
+                lv_obj_t *bar = lv_bar_create(card);
+                lv_obj_set_size(bar, 196, 6);
+                lv_bar_set_range(bar, 0, 100);
+                lv_obj_set_style_bg_color(bar, watch_ui::lv_col(t.surface), LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+                lv_obj_set_style_radius(bar, 3, LV_PART_MAIN);
+                lv_obj_set_style_bg_color(bar, watch_ui::lv_col(t.accent), LV_PART_INDICATOR);
+                lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
+                lv_obj_set_style_radius(bar, 3, LV_PART_INDICATOR);
+
+                activity_rows_.push_back({act.key, card, tl, dl, pl, bar});
+            }
+        }
+        if (activities.empty()) {
+            lv_obj_add_flag(activity_box_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(activity_box_, LV_OBJ_FLAG_HIDDEN);
+            for (size_t i = 0; i < activities.size() && i < activity_rows_.size(); ++i) {
+                const auto &act = activities[i];
+                auto &row = activity_rows_[i];
+                const std::string t_txt = watch_ui::sanitize_text(act.title, &font_ui_14);
+                if (row.title && std::strcmp(lv_label_get_text(row.title), t_txt.c_str()) != 0) {
+                    lv_label_set_text(row.title, t_txt.c_str());
+                }
+                const std::string d_txt = watch_ui::sanitize_text(act.detail, &font_ui_14);
+                if (row.detail && std::strcmp(lv_label_get_text(row.detail), d_txt.c_str()) != 0) {
+                    lv_label_set_text(row.detail, d_txt.c_str());
+                }
+                char pbuf[32];
+                if (act.percent >= 0 && act.speed_kbps > 0) {
+                    std::snprintf(pbuf, sizeof(pbuf), "%d%% · %dKB/s", act.percent, act.speed_kbps);
+                } else if (act.percent >= 0) {
+                    std::snprintf(pbuf, sizeof(pbuf), "%d%%", act.percent);
+                } else if (act.speed_kbps > 0) {
+                    std::snprintf(pbuf, sizeof(pbuf), "%dKB/s", act.speed_kbps);
+                } else {
+                    std::snprintf(pbuf, sizeof(pbuf), "进行中");
+                }
+                if (row.pct_lbl && std::strcmp(lv_label_get_text(row.pct_lbl), pbuf) != 0) {
+                    lv_label_set_text(row.pct_lbl, pbuf);
+                }
+                if (row.bar) {
+                    if (act.percent >= 0) {
+                        lv_obj_remove_flag(row.bar, LV_OBJ_FLAG_HIDDEN);
+                        if (lv_bar_get_value(row.bar) != act.percent) {
+                            lv_bar_set_value(row.bar, act.percent, LV_ANIM_OFF);
+                        }
+                    } else {
+                        lv_obj_add_flag(row.bar, LV_OBJ_FLAG_HIDDEN);
+                    }
+                }
+            }
+        }
+    }
+
+    /* 3. Upcoming Alarms (<= 30 min), Active Countdown/Pomodoro, Undone Memos, and System Alerts */
     const auto upcoming = am.upcoming_alarms(watch_alarm::kUpcomingWindowMin);
     const auto alerts = am.list_notifications();
     const auto timer_st = Display::get_instance().timer_snapshot();
-    const bool show_timer = timer_st.is_countdown && timer_st.running && timer_st.remaining_ms > 0;
+    const bool show_timer = (timer_st.is_countdown || timer_st.is_pomodoro) && timer_st.running && timer_st.remaining_ms > 0;
+    auto &memo_mgr = watch_memo::MemoManager::get_instance();
+    const size_t memo_undone = memo_mgr.undone_count();
+    const auto latest_memo = memo_undone > 0 ? memo_mgr.latest_undone() : std::nullopt;
 
     uint32_t h = 2166136261u;
     h = fnv_mix(h, static_cast<uint32_t>(watch_ui::current_theme_id()));
@@ -844,27 +1228,49 @@ void ScreenNotifications::refresh_content()
         h = fnv_mix(h, static_cast<uint32_t>(u.minutes_until));
         h = fnv_mix(h, u.is_snooze ? 1u : 0u);
     }
-    h = fnv_mix(h, show_timer ? 1u : 0u);
+    h = fnv_mix(h, show_timer ? (timer_st.is_pomodoro ? (timer_st.is_break ? 3u : 2u) : 1u) : 0u);
+    h = fnv_mix(h, memo_undone > 0 ? memo_mgr.revision() : 0u);
     h = fnv_mix(h, static_cast<uint32_t>(alerts.size()));
     for (const auto &a : alerts) {
         h = fnv_mix(h, a.id);
     }
 
-    const auto cloud = watch_cloud::CloudClient::get_instance().snapshot();
+    const auto &client = watch_cloud::CloudClient::get_instance();
+    const auto cloud = client.snapshot();
+    const bool wifi_no_internet = !web::WebConsole::current_ip().empty() &&
+                                  (cloud.internet_offline || cloud.internet_checking);
     const bool xiaozhi_pending = cloud.xiaozhi_state.starts_with("pending");
-    const bool viewing = watch_cloud::CloudClient::get_instance().viewing();
+    const bool monitor_allowed = client.monitoring_allowed();
+    const auto monitor_records = monitor::list();
+    if (monitor_permission_ && lv_obj_has_flag(monitor_permission_, LV_OBJ_FLAG_HIDDEN) == monitor_allowed) {
+        lv_obj_set_flag(monitor_permission_, LV_OBJ_FLAG_HIDDEN, !monitor_allowed);
+        const int list_top = monitor_allowed ? kListTopWithPermission : kListTop;
+        lv_obj_set_height(list_, kListBottom - list_top);
+        lv_obj_align(list_, LV_ALIGN_TOP_MID, 0, list_top);
+    }
+    h = fnv_mix(h, wifi_no_internet ? 1u : 0u);
+    h = fnv_mix(h, cloud.internet_checking ? 1u : 0u);
     h = fnv_mix(h, xiaozhi_pending ? 1u : 0u);
     h = fnv_mix(h, cloud.ota_notice ? 1u : 0u);
     for (unsigned char c : cloud.ota_requested_version) h = fnv_mix(h, c);
     for (unsigned char c : cloud.xiaozhi_code) h = fnv_mix(h, c);
     if (cloud.ota_notice) for (unsigned char c : cloud.latest_version) h = fnv_mix(h, c);
-    h = fnv_mix(h, viewing ? (watch_intercom::monitor_talking() ? 3u : watch_intercom::monitor_mic_on() ? 2u : 1u) : 0u);
-    const bool has_any = viewing || xiaozhi_pending || cloud.ota_notice || !cloud.ota_requested_version.empty() || show_music ||
-        !upcoming.empty() || show_timer || !alerts.empty() || notice_dismissing_;
+    for (const auto &record : monitor_records) {
+        h = fnv_mix(h, record.id);
+        h = fnv_mix(h, static_cast<uint32_t>(record.state));
+    }
+    if (active_monitor_duration_ && !monitor_records.empty() && monitor_records.front().state == monitor::State::Active) {
+        monitor_duration(active_monitor_duration_, monitor_records.front());
+    }
+    const bool has_any = wifi_no_internet || !activities.empty() || !monitor_records.empty() || xiaozhi_pending ||
+        cloud.ota_notice || !cloud.ota_requested_version.empty() || show_music ||
+        !upcoming.empty() || show_timer || latest_memo.has_value() || !alerts.empty() || notice_dismissing_;
     if (top_pill_lbl_) {
         char hbuf[32];
-        if (!alerts.empty()) {
-            std::snprintf(hbuf, sizeof(hbuf), "云端提醒 · %u", static_cast<unsigned>(alerts.size()));
+        if (!activities.empty()) {
+            std::snprintf(hbuf, sizeof(hbuf), "进行中 · %u", static_cast<unsigned>(activities.size()));
+        } else if (!alerts.empty()) {
+            std::snprintf(hbuf, sizeof(hbuf), "通知 · %u", static_cast<unsigned>(alerts.size()));
         } else {
             std::snprintf(hbuf, sizeof(hbuf), "通知中心");
         }
@@ -887,12 +1293,102 @@ void ScreenNotifications::refresh_content()
         countdown_label_ = nullptr;
         age_labels_.clear();
         announcement_titles_.clear();
+        active_monitor_duration_ = nullptr;
         lv_obj_clean(dynamic_box_);
+        for (const auto &record : monitor_records) {
+            const bool active = record.state == monitor::State::Active;
+            auto *card = active ? lv_obj_create(dynamic_box_) : create_swipe_notice(kMonitorNotice | record.id);
+            watch_ui::apply_theme_card(card, active, 18);
+            lv_obj_set_size(card, 224, LV_SIZE_CONTENT);
+            lv_obj_set_style_pad_all(card, 13, 0);
+            lv_obj_set_style_pad_row(card, 5, 0);
+            lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+            lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+            const auto label = [&](const char *text, const lv_font_t *font, uint32_t color) {
+                auto *item = lv_label_create(card);
+                lv_obj_set_width(item, LV_PCT(100));
+                lv_label_set_text(item, text);
+                lv_obj_set_style_text_font(item, font, 0);
+                lv_obj_set_style_text_color(item, watch_ui::lv_col(color), 0);
+                return item;
+            };
+            label(monitor_title(record.state), &font_ui_20, active ? t.accent : t.text);
+            label(("开始 " + monitor_time(record.started_at)).c_str(), &font_ui_14, t.text_sub);
+            if (!active && record.ended_at) {
+                label(("结束 " + monitor_time(record.ended_at)).c_str(), &font_ui_14, t.text_sub);
+            }
+            auto *duration = label("", &font_ui_14, t.text_sub);
+            monitor_duration(duration, record);
+            if (active) {
+                active_monitor_duration_ = duration;
+                auto *stop = watch_ui::create_solid_pill(card, "暂停监控", t.surface_hi, t.text, 112, 38);
+                lv_obj_add_event_cb(stop, [](lv_event_t *) {
+                    watch_cloud::CloudClient::get_instance().end_viewing("paused");
+                }, LV_EVENT_SHORT_CLICKED, nullptr);
+            }
+        }
+        if (wifi_no_internet) {
+            lv_obj_t *card = lv_obj_create(dynamic_box_);
+            lv_obj_remove_style_all(card);
+            watch_ui::apply_theme_card(card, true, 20);
+            lv_obj_set_size(card, 224, LV_SIZE_CONTENT);
+            lv_obj_set_style_pad_hor(card, 14, 0);
+            lv_obj_set_style_pad_ver(card, 11, 0);
+            lv_obj_set_style_pad_row(card, 6, 0);
+            lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+            lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
+            lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *tl = lv_label_create(card);
+            lv_obj_set_style_text_font(tl, &font_ui_14, 0);
+            lv_obj_set_style_text_color(tl, watch_ui::lv_col(t.warn), 0);
+            lv_label_set_text(tl, cloud.internet_checking ? "正在检查网络" : "外网探测超时");
+
+            lv_obj_t *bl = lv_label_create(card);
+            lv_obj_set_style_text_font(bl, &font_ui_14, 0);
+            lv_obj_set_style_text_color(bl, watch_ui::lv_col(t.text_sub), 0);
+            lv_obj_set_width(bl, 196);
+            lv_label_set_long_mode(bl, LV_LABEL_LONG_WRAP);
+            lv_label_set_text(bl, "Wi-Fi 已连接，暂未确认外网");
+
+            lv_obj_t *act = lv_obj_create(card);
+            lv_obj_remove_style_all(act);
+            lv_obj_set_size(act, 196, 32);
+            lv_obj_set_style_pad_top(act, 2, 0);
+            lv_obj_set_flex_flow(act, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(act, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_remove_flag(act, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *retry_btn = watch_ui::create_solid_pill(act, cloud.internet_checking ? "" : "重新检测", t.warn, 0x111114, 94, 32);
+            lv_obj_add_flag(retry_btn, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_ext_click_area(retry_btn, 4);
+            if (cloud.internet_checking) {
+                lv_obj_remove_flag(retry_btn, LV_OBJ_FLAG_CLICKABLE);
+                auto *spinner = lv_spinner_create(retry_btn);
+                lv_obj_set_size(spinner, 20, 20);
+                lv_obj_center(spinner);
+            } else {
+                lv_obj_add_event_cb(retry_btn, [](lv_event_t *) {
+                    if (!Display::get_instance().is_click_allowed()) return;
+                    watch_cloud::CloudClient::get_instance().probe_internet_now();
+                }, LV_EVENT_SHORT_CLICKED, nullptr);
+            }
+
+            lv_obj_t *wifi_btn = watch_ui::create_solid_pill(act, "网络设置", t.surface_hi, t.text, 94, 32);
+            lv_obj_add_flag(wifi_btn, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_ext_click_area(wifi_btn, 4);
+            lv_obj_add_event_cb(wifi_btn, [](lv_event_t *event) {
+                Display::get_instance().reveal_action(event, DisplayAction::OpenWifiList);
+            }, LV_EVENT_SHORT_CLICKED, nullptr);
+        }
         if (!cloud.ota_requested_version.empty()) {
             const auto message = "确认下载 v" + cloud.ota_requested_version;
             auto *open = watch_ui::create_solid_pill(dynamic_box_, message.c_str(), t.accent, t.accent_fg, 224, 48);
-            lv_obj_add_event_cb(open, [](lv_event_t *) {
-                watch_cloud::CloudClient::get_instance().show_requested_ota();
+            lv_obj_add_event_cb(open, [](lv_event_t *event) {
+                Display::get_instance().reveal_from(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), [] {
+                    watch_cloud::CloudClient::get_instance().show_requested_ota();
+                });
             }, LV_EVENT_SHORT_CLICKED, nullptr);
         }
         if (xiaozhi_pending) {
@@ -900,16 +1396,20 @@ void ScreenNotifications::refresh_content()
             const auto message = cloud.xiaozhi_code.empty() ? std::string("小智待绑定") :
                 "小智绑定码 " + cloud.xiaozhi_code;
             auto *open = watch_ui::create_solid_pill(dynamic_box_, message.c_str(), theme.surface_hi, theme.text, 210, 48);
-            lv_obj_add_event_cb(open, [](lv_event_t *) {
-                Display::get_instance().open_binding_or_update(true);
+            lv_obj_add_event_cb(open, [](lv_event_t *event) {
+                Display::get_instance().reveal_from(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), [] {
+                    Display::get_instance().open_binding_or_update(true);
+                });
             }, LV_EVENT_SHORT_CLICKED, nullptr);
         }
         if (cloud.ota_notice) {
             const auto &theme = watch_ui::theme();
             const auto message = "更新 v" + cloud.latest_version;
             auto *open = watch_ui::create_solid_pill(dynamic_box_, message.c_str(), theme.accent, theme.accent_fg, 210, 48);
-            lv_obj_add_event_cb(open, [](lv_event_t *) {
-                Display::get_instance().open_binding_or_update(false);
+            lv_obj_add_event_cb(open, [](lv_event_t *event) {
+                Display::get_instance().reveal_from(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), [] {
+                    Display::get_instance().open_binding_or_update(false);
+                });
             }, LV_EVENT_SHORT_CLICKED, nullptr);
             auto *ignore = watch_ui::create_solid_pill(dynamic_box_, "忽略此版本", theme.surface_hi, theme.text, 210, 48);
             lv_obj_add_event_cb(ignore, [](lv_event_t *event) {
@@ -917,16 +1417,6 @@ void ScreenNotifications::refresh_content()
                 static_cast<ScreenNotifications *>(lv_event_get_user_data(event))->refresh_content();
             }, LV_EVENT_SHORT_CLICKED, this);
         }
-        if (viewing) {
-            const auto &theme = watch_ui::theme();
-            auto *open = watch_ui::create_solid_pill(dynamic_box_, watch_intercom::monitor_talking() ?
-                "远程查看中 · 对讲" : watch_intercom::monitor_mic_on() ? "远程查看中 · 收音" : "远程查看中",
-                theme.accent, theme.accent_fg, 210, 46);
-            lv_obj_add_event_cb(open, [](lv_event_t *) { watch_intercom::show_monitor_page(); }, LV_EVENT_SHORT_CLICKED, nullptr);
-            auto *stop = watch_ui::create_solid_pill(dynamic_box_, "结束查看", theme.surface_hi, theme.text, 210, 44);
-            lv_obj_add_event_cb(stop, [](lv_event_t *) { watch_intercom::show_monitor_page(true); }, LV_EVENT_SHORT_CLICKED, nullptr);
-        }
-
         /* 1. Pushed Cloud Alerts FIRST — newest alert renders as a flagship spotlight card! */
         for (size_t idx = 0; idx < alerts.size(); ++idx) {
             const auto &n = alerts[idx];
@@ -942,14 +1432,6 @@ void ScreenNotifications::refresh_content()
                 lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
                 lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
                 lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
-                lv_obj_add_event_cb(card, [](lv_event_t *e) {
-                    if (!Display::get_instance().is_click_allowed()) return;
-                    auto *card = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
-                    auto *row = lv_obj_get_parent(card);
-                    if (lv_obj_get_scroll_x(row) > 0) return;
-                    const auto id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(row)));
-                    static_cast<ScreenNotifications *>(lv_event_get_user_data(e))->show_announcement(id);
-                }, LV_EVENT_SHORT_CLICKED, this);
 
                 auto *title = lv_label_create(card);
                 lv_obj_set_width(title, 196);
@@ -1081,7 +1563,7 @@ void ScreenNotifications::refresh_content()
                 lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
                 lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
-                lv_obj_t *bar = watch_ui::create_accent_stripe(card, 38, t.accent, 8);
+                lv_obj_t *bar = watch_ui::create_accent_stripe(card, 38, t.accent, -10);
                 lv_obj_add_flag(bar, LV_OBJ_FLAG_IGNORE_LAYOUT);
 
                 lv_obj_t *hdr = lv_obj_create(card);
@@ -1150,10 +1632,8 @@ void ScreenNotifications::refresh_content()
             lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
             lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_add_event_cb(card, [](lv_event_t *) {
-                if (Display::get_instance().is_click_allowed()) {
-                    Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenAlarm));
-                }
+            lv_obj_add_event_cb(card, [](lv_event_t *event) {
+                Display::get_instance().reveal_action(event, DisplayAction::OpenAlarm);
             }, LV_EVENT_CLICKED, nullptr);
 
             watch_ui::create_accent_stripe(card, 38, t.warn, 10);
@@ -1186,18 +1666,50 @@ void ScreenNotifications::refresh_content()
             lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
             lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_add_event_cb(card, [](lv_event_t *) {
-                if (Display::get_instance().is_click_allowed()) {
-                    Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenTimer));
-                }
+            lv_obj_add_event_cb(card, [](lv_event_t *event) {
+                Display::get_instance().reveal_action(event, DisplayAction::OpenTimer);
             }, LV_EVENT_CLICKED, nullptr);
 
-            watch_ui::create_accent_stripe(card, 32, t.success, 10);
+            const uint32_t stripe_col = (timer_st.is_pomodoro && !timer_st.is_break) ? 0xFF6B4A : t.success;
+            watch_ui::create_accent_stripe(card, 32, stripe_col, 10);
 
             countdown_label_ = lv_label_create(card);
             lv_obj_set_style_text_font(countdown_label_, &font_ui_20, 0);
             lv_obj_set_style_text_color(countdown_label_, watch_ui::lv_col(t.text), 0);
             lv_obj_align(countdown_label_, LV_ALIGN_LEFT_MID, 24, 0);
+        }
+
+        if (latest_memo.has_value()) {
+            lv_obj_t *card = lv_obj_create(dynamic_box_);
+            lv_obj_remove_style_all(card);
+            watch_ui::apply_theme_card(card, false, 18);
+            watch_ui::apply_theme_press(card);
+            lv_obj_set_size(card, 224, 64);
+            lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN);
+            lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_event_cb(card, [](lv_event_t *event) {
+                Display::get_instance().reveal_action(event, DisplayAction::OpenMemo);
+            }, LV_EVENT_CLICKED, nullptr);
+
+            watch_ui::create_accent_stripe(card, 36, t.warn, 10);
+
+            char mbuf[32];
+            std::snprintf(mbuf, sizeof(mbuf), "待办便签 · %u条", static_cast<unsigned>(memo_undone));
+            lv_obj_t *tl = lv_label_create(card);
+            lv_obj_set_style_text_font(tl, &font_ui_14, 0);
+            lv_obj_set_style_text_color(tl, watch_ui::lv_col(t.warn), 0);
+            lv_label_set_text(tl, mbuf);
+            lv_obj_set_pos(tl, 22, 10);
+
+            const std::string clean_txt = watch_ui::sanitize_text(latest_memo->text, &font_ui_14);
+            lv_obj_t *bl = lv_label_create(card);
+            lv_obj_set_style_text_font(bl, &font_ui_14, 0);
+            lv_obj_set_style_text_color(bl, watch_ui::lv_col(t.text), 0);
+            lv_obj_set_width(bl, 190);
+            lv_label_set_long_mode(bl, LV_LABEL_LONG_DOT);
+            lv_label_set_text(bl, clean_txt.c_str());
+            lv_obj_set_pos(bl, 22, 34);
         }
 
         if (alerts.size() >= 2) {
@@ -1218,7 +1730,9 @@ void ScreenNotifications::refresh_content()
     if (countdown_label_) {
         const uint64_t secs = (timer_st.remaining_ms + 999ULL) / 1000ULL;
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "倒计时 %02llu:%02llu",
+        const char *tag = timer_st.is_pomodoro ? (timer_st.is_break ? "番茄休息" : "番茄专注") : "倒计时";
+        std::snprintf(buf, sizeof(buf), "%s %02llu:%02llu",
+                      tag,
                       static_cast<unsigned long long>(secs / 60ULL),
                       static_cast<unsigned long long>(secs % 60ULL));
         if (std::strcmp(lv_label_get_text(countdown_label_), buf) != 0) {
@@ -1234,11 +1748,14 @@ bool ScreenNotifications::on_enter(const std::string &from_state, const std::str
         init_screen_ = lv_screen_active();
         build_ui();
     }
-    apply_theme_styles();
+    if (applied_theme_ != static_cast<uint32_t>(watch_ui::current_theme_id())) {
+        apply_theme_styles();
+    }
 
     auto &display = Display::get_instance();
     const bool follow = display.is_follow_drag();
     const bool from_emote = from_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote);
+    if (from_emote && list_) lv_obj_scroll_to_y(list_, 0, LV_ANIM_OFF);
     const int offset = follow ? display.follow_offset() : (from_emote ? -30 : 0);
     if (panel_) {
         lv_anim_delete(panel_, nullptr);
@@ -1246,9 +1763,20 @@ bool ScreenNotifications::on_enter(const std::string &from_state, const std::str
         watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Vertical, offset);
     }
     lv_screen_load(root_);
-    last_dynamic_hash_ = 0;
-    watch_cloud::CloudClient::get_instance().refresh_xiaozhi_binding();
-    refresh_content();
+    if (follow) {
+        deferred_enter_refresh_ = true;
+        refresh_content();
+    } else {
+        deferred_enter_refresh_ = false;
+        for (const auto &item : age_labels_) {
+            char age[32];
+            fmt_rel_age(age, sizeof(age), item.created_us);
+            const auto text = item.prefix + age;
+            if (text != lv_label_get_text(item.label)) lv_label_set_text(item.label, text.c_str());
+        }
+        watch_cloud::CloudClient::get_instance().refresh_xiaozhi_binding();
+        refresh_content();
+    }
 
     if (!display.set_active_source_role(Display::DrawSource::Lvgl, [this, follow, from_emote]() {
             if (!is_active_.load(std::memory_order_acquire)) return;
@@ -1268,11 +1796,17 @@ bool ScreenNotifications::on_enter(const std::string &from_state, const std::str
     if (!refresh_timer_) {
         refresh_timer_ = lv_timer_create([](lv_timer_t *t) {
             auto *self = static_cast<ScreenNotifications *>(lv_timer_get_user_data(t));
-            if (self && self->is_active_.load(std::memory_order_acquire)) {
+            if (self && self->is_active_.load(std::memory_order_acquire) &&
+                !Display::get_instance().is_follow_drag()) {
                 self->refresh_content();
                 self->refresh_announcement_titles();
             }
         }, 1000, this);
+    }
+    if (follow && refresh_timer_) {
+        lv_timer_pause(refresh_timer_);
+    } else if (refresh_timer_) {
+        lv_timer_resume(refresh_timer_);
     }
     return true;
 }
@@ -1280,8 +1814,13 @@ bool ScreenNotifications::on_enter(const std::string &from_state, const std::str
 bool ScreenNotifications::on_exit(const std::string &to_state, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
-    close_announcement();
-    music_eq_.stop();
+    deferred_enter_refresh_ = false;
+    if (short_drag_target_) {
+        lv_anim_delete(short_drag_target_, nullptr);
+        lv_obj_set_style_translate_y(short_drag_target_, 0, 0);
+        short_drag_target_ = nullptr;
+    }
+    close_announcement(false);
     if (notice_dismissing_) {
         lv_anim_delete(notice_dismissing_, nullptr);
         if (notice_dismissing_ == music_card_) {

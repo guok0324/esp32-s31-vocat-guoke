@@ -20,6 +20,7 @@
 #include "esp_timer.h"
 #include "modules/alarm/alarm_manager.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
+#include "modules/display/ui/ui_transition.hpp"
 #include "private/utils.hpp"
 #include "brookesia/lib_utils.hpp"
 #include "brookesia/service_helper.hpp"
@@ -39,16 +40,26 @@
 #include "screens/wifi_setup.hpp"
 #include "screens/emote.hpp"
 #include "screens/apps_extra.hpp"
+#include "screens/memo_woodfish.hpp"
+#include "screens/netease.hpp"
 #include "screens/files.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/media/music_session.hpp"
 #include "modules/cloud/intercom.hpp"
 #include "modules/wifi_provisioning.hpp"
 #include "esp_heap_caps.h"
+#ifdef VOCAT_BOOT_UNPACKED_BYTES
+#include "miniz.h"
+#endif
 
 extern lv_font_t font_ui_14;
 extern lv_font_t font_ui_20;
 extern lv_font_t font_ui_28;
+
+namespace {
+constexpr int kFollowNeteaseBack = 9;
+constexpr int kFollowNotificationContent = 10;
+}
 
 static void memchk(const char *stage)
 {
@@ -78,6 +89,7 @@ struct Display::BootFrames {
     static constexpr unsigned TimelineFrames = SharedFrames + TailFrames;
     static constexpr std::array<const char *, 3> Faces{"neutral", "idle", "sleepy"};
     expression::PackedAnimation clip;
+    uint8_t *asset_copy = nullptr;
     uint16_t *pixels = nullptr;
     lv_image_dsc_t descriptor{};
     lv_obj_t *image = nullptr;
@@ -91,7 +103,9 @@ struct Display::BootFrames {
     ~BootFrames()
     {
         if (timer) lv_timer_delete(timer);
+        clip.release_workspace();
         heap_caps_free(pixels);
+        heap_caps_free(asset_copy);
     }
 };
 
@@ -160,6 +174,13 @@ bool Display::start(const Config &config)
         "Failed to configure storage task group"
     );
 
+    // Page constructors hold the LVGL lock while building widgets and querying services,
+    // and loading the ~2 MB anim_icon partition reads Flash synchronously (stalling XIP cache).
+    // Let the opening animation finish drawing cleanly before running either.
+    if (boot_frames_ && xSemaphoreTake(opening_frames_done(), pdMS_TO_TICKS(3200)) != pdTRUE) {
+        ESP_LOGW("Display", "Opening animation timed out before UI setup");
+    }
+
     expression_assets_ready_ = start_expression_emote_assets();
     const bool components_ok = config.factory_components_present;
     factory_warning_pending_.store(!expression_assets_ready_ || !components_ok);
@@ -170,11 +191,6 @@ bool Display::start(const Config &config)
             "系统组件不完整", "请从 vocat.yqreal.top 下载完整出厂包后重新刷机", "系统");
     }
     memchk("emote assets done");
-    // Page constructors hold the LVGL lock while building widgets and querying services.
-    // Let the opening finish drawing before taking that lock for the full UI setup.
-    if (boot_frames_ && xSemaphoreTake(opening_frames_done(), pdMS_TO_TICKS(3200)) != pdTRUE) {
-        ESP_LOGW("Display", "Opening animation timed out before UI setup");
-    }
     /* Configure Display::TASK_GROUP_NAME (with esp_lv_adapter_lock) BEFORE touching LVGL objects */
     BROOKESIA_CHECK_FALSE_RETURN(start_ui_state_machine(), false, "Failed to start UI state machine");
 
@@ -554,7 +570,38 @@ bool Display::start_canvas_boot_splash()
 {
 #if VOCAT_CANVAS_ANIMATIONS
     auto frames = std::unique_ptr<BootFrames>(new (std::nothrow) BootFrames);
-    if (!frames || !frames->clip.set_source({vocat_boot_start, vocat_boot_end}) ||
+    if (!frames) return false;
+#ifdef VOCAT_BOOT_UNPACKED_BYTES
+    constexpr size_t boot_asset_bytes = VOCAT_BOOT_UNPACKED_BYTES;
+    frames->asset_copy = static_cast<uint8_t *>(heap_caps_malloc(boot_asset_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto *inflate = static_cast<tinfl_decompressor *>(heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_SPIRAM));
+    if (!frames->asset_copy || !inflate) {
+        heap_caps_free(inflate);
+        return false;
+    }
+    tinfl_init(inflate);
+    size_t input = vocat_boot_end - vocat_boot_start, output = boot_asset_bytes;
+    const auto status = tinfl_decompress(inflate, vocat_boot_start, &input, frames->asset_copy, frames->asset_copy, &output,
+                                         TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    heap_caps_free(inflate);
+    if (status != TINFL_STATUS_DONE || output != boot_asset_bytes) {
+        ESP_LOGW("Display", "Opening animation could not be unpacked");
+        return false;
+    }
+    const std::span<const uint8_t> boot_src{frames->asset_copy, boot_asset_bytes};
+#else
+    const size_t boot_asset_bytes = static_cast<size_t>(vocat_boot_end - vocat_boot_start);
+    std::span<const uint8_t> boot_src{vocat_boot_start, vocat_boot_end};
+    if (boot_asset_bytes > 0) {
+        // Stage opening asset into temporary PSRAM so boot NVS/Flash/mmap activity never stalls Flash XIP reads.
+        frames->asset_copy = static_cast<uint8_t *>(heap_caps_malloc(boot_asset_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (frames->asset_copy != nullptr) {
+            std::memcpy(frames->asset_copy, vocat_boot_start, boot_asset_bytes);
+            boot_src = {frames->asset_copy, boot_asset_bytes};
+        }
+    }
+#endif
+    if (!frames->clip.set_source(boot_src) ||
             frames->clip.width() != 360 || frames->clip.height() != 360 ||
             frames->clip.frame_count() != BootFrames::SharedFrames + BootFrames::Faces.size() * BootFrames::TailFrames) {
         ESP_LOGW("Display", "Opening animation asset unavailable or invalid");
@@ -573,7 +620,7 @@ bool Display::start_canvas_boot_splash()
     lv_obj_set_size(boot_overlay_, 360, 360);
     lv_obj_set_pos(boot_overlay_, 0, 0);
     lv_obj_set_style_bg_color(boot_overlay_, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(boot_overlay_, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(boot_overlay_, LV_OPA_TRANSP, 0);
     lv_obj_add_flag(boot_overlay_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(boot_overlay_, LV_OBJ_FLAG_SCROLLABLE);
     frames->descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -588,7 +635,7 @@ bool Display::start_canvas_boot_splash()
     lv_obj_center(frames->image);
     frames->timer = lv_timer_create([](lv_timer_t *timer) {
         static_cast<Display *>(lv_timer_get_user_data(timer))->update_canvas_boot_splash();
-    }, 25, this);
+    }, 10, this);
     if (!frames->timer) {
         lv_obj_delete(boot_overlay_);
         boot_overlay_ = nullptr;
@@ -819,18 +866,20 @@ bool Display::start_lvgl_display_source()
     gui::lvgl::DisplaySourceConfig config{};
     config.output_name = "";
     config.task_core_id = CONFIG_BROOKESIA_HAL_ADAPTOR_DISPLAY_LCD_PANEL_INIT_THREAD_CORE_ID;
-    config.task_priority = 8;
+    config.task_priority = 10;
     config.tick_period_ms = 1;
     config.task_min_delay_ms = 1;
     config.task_max_delay_ms = 5;
     config.task_stack_size = 8192;
+    /* Keep the 8 KiB LVGL main task stack in internal SRAM (~100 KiB free SRAM):
+       guarantees 100% Flash/NVS cache safety for any UI callback and lowest stack latency. */
     config.stack_in_psram = false;
-    /* Double-buffered 180-line PSRAM EDMA strips (2 * 360 * 180 * 2 = 259.2 KB PSRAM, 64B aligned):
-       paired with spi_display.max_transfer_sz=129600 so a full 360x360 refresh takes exactly
-       2 zero-copy single-transaction DMA transfers instead of 24 chunked 14.4 KB transfers. */
+    /* Double-buffered 120-line PSRAM EDMA strips (2 * 360 * 120 * 2 = 172.8 KB PSRAM, 64B aligned):
+       3 balanced strips/frame halve LVGL widget-tree passes and QSPI DMA setup overhead vs 60-line
+       strips while keeping full CPU/DMA pipeline overlap (verified by real-board strip benchmarks). */
     config.require_double_buffer = true;
     config.use_psram = true;
-    config.buffer_height = 180;
+    config.buffer_height = 120;
     config.on_spi_flush = [](bool completed) {
         auto &self = Display::get_instance();
         const auto touch_us = self.pending_touch_frame_us_.exchange(0, std::memory_order_relaxed);
@@ -944,6 +993,10 @@ void Display::install_perf_probe()
         p->frame_strips++;
         if (const auto *area = static_cast<const lv_area_t *>(lv_event_get_param(e))) {
             p->pixels += static_cast<uint32_t>(lv_area_get_size(area));
+            auto &self = Display::get_instance();
+            if (self.screen_launcher_ && !watch_intercom::foreground_call() && !watch_intercom::monitor_page_visible()) {
+                self.screen_launcher_->cache_app_frame(static_cast<lv_display_t *>(lv_event_get_target(e)), *area);
+            }
         }
     }, LV_EVENT_FLUSH_START, &s_perf);
 
@@ -1065,6 +1118,11 @@ void Display::install_indev_input_guard()
                 pointer_indev_ = indev;
                 orig_indev_read_cb_ = cur_cb;
                 lv_indev_set_read_cb(indev, wrapped_indev_read_cb);
+                lv_indev_add_event_cb(indev, [](lv_event_t *event) {
+                    if (Display::get_instance().is_click_allowed()) {
+                        watch_ui::animate_tap(static_cast<lv_obj_t *>(lv_event_get_param(event)));
+                    }
+                }, LV_EVENT_SHORT_CLICKED, nullptr);
                 /* Responsive scroll threshold + smooth watch inertia + 125Hz touch sampling. */
                 lv_indev_set_scroll_limit(indev, 8);
                 lv_indev_set_scroll_throw(indev, 10);
@@ -1271,11 +1329,21 @@ bool Display::start_expression_emote_assets()
 
     {
         EmoteHelper::Config config{
-            .task_priority = 6,
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && CONFIG_SPIRAM
+            .buf_pixels = static_cast<size_t>(display_width_ * 90),
+            .fps = 30,
+#endif
+            .task_priority = 8,
             .task_stack = 6 * 1024,
             .task_affinity = CONFIG_BROOKESIA_HAL_ADAPTOR_DISPLAY_LCD_PANEL_INIT_THREAD_CORE_ID,
-            .task_stack_in_ext = false,
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && CONFIG_SPIRAM
+            // The renderer uses RAM assets. Preserve internal heap for Bluetooth and audio.
+            .task_stack_in_ext = true,
+#endif
             .flag_buff_dma = true,
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && CONFIG_SPIRAM
+            .flag_buff_spiram = true,
+#endif
         };
         auto result = EmoteHelper::call_function_sync(
                           EmoteHelper::FunctionId::SetConfig, BROOKESIA_DESCRIBE_TO_JSON(config).as_object()
@@ -1412,6 +1480,14 @@ void Display::handle_gesture(const GestureInfo &info)
         return;
     }
     if (watch_intercom::foreground_call() || watch_intercom::monitor_page_visible()) {
+        if (follow_mode_.load() == kFollowNeteaseBack) {
+            follow_active_.store(false);
+            follow_mode_.store(0);
+            follow_offset_.store(0);
+            follow_settling_ = false;
+            pending_touch_frame_us_ = 0;
+            screen_netease_->settle_back_drag(false);
+        }
         gesture_consumed_ = true;
         return;
     }
@@ -1429,7 +1505,11 @@ void Display::handle_gesture(const GestureInfo &info)
     heal_stale_follow_settling();
     if (info.event_type == GestureEventType::Press) {
         gesture_moved_ = false;
-        gesture_consumed_ = is_input_locked() || is_follow_drag() || follow_settling_;
+        const bool locked = is_input_locked();
+        const bool player_already_open = locked && screen_netease_ && !screen_netease_->is_subview_open() &&
+            current_screen_name() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease);
+        // Accept a swipe that starts on the visible player and reaches the threshold after unlock.
+        gesture_consumed_ = (locked && !player_already_open) || is_follow_drag() || follow_settling_;
         return;
     }
 
@@ -1445,20 +1525,44 @@ void Display::handle_gesture(const GestureInfo &info)
             const auto current = ui_state_machine_->get_current_state();
             bool removed = false;
             if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Notifications)) {
-                removed = screen_notifications_->dismiss_notice_at(info.start_x, info.start_y);
+                removed = screen_notifications_->close_notice_detail() ||
+                          screen_notifications_->dismiss_notice_at(info.start_x, info.start_y);
             } else if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::ControlCenter)) {
                 removed = screen_control_center_->dismiss_status_at(info.start_x, info.start_y);
+            } else if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease)) {
+                const lv_point_t start{info.start_x, info.start_y};
+                if (screen_netease_->can_follow_back(start)) {
+                    cancel_pointer_press();
+                    screen_netease_->handle_back();
+                } else if (!screen_netease_->is_subview_open() && !screen_netease_->owns_drag_at(start)) {
+                    cancel_pointer_press();
+                    pending_touch_frame_us_ = gesture_sample_us_;
+                    if (!trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::EdgeScrollRight))) {
+                        pending_touch_frame_us_ = 0;
+                    }
+                }
             }
             if (removed) cancel_pointer_press();
         } else if (!gesture_consumed_ && !gesture_moved_ && !is_input_locked() && !follow_settling_ &&
-                   info.flags_short_duration &&
-                   ui_state_machine_->get_current_state() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
-            // The 360 px Emote artwork puts the status label at x=100..259, y=40..79.
-            if (ai_agents_xiaozhi_binding_banner_visible() &&
-                info.start_x >= 100 && info.start_x < 260 && info.start_y >= 36 && info.start_y < 84) {
-                open_binding_or_update(true);
-            } else if (ai_agents_is_any_music_playing()) {
-                trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenMusic));
+                   info.flags_short_duration) {
+            const auto current = ui_state_machine_->get_current_state();
+            if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Notifications) &&
+                is_click_allowed() && screen_notifications_->can_tap_to_close(info.start_x, info.start_y)) {
+                std::string active, error;
+                open_app("emote", active, error, false);
+            } else if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
+                // The 360 px Emote artwork puts the status label at x=100..259, y=40..79.
+                if (ai_agents_xiaozhi_binding_banner_visible() &&
+                    info.start_x >= 100 && info.start_x < 260 && info.start_y >= 36 && info.start_y < 84) {
+                    open_binding_or_update(true);
+                } else if (ai_agents_is_any_music_playing()) {
+                    trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenMusic));
+                } else {
+                    const auto ts = timer_snapshot();
+                    if ((ts.is_countdown || ts.is_pomodoro) && ts.running && ts.remaining_ms > 0) {
+                        trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenTimer));
+                    }
+                }
             }
         }
         gesture_consumed_ = true;
@@ -1475,10 +1579,16 @@ void Display::handle_gesture(const GestureInfo &info)
     }
     const auto action = get_ui_action_from_gesture(info);
     if (action != DisplayAction::Max) {
+        const bool netease_exit = info.direction == GestureDirection::Right &&
+                                  current_screen_name() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease) &&
+                                  !screen_netease_->is_subview_open();
         cancel_pointer_press();
         lock_input_for_ms(140);
         gesture_consumed_ = true;
-        trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(action));
+        if (netease_exit) pending_touch_frame_us_ = gesture_sample_us_;
+        if (!trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(action)) && netease_exit) {
+            pending_touch_frame_us_ = 0;
+        }
     }
 }
 
@@ -1492,21 +1602,39 @@ void Display::stop_gesture()
 
 void Display::open_wifi_editor(const std::string &ssid)
 {
+    pending_wifi_info_ = PendingWifiInfo{};
     pending_wifi_ssid_ = ssid;
     trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenWifi));
 }
 
 void Display::open_wifi_info(const std::string &ssid)
 {
-    pending_info_ssid_ = ssid;
+    PendingWifiInfo info{};
+    info.ssid = ssid;
+    info.is_connected = true;
+    info.is_saved = true;
+    open_wifi_info(info);
+}
+
+void Display::open_wifi_info(const PendingWifiInfo &info)
+{
+    pending_wifi_ssid_.clear();
+    pending_wifi_info_ = info;
     trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenWifi));
 }
 
 std::string Display::take_pending_info_ssid()
 {
-    std::string ssid = pending_info_ssid_;
-    pending_info_ssid_.clear();
+    std::string ssid = pending_wifi_info_.ssid;
+    pending_wifi_info_ = PendingWifiInfo{};
     return ssid;
+}
+
+Display::PendingWifiInfo Display::take_pending_wifi_info()
+{
+    PendingWifiInfo info = std::move(pending_wifi_info_);
+    pending_wifi_info_ = PendingWifiInfo{};
+    return info;
 }
 
 std::string Display::take_pending_ssid()
@@ -1521,6 +1649,21 @@ void Display::open_bluetooth_settings_direct()
     if (screen_settings_ != nullptr) {
         screen_settings_->request_direct_bluetooth_page();
     }
+    trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenSettings));
+}
+
+void Display::open_cloud_bind_direct()
+{
+    if (screen_settings_ != nullptr) {
+        screen_settings_->request_direct_cloud_page();
+    }
+    trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenSettings));
+}
+
+void Display::open_monitor_settings()
+{
+    if (!screen_settings_) return;
+    screen_settings_->request_direct_monitor_page();
     trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenSettings));
 }
 
@@ -1548,6 +1691,9 @@ bool Display::start_ui_state_machine()
     std::shared_ptr<ScreenFiles> screen_files;
     std::shared_ptr<ScreenTimer> screen_timer;
     std::shared_ptr<ScreenGame> screen_game;
+    std::shared_ptr<ScreenMemo> screen_memo;
+    std::shared_ptr<ScreenWoodfish> screen_woodfish;
+    std::shared_ptr<ScreenNetease> screen_netease;
     std::shared_ptr<ScreenAbout> screen_about;
     {
         esp_lv_adapter_lock(-1);
@@ -1617,6 +1763,18 @@ bool Display::start_ui_state_machine()
             screen_game = std::make_shared<ScreenGame>(), false, "Failed to create state"
         );
         BROOKESIA_CHECK_EXCEPTION_RETURN(
+            screen_memo = std::make_shared<ScreenMemo>(), false, "Failed to create state"
+        );
+        screen_memo_ = screen_memo;
+        BROOKESIA_CHECK_EXCEPTION_RETURN(
+            screen_woodfish = std::make_shared<ScreenWoodfish>(), false, "Failed to create state"
+        );
+        screen_woodfish_ = screen_woodfish;
+        BROOKESIA_CHECK_EXCEPTION_RETURN(
+            screen_netease = std::make_shared<ScreenNetease>(), false, "Failed to create state"
+        );
+        screen_netease_ = screen_netease;
+        BROOKESIA_CHECK_EXCEPTION_RETURN(
             screen_about = std::make_shared<ScreenAbout>(), false, "Failed to create state"
         );
     }
@@ -1645,6 +1803,9 @@ bool Display::start_ui_state_machine()
     BROOKESIA_CHECK_FALSE_RETURN(ui_state_machine_->add_state(screen_files), false, "Failed to add state");
     BROOKESIA_CHECK_FALSE_RETURN(ui_state_machine_->add_state(screen_timer), false, "Failed to add state");
     BROOKESIA_CHECK_FALSE_RETURN(ui_state_machine_->add_state(screen_game), false, "Failed to add state");
+    BROOKESIA_CHECK_FALSE_RETURN(ui_state_machine_->add_state(screen_memo), false, "Failed to add state");
+    BROOKESIA_CHECK_FALSE_RETURN(ui_state_machine_->add_state(screen_woodfish), false, "Failed to add state");
+    BROOKESIA_CHECK_FALSE_RETURN(ui_state_machine_->add_state(screen_netease), false, "Failed to add state");
     BROOKESIA_CHECK_FALSE_RETURN(ui_state_machine_->add_state(screen_about), false, "Failed to add state");
 
     auto action_scroll_left = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::ScrollLeft);
@@ -1667,9 +1828,14 @@ bool Display::start_ui_state_machine()
     auto action_open_files = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenFiles);
     auto action_open_timer = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenTimer);
     auto action_open_game = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenGame);
+    auto action_open_memo = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenMemo);
+    auto action_open_woodfish = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenWoodfish);
+    auto action_open_netease = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenNetease);
     auto action_open_about = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenAbout);
     auto action_back_to_emote = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote);
     auto action_back_to_launcher = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher);
+    auto action_back_to_music = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToMusic);
+    auto action_back_to_netease = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToNetease);
     auto action_back_to_camera = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToCamera);
     auto action_back_to_cc = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToControlCenter);
     auto action_back_to_notifications = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToNotifications);
@@ -1710,6 +1876,9 @@ bool Display::start_ui_state_machine()
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_emote->get_name(), action_open_files, screen_files->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_emote->get_name(), action_open_timer, screen_timer->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_emote->get_name(), action_open_game, screen_game->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_emote->get_name(), action_open_memo, screen_memo->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_emote->get_name(), action_open_woodfish, screen_woodfish->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_emote->get_name(), action_open_netease, screen_netease->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_emote->get_name(), action_open_about, screen_about->get_name()), false, "Failed to add transition");
 
     /* ControlCenter transitions (slides up from bottom; dismiss downward) */
@@ -1727,10 +1896,12 @@ bool Display::start_ui_state_machine()
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_edge_scroll_right, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_back_to_emote, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_music, screen_music->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_netease, screen_netease->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_settings, screen_settings->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_settings->get_name(), action_back_to_notifications, screen_notifications->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_alarm, screen_alarm->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_timer, screen_timer->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_memo, screen_memo->get_name()), false, "Failed to add transition");
 
     /* MinusOne transitions (slides right from left; dismiss leftward OR via intuitive left-edge right swipe) */
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_scroll_left, screen_emote->get_name()), false, "Failed to add transition");
@@ -1739,6 +1910,7 @@ bool Display::start_ui_state_machine()
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_open_alarm, screen_alarm->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_open_music, screen_music->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_open_timer, screen_timer->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_open_memo, screen_memo->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_minus_one->get_name(), action_open_weather, screen_weather->get_name()), false, "Failed to add transition");
 
     /* Alarm & Weather transitions */
@@ -1797,6 +1969,16 @@ bool Display::start_ui_state_machine()
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_music->get_name(), action_back_to_notifications, screen_notifications->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_music->get_name(), action_back_to_minus_one, screen_minus_one->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_music->get_name(), action_back_to_emote, screen_emote->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_music->get_name(), action_open_settings, screen_settings->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_settings->get_name(), action_back_to_music, screen_music->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_launcher->get_name(), action_open_netease, screen_netease->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_netease->get_name(), action_scroll_right, screen_launcher->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_netease->get_name(), action_edge_scroll_right, screen_launcher->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_netease->get_name(), action_back_to_launcher, screen_launcher->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_netease->get_name(), action_back_to_notifications, screen_notifications->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_netease->get_name(), action_back_to_emote, screen_emote->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_netease->get_name(), action_open_settings, screen_settings->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_settings->get_name(), action_back_to_netease, screen_netease->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(
         ui_state_machine_->add_transition(
             screen_launcher->get_name(), action_open_files, screen_files->get_name()
@@ -1855,6 +2037,19 @@ bool Display::start_ui_state_machine()
             screen_game->get_name(), action_back_to_launcher, screen_launcher->get_name()
         ), false, "Failed to add transition"
     );
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_launcher->get_name(), action_open_memo, screen_memo->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_memo->get_name(), action_scroll_right, screen_launcher->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_memo->get_name(), action_edge_scroll_right, screen_launcher->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_memo->get_name(), action_back_to_launcher, screen_launcher->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_memo->get_name(), action_back_to_notifications, screen_notifications->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_memo->get_name(), action_back_to_minus_one, screen_minus_one->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_memo->get_name(), action_back_to_emote, screen_emote->get_name()), false, "Failed to add transition");
+
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_launcher->get_name(), action_open_woodfish, screen_woodfish->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_woodfish->get_name(), action_scroll_right, screen_launcher->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_woodfish->get_name(), action_edge_scroll_right, screen_launcher->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_woodfish->get_name(), action_back_to_launcher, screen_launcher->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_woodfish->get_name(), action_back_to_emote, screen_emote->get_name()), false, "Failed to add transition");
     BROOKESIA_CHECK_FALSE_RETURN(
         ui_state_machine_->add_transition(
             screen_launcher->get_name(), action_open_about, screen_about->get_name()
@@ -1936,6 +2131,8 @@ bool Display::start_ui_state_machine()
 
     auto action_open_wifi = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenWifi);
     auto action_open_wifi_list = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenWifiList);
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_notifications->get_name(), action_open_wifi_list, screen_wifi_list->get_name()), false, "Failed to add transition");
+    BROOKESIA_CHECK_FALSE_RETURN(add_tr(screen_wifi_list->get_name(), action_back_to_notifications, screen_notifications->get_name()), false, "Failed to add transition");
     auto action_open_wifi_info = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenWifiInfo);
     BROOKESIA_CHECK_FALSE_RETURN(
         ui_state_machine_->add_transition(
@@ -2005,6 +2202,9 @@ bool Display::start_ui_state_machine()
 
     ui_state_machine_->register_transition_finish_callback(
     [this](const std::string & from, const std::string & action, const std::string & to) {
+        if (reveal_overlay_ && lv_obj_get_parent(reveal_overlay_) != lv_screen_active()) {
+            lv_obj_delete(reveal_overlay_);
+        }
         static const std::string kEmote = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote);
         static const std::string kControlCenter = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::ControlCenter);
         static const std::string kNotifications = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Notifications);
@@ -2017,6 +2217,7 @@ bool Display::start_ui_state_machine()
         static const std::string kAlarm = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Alarm);
         static const std::string kWeather = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Weather);
         static const std::string kMusic = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Music);
+        static const std::string kNetease = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease);
         static const std::string kTimer = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Timer);
         (void)action;
 
@@ -2028,10 +2229,12 @@ bool Display::start_ui_state_machine()
             gesture_consumed_ = true;
         }
 
-        if (to == kSettings && (from == kEmote || from == kLauncher || from == kControlCenter)) {
+        if (to == kSettings && (from == kEmote || from == kLauncher || from == kControlCenter ||
+                                from == kNotifications || from == kMusic || from == kNetease)) {
             settings_entry_screen_ = from;
             BROOKESIA_LOGI("Settings entry recorded: %1%", settings_entry_screen_);
-        } else if (to == kWifiList && (from == kEmote || from == kLauncher || from == kSettings || from == kControlCenter)) {
+        } else if (to == kWifiList && (from == kEmote || from == kLauncher || from == kSettings ||
+                                       from == kControlCenter || from == kNotifications)) {
             wifi_list_entry_screen_ = from;
             BROOKESIA_LOGI("WifiList entry recorded: %1%", wifi_list_entry_screen_);
         } else if (to == kAlbum && (from == kLauncher || from == kCamera)) {
@@ -2041,10 +2244,14 @@ bool Display::start_ui_state_machine()
             alarm_entry_screen_ = from;
         } else if (to == kWeather) {
             weather_entry_screen_ = from;
-        } else if (to == kMusic) {
+        } else if (to == kMusic && from != kSettings) {
             music_entry_screen_ = from;
+        } else if (to == kNetease && from != kSettings) {
+            netease_entry_screen_ = from;
         } else if (to == kTimer) {
             timer_entry_screen_ = from;
+        } else if (to == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Memo)) {
+            memo_entry_screen_ = from;
         }
 
         const bool is_emote = (to == kEmote);
@@ -2104,6 +2311,7 @@ bool Display::trigger_ui_action(const std::string &action)
     static const std::string kWifi = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Wifi);
     static const std::string kWifiList = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::WifiList);
     static const std::string kMusic = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Music);
+    static const std::string kNetease = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease);
     static const std::string kFiles = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Files);
     static const std::string kTimer = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Timer);
     static const std::string kGame = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Game);
@@ -2168,6 +2376,10 @@ bool Display::trigger_ui_action(const std::string &action)
                                    : BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote));
         if (settings_entry_screen_ == kNotifications) {
             mapped_action = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToNotifications);
+        } else if (settings_entry_screen_ == kMusic) {
+            mapped_action = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToMusic);
+        } else if (settings_entry_screen_ == kNetease) {
+            mapped_action = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToNetease);
         }
         BROOKESIA_LOGI("Settings exit -> %1% (entry='%2%')", mapped_action, settings_entry_screen_);
     } else if (cur == kWifiList && ((action == kScrollRight) || (action == kEdgeScrollRight))) {
@@ -2177,6 +2389,8 @@ bool Display::trigger_ui_action(const std::string &action)
             mapped_action = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote);
         } else if (wifi_list_entry_screen_ == kLauncher) {
             mapped_action = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher);
+        } else if (wifi_list_entry_screen_ == kNotifications) {
+            mapped_action = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToNotifications);
         }
         BROOKESIA_LOGI("WifiList exit -> %1% (entry='%2%')", mapped_action, wifi_list_entry_screen_);
     } else if (cur == kAlarm && ((action == kScrollRight) || (action == kEdgeScrollRight))) {
@@ -2229,9 +2443,43 @@ bool Display::trigger_ui_action(const std::string &action)
         if (music_entry_screen_ == kNotifications || music_entry_screen_ == kMinusOne || music_entry_screen_ == kEmote) {
             mapped_action = map_caller_back(music_entry_screen_, BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher));
         }
+    } else if (cur == kNetease && ((action == kScrollLeft) || (action == kEdgeScrollLeft))) {
+        if (screen_netease_ != nullptr && screen_netease_->can_swipe_left()) {
+            send_display_task([this]() {
+                if (screen_netease_ != nullptr) {
+                    screen_netease_->handle_swipe_left();
+                }
+            });
+            return true;
+        }
+    } else if (cur == kNetease && ((action == kScrollRight) || (action == kEdgeScrollRight))) {
+        if (screen_netease_ != nullptr && screen_netease_->is_subview_open()) {
+            send_display_task([this]() {
+                if (screen_netease_ != nullptr) {
+                    screen_netease_->handle_back();
+                }
+            });
+            return true;
+        }
+        mapped_action = map_caller_back(netease_entry_screen_, BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher));
     } else if (cur == kTimer && ((action == kScrollRight) || (action == kEdgeScrollRight))) {
         if (timer_entry_screen_ == kNotifications || timer_entry_screen_ == kMinusOne || timer_entry_screen_ == kEmote) {
             mapped_action = map_caller_back(timer_entry_screen_, BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher));
+        }
+    } else if (cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Memo) &&
+               ((action == kScrollRight) || (action == kEdgeScrollRight))) {
+        if (memo_entry_screen_ == kNotifications || memo_entry_screen_ == kMinusOne || memo_entry_screen_ == kEmote) {
+            mapped_action = map_caller_back(memo_entry_screen_, BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher));
+        }
+    } else if (cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Woodfish) &&
+               ((action == kScrollRight) || (action == kEdgeScrollRight))) {
+        if (screen_woodfish_ != nullptr && screen_woodfish_->is_subview_open()) {
+            send_display_task([this]() {
+                if (screen_woodfish_ != nullptr) {
+                    screen_woodfish_->handle_back();
+                }
+            });
+            return true;
         }
     } else if (cur == kFiles && ((action == kScrollRight) || (action == kEdgeScrollRight))) {
         if ((screen_files_ != nullptr) && screen_files_->is_subview_open()) {
@@ -2276,8 +2524,10 @@ bool Display::trigger_ui_action(const std::string &action)
     }
     if (is_plain_swipe &&
             ((cur == kLauncher) || (cur == kCamera) || (cur == kWifiList) || (cur == kWifi) ||
-                (cur == kSettings) || (cur == kAlbum) || (cur == kMusic) || (cur == kFiles) ||
-                (cur == kTimer) || (cur == kAbout) || (cur == kAlarm) || (cur == kWeather))) {
+                (cur == kSettings) || (cur == kAlbum) || (cur == kMusic) || (cur == kNetease) || (cur == kFiles) ||
+                (cur == kTimer) || (cur == kAbout) || (cur == kAlarm) || (cur == kWeather) ||
+                (cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Memo)) ||
+                (cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Woodfish)))) {
         return true;
     }
 
@@ -2297,6 +2547,9 @@ bool Display::trigger_ui_action(const std::string &action)
     static const std::string kOpenFiles = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenFiles);
     static const std::string kOpenTimer = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenTimer);
     static const std::string kOpenGame = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenGame);
+    static const std::string kOpenMemo = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenMemo);
+    static const std::string kOpenWoodfish = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenWoodfish);
+    static const std::string kOpenNetease = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenNetease);
     static const std::string kOpenAbout = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenAbout);
     static const std::string kBackToCamera = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToCamera);
     static const std::string kBackToLauncher = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher);
@@ -2316,6 +2569,9 @@ bool Display::trigger_ui_action(const std::string &action)
         (cur == kFiles && mapped_action == kOpenFiles) ||
         (cur == kTimer && mapped_action == kOpenTimer) ||
         (cur == kGame && mapped_action == kOpenGame) ||
+        (cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Memo) && mapped_action == kOpenMemo) ||
+        (cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Woodfish) && mapped_action == kOpenWoodfish) ||
+        (cur == kNetease && mapped_action == kOpenNetease) ||
         (cur == kAbout && mapped_action == kOpenAbout) ||
         (cur == kLauncher && mapped_action == kBackToLauncher)) {
         return true;
@@ -2326,6 +2582,63 @@ bool Display::trigger_ui_action(const std::string &action)
 
     BROOKESIA_LOGI("Triggered UI action: %1%", mapped_action);
     return true;
+}
+
+void Display::reveal_action(lv_event_t *event, DisplayAction action)
+{
+    reveal_from(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), [this, action] {
+        trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(action));
+    });
+}
+
+void Display::reveal_from(lv_obj_t *anchor, std::function<void()> open, uint32_t duration_ms)
+{
+    if (!is_click_allowed() || reveal_overlay_ || watch_intercom::foreground_call() ||
+        watch_intercom::monitor_page_visible()) return;
+    lv_obj_get_coords(anchor, &reveal_origin_);
+    constexpr int32_t last = round_ui::kScreenSize - 1;
+    auto &area = reveal_origin_;
+    area.x1 = std::clamp<int32_t>(area.x1, 0, last);
+    area.y1 = std::clamp<int32_t>(area.y1, 0, last);
+    area.x2 = std::clamp(area.x2, area.x1, last);
+    area.y2 = std::clamp(area.y2, area.y1, last);
+    reveal_color_ = lv_obj_get_style_bg_opa(anchor, LV_PART_MAIN) > LV_OPA_20
+                  ? lv_obj_get_style_bg_color(anchor, LV_PART_MAIN)
+                  : watch_ui::lv_col(watch_ui::theme().surface_hi);
+    reveal_open_ = std::move(open);
+    pending_touch_frame_us_ = esp_timer_get_time();
+    auto *overlay = reveal_overlay_ = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(overlay);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(overlay, [](lv_event_t *event) {
+        auto &self = *static_cast<Display *>(lv_event_get_user_data(event));
+        self.reveal_overlay_ = nullptr;
+        self.reveal_open_ = {};
+    }, LV_EVENT_DELETE, this);
+    lock_input_for_ms(duration_ms + 30);
+    auto finish = [](lv_anim_t *anim) {
+        auto *self = static_cast<Display *>(lv_anim_get_user_data(anim));
+        auto *sheet = self->reveal_overlay_;
+        auto open = std::move(self->reveal_open_);
+        // Leave the full sheet up until the destination appears, including when page loading is queued.
+        lv_obj_delete_delayed(sheet, 40);
+        if (lv_obj_get_parent(sheet) == lv_screen_active() && !watch_intercom::foreground_call() &&
+            !watch_intercom::monitor_page_visible() && open) open();
+    };
+    if (!watch_ui::animate_progress(overlay, this, 0, 256, duration_ms,
+            [](lv_anim_t *anim, int32_t progress) {
+                auto &self = *static_cast<Display *>(lv_anim_get_user_data(anim));
+                auto *sheet = self.reveal_overlay_;
+                watch_ui::position_card_reveal(sheet, self.reveal_origin_, 20, progress);
+                lv_obj_set_style_bg_color(sheet, lv_color_mix(watch_ui::lv_col(watch_ui::theme().bg),
+                                          self.reveal_color_, progress * 255 / 256), 0);
+            }, finish)) {
+        auto action = std::move(reveal_open_);
+        lv_obj_delete(overlay);
+        if (action) action();
+    }
 }
 
 /* True 1:1 follow-the-finger overlay thresholds (touch pixels).
@@ -2366,6 +2679,10 @@ void Display::apply_follow_offset(int offset)
         screen_notifications_->set_drag_offset(offset);
     } else if (mode == 7 || mode == 8) {
         screen_minus_one_->set_drag_offset(offset);
+    } else if (mode == kFollowNeteaseBack) {
+        screen_netease_->set_back_drag(offset);
+    } else if (mode == kFollowNotificationContent) {
+        screen_notifications_->set_short_drag_offset(offset);
     }
 }
 
@@ -2389,6 +2706,7 @@ bool Display::handle_follow_pressing(const GestureInfo &info)
         static const std::string kNotif = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Notifications);
         static const std::string kMinus = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::MinusOne);
         static const std::string kLauncher = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Launcher);
+        static const std::string kNetease = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease);
 
         if (cur == kEmote) {
             if (dy <= -kFollowStartPx && ady * 10 > adx * 13) {
@@ -2476,10 +2794,9 @@ bool Display::handle_follow_pressing(const GestureInfo &info)
                 return true;
             }
         } else if (cur == kNotif) {
-            if (screen_notifications_ && screen_notifications_->is_at_bottom() &&
-                !screen_notifications_->owns_slider(info.start_x, info.start_y) &&
-                dy <= -18 && ady * 10 > adx * 13) {
-                /* Notifications -> pull UP -> dismiss 1:1 upward (0..-360) */
+            if (screen_notifications_ && screen_notifications_->can_drag_to_close(info.start_x, info.start_y) &&
+                dy <= -kFollowStartPx && ady * 10 > adx * 13) {
+                /* Only a drag starting at the bottom handle can close the drawer. */
                 const int init_off = std::clamp(dy, -round_ui::kScreenSize, 0);
                 follow_start_pos_ = info.start_y;
                 follow_mode_.store(6, std::memory_order_release);
@@ -2488,6 +2805,17 @@ bool Display::handle_follow_pressing(const GestureInfo &info)
                 pending_touch_frame_us_ = gesture_sample_us_;
                 cancel_pointer_press();
                 apply_follow_offset(init_off);
+                return true;
+            }
+            if (ady >= kFollowStartPx && ady * 10 > adx * 13 &&
+                screen_notifications_->can_drag_short_content(info.start_x, info.start_y)) {
+                follow_start_pos_ = info.start_y;
+                follow_mode_.store(kFollowNotificationContent, std::memory_order_release);
+                follow_active_.store(true, std::memory_order_release);
+                gesture_consumed_ = true;
+                pending_touch_frame_us_ = gesture_sample_us_;
+                cancel_pointer_press();
+                apply_follow_offset(std::clamp(dy / 2, -36, 36));
                 return true;
             }
         } else if (cur == kMinus) {
@@ -2503,6 +2831,18 @@ bool Display::handle_follow_pressing(const GestureInfo &info)
                 pending_touch_frame_us_ = gesture_sample_us_;
                 cancel_pointer_press();
                 apply_follow_offset(init_off);
+                return true;
+            }
+        } else if (cur == kNetease) {
+            if (dx >= kFollowStartPx && adx * 10 > ady * 15 &&
+                screen_netease_->can_follow_back({info.start_x, info.start_y})) {
+                follow_start_pos_ = info.start_x;
+                follow_mode_.store(kFollowNeteaseBack, std::memory_order_release);
+                follow_active_.store(true, std::memory_order_release);
+                gesture_consumed_ = true;
+                pending_touch_frame_us_ = gesture_sample_us_;
+                cancel_pointer_press();
+                apply_follow_offset(dx);
                 return true;
             }
         } else if (cur == kLauncher) {
@@ -2535,7 +2875,9 @@ bool Display::handle_follow_pressing(const GestureInfo &info)
     } else if (mode == 3) {
         const int dy = info.stop_y - follow_start_pos_;
         off = std::clamp(dy, 0, round_ui::kScreenSize);
-    } else if (mode == 4) {
+    } else if (mode == kFollowNotificationContent) {
+        off = std::clamp((info.stop_y - follow_start_pos_) / 2, -36, 36);
+    } else if (mode == 4 || mode == kFollowNeteaseBack) {
         const int dx = info.stop_x - follow_start_pos_;
         off = std::clamp(dx, 0, round_ui::kScreenSize);
     } else if (mode == 5) {
@@ -2565,7 +2907,7 @@ void Display::handle_follow_release(const GestureInfo &info)
         delta = follow_start_pos_ - info.stop_x;
     } else if (mode == 3) {
         delta = info.stop_y - follow_start_pos_;
-    } else if (mode == 4) {
+    } else if (mode == 4 || mode == kFollowNeteaseBack) {
         delta = info.stop_x - follow_start_pos_;
     } else if (mode == 5) {
         delta = info.stop_y - follow_start_pos_;
@@ -2600,11 +2942,15 @@ void Display::handle_follow_release(const GestureInfo &info)
             screen_notifications_->settle_drag(commit, mode == 6);
         } else if (mode == 7 || mode == 8) {
             screen_minus_one_->settle_drag(commit, mode == 8);
+        } else if (mode == kFollowNeteaseBack) {
+            screen_netease_->settle_back_drag(commit);
+        } else if (mode == kFollowNotificationContent) {
+            screen_notifications_->settle_short_drag();
         }
     };
-    // The entry action shares this queue. Finish after it has loaded the
-    // target screen even if the asynchronous panel-source reply is delayed.
-    if (!send_display_task(settle)) {
+    // Opening can still have a queued screen load; an already visible screen can settle now.
+    const bool opening = mode == 1 || mode == 2 || mode == 5 || mode == 7;
+    if (!opening || !send_display_task(settle)) {
         settle();
     }
 }
@@ -2616,6 +2962,9 @@ DisplayAction Display::get_ui_action_from_gesture(const GestureInfo &info) const
         return (info.start_area & static_cast<uint8_t>(area)) != 0;
     };
     const bool back_edge = info.direction == GestureDirection::Right && from_edge(GestureArea::LeftEdge);
+    const int dx = info.stop_x - info.start_x;
+    const int dy = info.stop_y - info.start_y;
+    const bool deliberate_edge_back = back_edge && dx * 10 > std::abs(dy) * 15;
 
     if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Launcher)) {
         if (info.direction == GestureDirection::Right) return DisplayAction::ScrollRight;
@@ -2647,11 +2996,15 @@ DisplayAction Display::get_ui_action_from_gesture(const GestureInfo &info) const
         default: return DisplayAction::Max;
         }
     }
-    if (pointer_indev_ != nullptr && lv_indev_get_scroll_obj(pointer_indev_) != nullptr) {
+    if (!deliberate_edge_back && pointer_indev_ != nullptr && lv_indev_get_scroll_obj(pointer_indev_) != nullptr) {
         return DisplayAction::Max;
     }
 
     const lv_point_t start{info.start_x, info.start_y};
+    if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease) &&
+        info.direction == GestureDirection::Right && screen_netease_->can_follow_back(start)) {
+        return DisplayAction::Max;
+    }
     if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Settings)) {
         if (screen_settings_->owns_drag_at(start)) {
             return DisplayAction::Max;
@@ -2660,13 +3013,20 @@ DisplayAction Display::get_ui_action_from_gesture(const GestureInfo &info) const
             return DisplayAction::EdgeScrollDown;
         }
     } else if ((current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Music) && screen_music_->owns_drag_at(start)) ||
+               (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease) && screen_netease_->owns_drag_at(start)) ||
                (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Files) && screen_files_->owns_drag_at(start)) ||
-               (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Album) && screen_album_->is_zoomed())) {
+               (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Memo) && screen_memo_->owns_drag_at(start)) ||
+               (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Album) &&
+                (screen_album_->is_zoomed() || screen_album_->owns_video_seek_at(start)))) {
         return DisplayAction::Max;
     }
 
     if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Music) &&
         info.direction == GestureDirection::Left && !screen_music_->is_subview_open()) {
+        return DisplayAction::ScrollLeft;
+    }
+    if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease) &&
+        info.direction == GestureDirection::Left && screen_netease_->can_swipe_left()) {
         return DisplayAction::ScrollLeft;
     }
     if (back_edge) {
@@ -2678,14 +3038,20 @@ DisplayAction Display::get_ui_action_from_gesture(const GestureInfo &info) const
     return DisplayAction::Max;
 }
 
-bool Display::send_camera_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task)
+bool Display::send_camera_task(esp_brookesia::lib_utils::TaskScheduler::OnceTask &&task, int delay_ms)
 {
-    return task_scheduler_ && task_scheduler_->post(std::move(task), nullptr, CAMERA_TASK_GROUP);
+    return task_scheduler_ && (delay_ms > 0
+        ? task_scheduler_->post_delayed(std::move(task), delay_ms, nullptr, CAMERA_TASK_GROUP)
+        : task_scheduler_->post(std::move(task), nullptr, CAMERA_TASK_GROUP));
 }
 
-bool Display::refresh_storage_screens()
+bool Display::refresh_storage_screens(bool media_saved)
 {
-    return send_display_task([this] {
+    return send_display_task([this, media_saved] {
+        if (media_saved) {
+            if (screen_album_) screen_album_->on_media_saved();
+            return;
+        }
         if (screen_files_) screen_files_->on_storage_changed();
         if (screen_album_) screen_album_->on_storage_changed();
     });
@@ -2715,10 +3081,17 @@ bool Display::post_backend_task(esp_brookesia::lib_utils::TaskScheduler::OnceTas
 
 void Display::open_binding_or_update(bool binding)
 {
+    if (!screen_settings_) return;
+    if (!binding) {
+        std::string active, error;
+        open_app("settings", active, error, false, [this] {
+            screen_settings_->open_binding_or_update(false, true);
+        });
+        return;
+    }
     const auto current = current_screen_name();
-    if (!screen_settings_ || (current != "Emote" && current != "Settings" &&
-                              current != "Notifications" && current != "Launcher" &&
-                              current != "ControlCenter")) return;
+    if (current != "Emote" && current != "Settings" && current != "Notifications" &&
+        current != "Launcher" && current != "ControlCenter") return;
     screen_settings_->open_binding_or_update(binding, current == "Settings");
     if (current != "Settings") trigger_ui_action("OpenSettings");
 }
@@ -2758,6 +3131,9 @@ Display::TimerSnapshot Display::timer_snapshot() const
     lib_utils::FunctionGuard unlock_guard([]() { esp_lv_adapter_unlock(); });
     const auto ts = screen_timer_->snapshot();
     out.is_countdown = ts.is_countdown;
+    out.is_pomodoro = ts.is_pomodoro;
+    out.is_break = ts.is_break;
+    out.round = ts.round;
     out.running = ts.running;
     out.finished = ts.finished;
     out.remaining_ms = ts.remaining_ms;
@@ -2768,7 +3144,7 @@ Display::TimerSnapshot Display::timer_snapshot() const
 bool Display::control_timer(const std::string &action, uint32_t seconds)
 {
     if (!screen_timer_) return false;
-    if (action != "start") {
+    if (action != "start" && action != "pomodoro" && action != "pomodoro_break") {
         return send_display_task([this, action, seconds] { screen_timer_->control(action, seconds); });
     }
     std::string active, error;
@@ -2843,6 +3219,10 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
         target = DisplayScreen::Music;
         open_action = DisplayAction::OpenMusic;
         canonical = "music";
+    } else if (key == "netease" || key == "cloudmusic" || key == "网易云" || key == "网易云音乐") {
+        target = DisplayScreen::Netease;
+        open_action = DisplayAction::OpenNetease;
+        canonical = "netease";
     } else if (key == "album" || key == "gallery" || key == "photos" || key == "相册") {
         target = DisplayScreen::Album;
         open_action = DisplayAction::OpenAlbum;
@@ -2855,7 +3235,8 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
         target = DisplayScreen::Files;
         open_action = DisplayAction::OpenFiles;
         canonical = "files";
-    } else if (key == "timer" || key == "stopwatch" || key == "计时" || key == "计时器" || key == "倒计时") {
+    } else if (key == "timer" || key == "stopwatch" || key == "pomodoro" || key == "计时" || key == "计时器" ||
+               key == "倒计时" || key == "番茄钟" || key == "番茄") {
         target = DisplayScreen::Timer;
         open_action = DisplayAction::OpenTimer;
         canonical = "timer";
@@ -2863,6 +3244,14 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
         target = DisplayScreen::Game;
         open_action = DisplayAction::OpenGame;
         canonical = "game";
+    } else if (key == "memo" || key == "note" || key == "notes" || key == "便签" || key == "备忘" || key == "备忘录" || key == "语音便签") {
+        target = DisplayScreen::Memo;
+        open_action = DisplayAction::OpenMemo;
+        canonical = "memo";
+    } else if (key == "woodfish" || key == "muyu" || key == "木鱼" || key == "电子木鱼") {
+        target = DisplayScreen::Woodfish;
+        open_action = DisplayAction::OpenWoodfish;
+        canonical = "woodfish";
     } else if (key == "settings" || key == "setting" || key == "设置") {
         target = DisplayScreen::Settings;
         open_action = DisplayAction::OpenSettings;
@@ -2876,7 +3265,7 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
         open_action = DisplayAction::OpenAbout;
         canonical = "about";
     } else {
-        error = "不支持的应用名称，可选: emote, launcher, control_center, notifications, minus_one, alarm, weather, music, album, camera, files, timer, game, settings, wifi, about";
+        error = "不支持的应用名称，可选: emote, launcher, control_center, notifications, minus_one, alarm, weather, music, album, camera, files, timer, memo, woodfish, game, settings, wifi, about";
         return false;
     }
 
@@ -2955,9 +3344,10 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
         if ((st == kCC && target != DisplayScreen::ControlCenter && target != DisplayScreen::Settings &&
              target != DisplayScreen::Alarm && target != DisplayScreen::Weather && target != DisplayScreen::WifiList) ||
             (st == kNotif && target != DisplayScreen::Notifications && target != DisplayScreen::Music &&
-             target != DisplayScreen::Alarm && target != DisplayScreen::Timer) ||
+             target != DisplayScreen::Alarm && target != DisplayScreen::Timer && target != DisplayScreen::Memo) ||
             (st == kMinus && target != DisplayScreen::MinusOne && target != DisplayScreen::Music &&
-             target != DisplayScreen::Alarm && target != DisplayScreen::Timer && target != DisplayScreen::Weather)) {
+             target != DisplayScreen::Alarm && target != DisplayScreen::Timer && target != DisplayScreen::Memo &&
+             target != DisplayScreen::Weather)) {
             trigger_with_policy(DisplayAction::BackToEmote);
             st = kEmote;
         }
@@ -2973,7 +3363,11 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
         static const std::string kWeather = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Weather);
         static const std::string kMusic = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Music);
         static const std::string kTimer = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Timer);
-        if ((st == kAlarm || st == kWeather || st == kMusic || st == kTimer) && st != target_state) {
+        static const std::string kMemo = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Memo);
+        static const std::string kWoodfish = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Woodfish);
+        static const std::string kNetease = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease);
+        if ((st == kAlarm || st == kWeather || st == kMusic || st == kNetease || st == kTimer || st == kMemo || st == kWoodfish) &&
+            st != target_state) {
             trigger_with_policy(DisplayAction::BackToEmote);
             st = kEmote;
         }
@@ -2981,9 +3375,11 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
                 !(st == kSettings && target == DisplayScreen::WifiList) &&
                 !(st == kCC && (target == DisplayScreen::Settings || target == DisplayScreen::Alarm ||
                                 target == DisplayScreen::Weather || target == DisplayScreen::WifiList)) &&
-                !(st == kNotif && (target == DisplayScreen::Music || target == DisplayScreen::Alarm || target == DisplayScreen::Timer)) &&
+                !(st == kNotif && (target == DisplayScreen::Music || target == DisplayScreen::Alarm ||
+                                   target == DisplayScreen::Timer || target == DisplayScreen::Memo)) &&
                 !(st == kMinus && (target == DisplayScreen::Music || target == DisplayScreen::Alarm ||
-                                   target == DisplayScreen::Timer || target == DisplayScreen::Weather))) {
+                                   target == DisplayScreen::Timer || target == DisplayScreen::Memo ||
+                                   target == DisplayScreen::Weather))) {
             trigger_with_policy(DisplayAction::BackToLauncher);
             st = kLauncher;
         }
@@ -3007,6 +3403,22 @@ bool Display::open_app(const std::string &raw_app_id, std::string &active_app, s
     }
     active_app = canonical;
     return true;
+}
+
+bool Display::run_netease(std::function<void(ScreenNetease &)> action)
+{
+    std::string active, error;
+    return open_app("netease", active, error, false, [this, action = std::move(action)] {
+        if (screen_netease_) action(*screen_netease_);
+    });
+}
+
+bool Display::strike_woodfish()
+{
+    std::string active, error;
+    return open_app("woodfish", active, error, false, [this] {
+        if (screen_woodfish_) screen_woodfish_->voice_strike();
+    });
 }
 
 void Display::show_music_player(bool bluetooth)

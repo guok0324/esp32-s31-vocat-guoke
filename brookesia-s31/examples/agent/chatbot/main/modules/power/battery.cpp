@@ -17,6 +17,7 @@
 #include "freertos/task.h"
 
 #include "brookesia/hal_adaptor/board_manager.h"
+#include "modules/alarm/alarm_manager.hpp"
 
 namespace battery {
 namespace {
@@ -173,15 +174,24 @@ bool sample_locked(Info &out)
 void poll_task_fn(void *)
 {
     uint32_t tick = 0;
+    bool low_notified = false;
     while (true) {
         refresh();
-        if ((tick++ % 12U) == 0U) {
-            const Info info = get();
-            if (info.valid) {
-                ESP_LOGI(TAG, "SOC=%d%% V=%dmV I=%dmA %s (id=0x%04X)",
-                         info.percent, info.voltage_mv, info.current_ma,
-                         info.charging ? "CHG" : "DSG", static_cast<unsigned>(info.device_id));
+        const Info info = get();
+        if (info.valid) {
+            if (!info.charging && info.percent <= 15 && !low_notified) {
+                low_notified = true;
+                char msg[64];
+                snprintf(msg, sizeof(msg), "当前电量仅剩 %d%%，请及时充电", info.percent);
+                watch_alarm::AlarmManager::get_instance().push_notification("电量较低", msg, "电量");
+            } else if (info.charging || info.percent >= 22) {
+                low_notified = false;
             }
+        }
+        if ((tick++ % 12U) == 0U && info.valid) {
+            ESP_LOGI(TAG, "SOC=%d%% V=%dmV I=%dmA %s (id=0x%04X)",
+                     info.percent, info.voltage_mv, info.current_ma,
+                     info.charging ? "CHG" : "DSG", static_cast<unsigned>(info.device_id));
         }
         vTaskDelay(pdMS_TO_TICKS(kRefreshPeriodMs));
     }
@@ -232,7 +242,7 @@ bool init()
     refresh();
 
     const auto created = xTaskCreatePinnedToCoreWithCaps(
-        poll_task_fn, "batt_poll", 3072, nullptr, 2, &s_poll_task, 1,
+        poll_task_fn, "batt_poll", 3072, nullptr, 2, &s_poll_task, 0,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS) {
         ESP_LOGE(TAG, "Battery polling task could not start");

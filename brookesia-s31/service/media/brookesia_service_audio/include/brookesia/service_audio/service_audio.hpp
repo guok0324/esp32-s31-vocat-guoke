@@ -207,6 +207,8 @@ private:
     std::string playback_url_;
     int64_t item_elapsed_ms_ = 0;
     int64_t item_playing_since_ms_ = 0;
+    uint32_t http_wait_at_play_ms_ = 0;
+    int64_t playback_elapsed_at(int64_t now_ms) const;
     std::queue<PlaybackRequest> playback_queue_;
     bool is_processing_queue_ = false;
     bool pause_requested_ = false;

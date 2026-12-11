@@ -9,6 +9,15 @@
 
 namespace watch_ui {
 
+void animate_tap(lv_obj_t *target);
+
+// A single LVGL animation drives all geometry in a short UI transition.
+bool animate_progress(lv_obj_t *target, void *context, int from, int to, uint32_t duration,
+                      lv_anim_custom_exec_cb_t step, lv_anim_completed_cb_t done);
+
+void position_card_reveal(lv_obj_t *clip, const lv_area_t &origin, int radius,
+                          int progress, lv_obj_t *content = nullptr);
+
 enum class DragAxis : uint8_t {
     Horizontal = 0, // MinusOne (-360..0) & Launcher (+360..0)
     Vertical   = 1, // Notifications (-360..0) & ControlCenter (+360..0)

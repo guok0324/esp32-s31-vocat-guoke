@@ -36,8 +36,11 @@ private:
         lv_obj_t *row = nullptr;
         lv_obj_t *name_label = nullptr;
         lv_obj_t *info_label = nullptr;
+        lv_obj_t *more_btn = nullptr;
         std::string ssid;
         bool locked = false;
+        bool saved = false;
+        bool connected = false;
         int rssi = 0;
     };
 
@@ -47,20 +50,44 @@ private:
     void start_scan_animation();
     void stop_scan_animation();
     void show_status(const char *text);
-    void refresh_connected_ssid_async();
-    void update_scan_row(RowSlot &slot);
+    void refresh_saved_and_connected_async();
+    void rebuild_list();
+    void update_row_slot(RowSlot &slot);
+    void open_slot_info(const RowSlot &slot);
+    void start_direct_connect(const std::string &ssid);
+    void on_wifi_general_event(const std::string &general_event);
+    void show_connect_modal(const char *title, const char *detail, bool failed);
+    void close_connect_modal();
+    void stop_connect_timers();
+    bool find_saved_password(const std::string &ssid, std::string &out_password) const;
 
     lv_timer_t *scan_anim_timer_ = nullptr;
+    lv_timer_t *connect_timeout_timer_ = nullptr;
+    lv_timer_t *connect_done_timer_ = nullptr;
     int scan_dots_ = 0;
 
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
     lv_obj_t *status_label_ = nullptr;
     lv_obj_t *list_container_ = nullptr;
+    lv_obj_t *saved_header_ = nullptr;
+    lv_obj_t *nearby_header_ = nullptr;
+    lv_obj_t *connect_modal_ = nullptr;
+
     std::array<RowSlot, kMaxRows> rows_{};
+    std::vector<esp_brookesia::service::helper::Wifi::ScanApInfo> last_scan_aps_;
+    std::vector<esp_brookesia::service::helper::Wifi::ConnectApInfo> saved_aps_;
     std::string connected_ssid_;
+    std::string connecting_ssid_;
+
+    bool active_ = false;
+    bool connecting_ = false;
+    bool waiting_disconnect_ = false;
+    bool waiting_start_ = false;
+    bool long_press_consumed_ = false;
     int64_t scan_deadline_us_ = 0;
     std::shared_ptr<std::atomic<uint32_t>> scan_request_ = std::make_shared<std::atomic<uint32_t>>(0);
     esp_brookesia::service::EventRegistry::SignalConnection scan_conn_;
+    esp_brookesia::service::EventRegistry::SignalConnection wifi_event_conn_;
     bool has_cached_results_ = false;
 };

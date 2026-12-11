@@ -12,6 +12,7 @@
 #include "esp_err.h"
 #include "brookesia/service_helper/expression/emote.hpp"
 #include "brookesia/service_manager/dataflow/visual/operation.hpp"
+#include "brookesia/service_manager/macro_configs.h"
 #include "brookesia/service_manager/service/base.hpp"
 #include "brookesia/expression_emote/macro_configs.h"
 
@@ -103,6 +104,8 @@ private:
             },
             .worker_poll_interval_ms = BROOKESIA_EXPRESSION_EMOTE_WORKER_POLL_INTERVAL_MS,
         }
+#elif BROOKESIA_SERVICE_MANAGER_SECONDARY_SCHEDULER_ENABLE
+        .scheduler_type = ServiceBase::SchedulerType::Secondary
 #endif // BROOKESIA_EXPRESSION_EMOTE_ENABLE_WORKER
     })
     {}

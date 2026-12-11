@@ -46,6 +46,16 @@ bool is_direct_dma_input(const void *data)
 #endif
 }
 
+bool is_direct_dma_output(const void *data)
+{
+#ifdef CONFIG_SECURE_FLASH_ENC_ENABLED
+    (void)data;
+    return false;
+#else
+    return esp_ptr_external_ram(data) && (reinterpret_cast<uintptr_t>(data) & 63u) == 0;
+#endif
+}
+
 bool ensure_encoder()
 {
     if (s_enc != nullptr) {
@@ -324,9 +334,112 @@ bool encode_rgb565(const uint16_t *rgb565, int width, int height, int quality,
     return sw_encode_fallback(rgb565, width, height, quality, out_buf, out_size);
 }
 
+uint8_t *alloc_encoder_output(size_t min_bytes, size_t *actual_bytes)
+{
+    jpeg_encode_memory_alloc_cfg_t out_mem_cfg = {
+        .buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER,
+    };
+    size_t alloc_sz = 0;
+    uint8_t *buf = static_cast<uint8_t *>(jpeg_alloc_encoder_mem(min_bytes, &out_mem_cfg, &alloc_sz));
+    if (actual_bytes != nullptr) {
+        *actual_bytes = (buf != nullptr) ? alloc_sz : 0;
+    }
+    return buf;
+}
+
+bool encode_rgb565_into(const uint16_t *rgb565, int width, int height, int quality,
+                        uint8_t *out_buf, size_t out_cap, size_t *out_size, bool quiet)
+{
+    if (rgb565 == nullptr || out_buf == nullptr || out_cap == 0 || out_size == nullptr ||
+        width <= 0 || height <= 0) {
+        return false;
+    }
+    *out_size = 0;
+
+    const auto lock = codec_lock();
+    if (xSemaphoreTake(lock, pdMS_TO_TICKS(500)) != pdTRUE) {
+        return false;
+    }
+
+    bool hw_ok = false;
+    if (ensure_encoder() && is_direct_dma_output(out_buf) && ((out_cap & 63u) == 0)) {
+        const int64_t t0 = esp_timer_get_time();
+        const size_t in_bytes = static_cast<size_t>(width) * height * sizeof(uint16_t);
+        const bool can_zero_copy = is_direct_dma_input(rgb565);
+        uint8_t *hw_in_owned = nullptr;
+        const uint8_t *hw_in = nullptr;
+        if (can_zero_copy) {
+            hw_in = reinterpret_cast<const uint8_t *>(rgb565);
+        } else {
+            jpeg_encode_memory_alloc_cfg_t in_mem_cfg = {
+                .buffer_direction = JPEG_ENC_ALLOC_INPUT_BUFFER,
+            };
+            size_t in_alloc = 0;
+            hw_in_owned = static_cast<uint8_t *>(jpeg_alloc_encoder_mem(in_bytes, &in_mem_cfg, &in_alloc));
+            if (hw_in_owned != nullptr) {
+                memcpy(hw_in_owned, rgb565, in_bytes);
+                hw_in = hw_in_owned;
+            }
+        }
+        if (hw_in != nullptr) {
+            jpeg_encode_cfg_t cfg = {};
+            cfg.width = static_cast<uint32_t>(width);
+            cfg.height = static_cast<uint32_t>(height);
+            cfg.src_type = JPEG_ENCODE_IN_FORMAT_RGB565;
+            cfg.sub_sample = ((width % 16 == 0) && (height % 16 == 0))
+                             ? JPEG_DOWN_SAMPLING_YUV420
+                             : JPEG_DOWN_SAMPLING_YUV444;
+            cfg.image_quality = static_cast<uint32_t>(quality);
+            cfg.pixel_reverse = false;
+
+            uint32_t encoded_len = 0;
+            esp_err_t err = jpeg_encoder_process(s_enc, &cfg, hw_in, static_cast<uint32_t>(in_bytes),
+                                                 out_buf, static_cast<uint32_t>(out_cap), &encoded_len);
+            if (err == ESP_OK && encoded_len > 0 && encoded_len <= out_cap) {
+                *out_size = encoded_len;
+                hw_ok = true;
+                if (!quiet) {
+                    ESP_LOGI(TAG, "HW JPEG encode %dx%d -> %u bytes in %lld us (%s input)",
+                             width, height, (unsigned)encoded_len, (long long)(esp_timer_get_time() - t0),
+                             can_zero_copy ? "direct" : "copy");
+                }
+            } else {
+                ESP_LOGW(TAG, "HW JPEG stream encode failed (%s), falling back to SW", esp_err_to_name(err));
+            }
+        }
+        if (hw_in_owned != nullptr) {
+            heap_caps_free(hw_in_owned);
+        }
+    }
+    xSemaphoreGive(lock);
+    if (hw_ok) {
+        return true;
+    }
+
+    uint8_t *tmp = nullptr;
+    size_t tmp_sz = 0;
+    if (!sw_encode_fallback(rgb565, width, height, quality, &tmp, &tmp_sz) || !tmp) {
+        return false;
+    }
+    const bool fits = tmp_sz > 0 && tmp_sz <= out_cap;
+    if (fits) {
+        memcpy(out_buf, tmp, tmp_sz);
+        *out_size = tmp_sz;
+    }
+    heap_caps_free(tmp);
+    return fits;
+}
+
 bool decode_to_rgb565(const uint8_t *jpeg_data, size_t jpeg_size,
                       uint16_t *dst_rgb565, int max_w, int max_h,
                       int *out_w, int *out_h)
+{
+    return decode_to_rgb565_ex(jpeg_data, jpeg_size, dst_rgb565, max_w, max_h, out_w, out_h, false);
+}
+
+bool decode_to_rgb565_ex(const uint8_t *jpeg_data, size_t jpeg_size,
+                         uint16_t *dst_rgb565, int max_w, int max_h,
+                         int *out_w, int *out_h, bool quiet)
 {
     if (jpeg_data == nullptr || jpeg_size == 0 || dst_rgb565 == nullptr ||
         out_w == nullptr || out_h == nullptr || max_w <= 0 || max_h <= 0) {
@@ -371,7 +484,17 @@ bool decode_to_rgb565(const uint8_t *jpeg_data, size_t jpeg_size,
                 }
                 hw_in = hw_in_owned;
             }
-            uint8_t *hw_out = static_cast<uint8_t *>(jpeg_alloc_decoder_mem(out_bytes, &out_mem_cfg, &out_alloc));
+            const bool direct_output = (w <= max_w && h <= max_h && w == pad_w && h == pad_h &&
+                                        is_direct_dma_output(dst_rgb565) && ((out_bytes & 63u) == 0));
+            uint8_t *hw_out_owned = nullptr;
+            uint8_t *hw_out = nullptr;
+            if (direct_output) {
+                hw_out = reinterpret_cast<uint8_t *>(dst_rgb565);
+                out_alloc = out_bytes;
+            } else {
+                hw_out_owned = static_cast<uint8_t *>(jpeg_alloc_decoder_mem(out_bytes, &out_mem_cfg, &out_alloc));
+                hw_out = hw_out_owned;
+            }
 
             if (hw_in != nullptr && hw_out != nullptr) {
                 jpeg_decode_cfg_t cfg = {};
@@ -383,20 +506,25 @@ bool decode_to_rgb565(const uint8_t *jpeg_data, size_t jpeg_size,
                 esp_err_t err = jpeg_decoder_process(s_dec, &cfg, hw_in, static_cast<uint32_t>(jpeg_size),
                                                      hw_out, static_cast<uint32_t>(out_alloc), &decoded_bytes);
                 if (err == ESP_OK && decoded_bytes == out_bytes) {
-                    copy_or_scale_rgb565(reinterpret_cast<const uint16_t *>(hw_out),
-                                         w, h, pad_w, dst_rgb565, max_w, max_h, out_w, out_h);
+                    if (direct_output) {
+                        *out_w = w;
+                        *out_h = h;
+                    } else {
+                        copy_or_scale_rgb565(reinterpret_cast<const uint16_t *>(hw_out),
+                                             w, h, pad_w, dst_rgb565, max_w, max_h, out_w, out_h);
+                    }
                     hw_ok = true;
-                    ESP_LOGI(TAG, "HW JPEG decode %dx%d (pad %dx%d) -> %dx%d in %lld us (%s input)",
-                             w, h, pad_w, pad_h, *out_w, *out_h, (long long)(esp_timer_get_time() - t0),
-                             direct_input ? "direct" : "copy");
+                    if (!quiet) {
+                        ESP_LOGI(TAG, "HW JPEG decode %dx%d (pad %dx%d) -> %dx%d in %lld us (%s in/%s out)",
+                                 w, h, pad_w, pad_h, *out_w, *out_h, (long long)(esp_timer_get_time() - t0),
+                                 direct_input ? "direct" : "copy", direct_output ? "direct" : "copy");
+                    }
                 } else {
                     ESP_LOGW(TAG, "HW JPEG decode failed (%s), falling back to SW", esp_err_to_name(err));
                 }
             }
             heap_caps_free(hw_in_owned);
-            if (hw_out != nullptr) {
-                heap_caps_free(hw_out);
-            }
+            heap_caps_free(hw_out_owned);
         }
     }
 

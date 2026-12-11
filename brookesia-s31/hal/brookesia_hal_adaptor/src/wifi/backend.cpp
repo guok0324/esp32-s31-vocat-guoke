@@ -151,6 +151,11 @@ wifi_sta_config_t get_station_config(const wifi::ConnectApInfo &ap_info)
             .rssi = -127,
             .authmode = WIFI_AUTH_OPEN,
         },
+        .pmf_cfg = {
+            .capable = true,
+            .required = false,
+        },
+        .failure_retry_cnt = 2,
     };
 #pragma GCC diagnostic pop
 
@@ -653,9 +658,18 @@ bool WifiEspBackend::start()
             // Copy the outcome before posting; some remote backends omit the event payload.
             const bool scan_failed = id == WIFI_EVENT_SCAN_DONE && data &&
                                      static_cast<const wifi_event_sta_scan_done_t *>(data)->status != 0;
-            task_func = [hal, id = static_cast<uint8_t>(id), scan_failed]() {
+            int disc_reason = -1;
+            int disc_rssi = 0;
+            if (id == WIFI_EVENT_STA_DISCONNECTED && data) {
+                const auto *disc = static_cast<const wifi_event_sta_disconnected_t *>(data);
+                disc_reason = static_cast<int>(disc->reason);
+                disc_rssi = static_cast<int>(disc->rssi);
+            }
+            task_func = [hal, id = static_cast<uint8_t>(id), scan_failed, disc_reason, disc_rssi]() {
                 BROOKESIA_LOG_TRACE_GUARD();
-                BROOKESIA_CHECK_FALSE_EXIT(hal->on_wifi_event(id, scan_failed), "Process WiFi event failed");
+                BROOKESIA_CHECK_FALSE_EXIT(
+                    hal->on_wifi_event(id, scan_failed, disc_reason, disc_rssi), "Process WiFi event failed"
+                );
             };
         } else if (base == IP_EVENT) {
             task_func = [hal, id = static_cast<uint8_t>(id)]() {
@@ -792,6 +806,10 @@ bool WifiEspBackend::do_deinit()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
+#if CONFIG_IDF_TARGET_ESP32S31 && !CONFIG_ESP_HOSTED_ENABLED
+    default_station_protocols_ = 0;
+    station_compatibility_active_ = false;
+#endif
 #if !CONFIG_ESP_HOSTED_ENABLED
     if (station_netif_ != nullptr) {
         esp_netif_destroy_default_wifi(reinterpret_cast<esp_netif_t *>(station_netif_));
@@ -813,6 +831,7 @@ bool WifiEspBackend::do_start()
 
     BROOKESIA_CHECK_ESP_ERR_RETURN(esp_wifi_set_mode(WIFI_MODE_STA), false, "Set WiFi mode failed");
     BROOKESIA_CHECK_ESP_ERR_RETURN(esp_wifi_start(), false, "Failed to start WiFi");
+    (void)esp_wifi_set_inactive_time(WIFI_IF_STA, 15);
 
     return true;
 }
@@ -838,6 +857,22 @@ bool WifiEspBackend::do_connect(const wifi::ConnectApInfo &ap_info)
     BROOKESIA_CHECK_FALSE_RETURN(ap_info.is_valid(), false, "Invalid connecting AP info");
 
     BROOKESIA_LOGI("Connecting to %1%...", ap_info.ssid);
+
+#if CONFIG_IDF_TARGET_ESP32S31 && !CONFIG_ESP_HOSTED_ENABLED
+    const bool use_compatibility = ap_info.ssid == compatibility_ssid_;
+    if (use_compatibility != station_compatibility_active_) {
+        if (default_station_protocols_ == 0) {
+            (void)esp_wifi_get_protocol(WIFI_IF_STA, &default_station_protocols_);
+        }
+        const uint8_t protocols = use_compatibility
+            ? static_cast<uint8_t>(default_station_protocols_ & ~WIFI_PROTOCOL_11AX)
+            : default_station_protocols_;
+        if (protocols && esp_wifi_set_protocol(WIFI_IF_STA, protocols) == ESP_OK) {
+            station_compatibility_active_ = use_compatibility;
+            BROOKESIA_LOGI("Wi-Fi station 11ax compatibility retry: %1%", use_compatibility ? "on" : "off");
+        }
+    }
+#endif
 
     wifi_config_t wifi_config = {
         .sta = get_station_config(ap_info),
@@ -1556,7 +1591,7 @@ bool WifiEspBackend::get_connected_ssid(std::string &ssid) const
     return !ssid.empty();
 }
 
-bool WifiEspBackend::on_wifi_event(uint8_t event, bool scan_failed)
+bool WifiEspBackend::on_wifi_event(uint8_t event, bool scan_failed, int disc_reason, int disc_rssi)
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
@@ -1582,6 +1617,15 @@ bool WifiEspBackend::on_wifi_event(uint8_t event, bool scan_failed)
         connected_since_ms_ = 0;
         break;
     case WIFI_EVENT_STA_DISCONNECTED:
+        if (disc_reason >= 0) {
+            BROOKESIA_LOGW("STA disconnected: reason=%1%, rssi=%2%", disc_reason, disc_rssi);
+        }
+#if CONFIG_IDF_TARGET_ESP32S31 && !CONFIG_ESP_HOSTED_ENABLED
+        if (!station_ip_ready_ && !target_connect_ap_info_.ssid.empty() &&
+            (disc_reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || disc_reason == WIFI_REASON_HANDSHAKE_TIMEOUT)) {
+            compatibility_ssid_ = target_connect_ap_info_.ssid;
+        }
+#endif
         station_link_up_ = false;
         station_ip_ready_ = false;
         connected_since_ms_ = 0;

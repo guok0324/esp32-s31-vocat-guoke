@@ -60,19 +60,20 @@ def list_files(port, remote):
         print(f"{entry['name']}\t{mark}")
 
 
-def upload(port, local, remote):
+def upload(port, local, remote, block_size=BLOCK):
     with local.open("rb") as source:
         size = 0
         crc = 0
-        for block in iter(lambda: source.read(BLOCK), b""):
+        for block in iter(lambda: source.read(block_size), b""):
             size += len(block)
             crc = zlib.crc32(block, crc)
         source.seek(0)
-        command(port, "put", path=remote, size=size, crc=crc)
+        extra = {"block": block_size} if block_size != BLOCK else {}
+        command(port, "put", path=remote, size=size, crc=crc, **extra)
         reply(port, "ready")
         remaining = size
         while remaining:
-            block = source.read(min(remaining, BLOCK))
+            block = source.read(min(remaining, block_size))
             if not block:
                 raise OSError("上传期间源文件发生变化")
             port.write(block)
@@ -81,7 +82,7 @@ def upload(port, local, remote):
     print(f"已写入 {remote}（{size:,} B）")
 
 
-def download(port, remote, local):
+def download(port, remote, local, block_size=BLOCK):
     if local.exists():
         raise FileExistsError(f"目标已存在：{local}")
     command(port, "get", path=remote)
@@ -94,7 +95,7 @@ def download(port, remote, local):
         partial = Path(temp.name)
         try:
             while remaining:
-                block = port.read(min(remaining, BLOCK))
+                block = port.read(min(remaining, block_size))
                 if not block:
                     raise TimeoutError("下载中断")
                 temp.write(block)
@@ -124,6 +125,9 @@ def main():
     pull = actions.add_parser("get")
     pull.add_argument("remote")
     pull.add_argument("local", nargs="?", type=Path)
+    rename = actions.add_parser("rename")
+    rename.add_argument("remote")
+    rename.add_argument("name")
     args = parser.parse_args()
     try:
         port = serial.Serial(port=None, baudrate=115200, timeout=4, write_timeout=4)
@@ -132,15 +136,20 @@ def main():
         with port:
             port.reset_input_buffer()
             port.write(b"\nVOCAT-SD/1\n")
-            reply(port, "vocat-sd-1")
+            hello = reply(port, "vocat-sd-1")
+            neg_block = hello.get("block", BLOCK)
+            block_size = neg_block if isinstance(neg_block, int) and BLOCK <= neg_block <= 65536 else BLOCK
             try:
                 if args.action == "list":
                     list_files(port, args.remote)
                 elif args.action == "put":
                     for path in args.files:
-                        upload(port, path, str(PurePosixPath(args.remote_dir) / path.name))
+                        upload(port, path, str(PurePosixPath(args.remote_dir) / path.name), block_size)
+                elif args.action == "rename":
+                    command(port, "rename", path=args.remote, name=args.name)
+                    reply(port, "done")
                 else:
-                    download(port, args.remote, args.local or Path(PurePosixPath(args.remote).name))
+                    download(port, args.remote, args.local or Path(PurePosixPath(args.remote).name), block_size)
             finally:
                 if port.is_open:
                     try:

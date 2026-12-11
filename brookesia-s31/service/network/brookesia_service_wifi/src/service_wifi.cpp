@@ -1065,17 +1065,8 @@ bool Wifi::handle_hal_general_event_policy(GeneralEvent event, bool is_unexpecte
     );
 
     switch (event) {
-    case GeneralEvent::Started: {
-        const auto last_ap = station_iface_->get_last_connected_ap_info();
-        if (is_auto_connect_allowed() && last_ap.is_valid() && last_ap.is_connectable) {
-            // The saved credentials let the driver connect without waiting for a full scan.
-            BROOKESIA_LOGI("Reconnecting directly to the last saved Wi-Fi");
-            if (trigger_connect_to_ap(last_ap)) {
-                return true;
-            }
-        }
+    case GeneralEvent::Started:
         return schedule_auto_connect();
-    }
     case GeneralEvent::Stopped:
     case GeneralEvent::Deinited:
         stop_auto_connect_task();
@@ -1116,7 +1107,9 @@ bool Wifi::handle_scan_ap_infos_policy(std::span<const ScanApInfo> ap_infos)
         if (!candidate.is_valid()) {
             return;
         }
-        if (!found || rssi > best_rssi) {
+        const bool cand_usable = candidate.is_connectable && (rssi >= -78);
+        const bool best_usable = best_ap.is_connectable && (best_rssi >= -78);
+        if (!found || (cand_usable && !best_usable) || (cand_usable == best_usable && rssi > best_rssi)) {
             found = true;
             best_rssi = rssi;
             best_ap = candidate;
@@ -1476,11 +1469,17 @@ void Wifi::stop_auto_connect_task()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
+    auto task_scheduler = get_task_scheduler();
+    if (reconnect_retry_task_ != 0) {
+        if (task_scheduler) {
+            task_scheduler->cancel(reconnect_retry_task_);
+        }
+        reconnect_retry_task_ = 0;
+    }
     if (auto_connect_task_ == 0) {
         return;
     }
 
-    auto task_scheduler = get_task_scheduler();
     if (task_scheduler) {
         task_scheduler->cancel(auto_connect_task_);
     }
@@ -1516,6 +1515,12 @@ bool Wifi::trigger_connect_to_ap(const ConnectApInfo &ap_info)
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
+    if (reconnect_retry_task_ != 0) {
+        if (auto task_scheduler = get_task_scheduler()) {
+            task_scheduler->cancel(reconnect_retry_task_);
+        }
+        reconnect_retry_task_ = 0;
+    }
     BROOKESIA_CHECK_FALSE_RETURN(ap_info.is_valid(), false, "Invalid AP info");
     BROOKESIA_CHECK_FALSE_RETURN(
         station_iface_->set_target_connect_ap_info(ap_info), false, "Failed to set target AP info"
@@ -1667,9 +1672,26 @@ bool Wifi::handle_unexpected_disconnected(bool was_connecting)
     if (was_connecting && connecting_ap_info_.is_valid()) {
         if (connect_retries_ < BROOKESIA_SERVICE_WIFI_CONNECT_RETRIES_MAX) {
             connect_retries_++;
+            const uint32_t delay_ms = (connect_retries_ == 1) ? 1200u
+                                    : (connect_retries_ == 2) ? 2500u
+                                    : 4000u;
             BROOKESIA_LOGW(
-                "Try to connect again... (%1%/%2%)", connect_retries_, BROOKESIA_SERVICE_WIFI_CONNECT_RETRIES_MAX
+                "Try to connect again in %1% ms... (%2%/%3%)", delay_ms,
+                connect_retries_, BROOKESIA_SERVICE_WIFI_CONNECT_RETRIES_MAX
             );
+            if (auto task_scheduler = get_task_scheduler()) {
+                stop_auto_connect_task();
+                const auto retry_ap = connecting_ap_info_;
+                if (task_scheduler->post_delayed([this, retry_ap]() {
+                        reconnect_retry_task_ = 0;
+                        if (is_auto_connect_allowed() && state_machine_ &&
+                            state_machine_->get_current_state() == GeneralState::Started) {
+                            (void)trigger_connect_to_ap(retry_ap);
+                        }
+                    }, delay_ms, &reconnect_retry_task_, get_state_task_group())) {
+                    return true;
+                }
+            }
             return trigger_connect_to_ap(connecting_ap_info_);
         }
 

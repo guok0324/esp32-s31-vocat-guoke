@@ -9,6 +9,7 @@
 
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "esp_system.h"
 #include "soc/hp_sys_clkrst_struct.h"
 #include "hal/gdma_ll.h"
@@ -27,15 +28,19 @@
 #include "esp_app_format.h"
 #include "esp_ota_ops.h"
 #include "modules/ai_agents.hpp"
+#include "modules/audio/wake_word_model.hpp"
 #include "modules/general_services.hpp"
 #include "modules/config/watch_config.hpp"
+#include "modules/cloud/monitor_history.hpp"
 #include "modules/alarm/alarm_manager.hpp"
+#include "modules/memo/memo_manager.hpp"
 #include "modules/weather/weather_service.hpp"
 #include "modules/profiler.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/screens/common.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/diag/i2c_probe.hpp"
+#include "modules/diag/netease_trace.hpp"
 #include "modules/power/battery.hpp"
 #include "modules/storage/storage_manager.hpp"
 #include "modules/media/music_session.hpp"
@@ -55,6 +60,7 @@ bool ai_agents_is_any_music_playing();
 namespace {
 touch_channel_handle_t s_shell_electrode = nullptr;
 touch_sensor_handle_t s_shell_controller = nullptr;
+int s_shell_active_chan = 0; // 0 = GPIO6 (PAD1), 1 = GPIO7 (PAD2) on shared copper foil
 std::atomic<int64_t> s_shell_reaction_started_us{0};
 std::atomic<int64_t> s_shell_activity_us{0};
 std::atomic_bool s_shell_sleeping{false};
@@ -63,12 +69,55 @@ std::atomic<ShellCalibration> s_shell_calibration{ShellCalibration::Idle};
 // These looping clips are stored at 20 FPS in anim_icon.
 constexpr int64_t kLovingCycleUs = 43 * 50000LL;
 constexpr int64_t kShockedCycleUs = 35 * 50000LL;
+constexpr int64_t kHappyCycleUs = 40 * 50000LL;
 constexpr int64_t kConfusedCycleUs = 78 * 50000LL;
 constexpr int64_t kShellPollUs = 10000;
-constexpr int64_t kDoubleTapUs = 400000;
-constexpr int64_t kPettingHoldUs = 500000;
-constexpr int64_t kShellStuckHoldUs = 7 * kLovingCycleUs;
+constexpr int64_t kDoubleTapUs = 260000;        // Snappier 260 ms single/double-tap disambiguation
+constexpr int64_t kPettingHoldUs = 320000;      // Natural 320 ms hold starts gentle petting
+constexpr int64_t kPettingBridgeUs = 320000;    // Brief finger lift <320 ms while rubbing keeps petting continuous
+constexpr int64_t kInterruptSpeakHoldUs = 450000;
+constexpr int64_t kReactionInterruptUs = 400000;// Allow re-trigger/chaining after 400 ms instead of locking 3.9 s
+// 2 full loving animation cycles (~4.3 s): if copper foil stays elevated through 2 cycles,
+// treat the current reading as the new untouched idle baseline so it never triggers a 3rd time.
+constexpr int64_t kShellStuckHoldUs = 2 * kLovingCycleUs;
+constexpr int64_t kConsecutiveTriggerWindowUs = 12000000; // 12 s window for consecutive false-trigger guard
 constexpr int64_t kEmoteIdleUs = 60000000;
+
+void configure_inactive_foil_pin(int active_chan)
+{
+    // Both GPIO6 (CH0) and GPIO7 (CH1) are wired to the same copper foil.
+    // Keep the non-scanning pin strictly floating high-Z (no pull-up/down) so it never bleeds charge.
+    gpio_config_t unused{};
+    unused.pin_bit_mask = 1ULL << (active_chan == 0 ? GPIO_NUM_7 : GPIO_NUM_6);
+    unused.mode = GPIO_MODE_DISABLE;
+    unused.pull_up_en = GPIO_PULLUP_DISABLE;
+    unused.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    unused.intr_type = GPIO_INTR_DISABLE;
+    (void)gpio_config(&unused);
+}
+
+esp_err_t switch_shell_touch_channel(int next_chan)
+{
+    if (!s_shell_controller) return ESP_ERR_INVALID_STATE;
+    (void)touch_sensor_stop_continuous_scanning(s_shell_controller);
+    (void)touch_sensor_disable(s_shell_controller);
+    if (s_shell_electrode) {
+        (void)touch_sensor_del_channel(s_shell_electrode);
+        s_shell_electrode = nullptr;
+    }
+    configure_inactive_foil_pin(next_chan);
+    touch_channel_config_t channel{};
+    channel.active_thresh[0] = 800;
+    esp_err_t err = touch_sensor_new_channel(s_shell_controller, next_chan, &channel, &s_shell_electrode);
+    if (err == ESP_OK) err = touch_sensor_enable(s_shell_controller);
+    if (err == ESP_OK) err = touch_sensor_start_continuous_scanning(s_shell_controller);
+    if (err == ESP_OK) {
+        s_shell_active_chan = next_chan;
+        ESP_LOGW("VoCatIO", "Shell touch switched active foil pin to CH%d (GPIO%d)",
+                 next_chan, next_chan == 0 ? 6 : 7);
+    }
+    return err;
+}
 
 constexpr int64_t shell_reaction_end(int64_t started, int64_t released)
 {
@@ -111,23 +160,25 @@ void finish_shell_reaction()
         })) s_shell_reaction_started_us.store(started);
 }
 
-void play_shell_reaction(const char *face)
+void play_shell_reaction(const char *face, bool allow_interrupt = false)
 {
     using Emote = esp_brookesia::service::helper::ExpressionEmote;
-    int64_t idle = 0;
-    if (!s_shell_reaction_started_us.compare_exchange_strong(idle, -1)) return;
-    if (!Display::get_instance().send_display_task([face] {
+    int64_t prev = s_shell_reaction_started_us.load();
+    if (prev < 0) return;
+    if (prev > 0 && (!allow_interrupt || esp_timer_get_time() - prev < kReactionInterruptUs)) return;
+    if (!s_shell_reaction_started_us.compare_exchange_strong(prev, -1)) return;
+    if (!Display::get_instance().send_display_task([face, prev] {
             if (can_show_shell_reaction()) esp_brookesia::expression::Emote::get_instance().set_music_active(false);
             if (!can_show_shell_reaction() || !Emote::is_running() ||
                 !Emote::call_function_async(Emote::FunctionId::SetEmoji, face,
-                [face](esp_brookesia::service::FunctionResult &&result) {
-                    s_shell_reaction_started_us.store(result.success ? esp_timer_get_time() : 0);
+                [face, prev](esp_brookesia::service::FunctionResult &&result) {
+                    s_shell_reaction_started_us.store(result.success ? esp_timer_get_time() : prev);
                     if (result.success) {
                         s_shell_sleeping.store(false);
                         ESP_LOGI("VoCatIO", "Shell expression: %s", face);
                     }
-                })) s_shell_reaction_started_us.store(0);
-        })) s_shell_reaction_started_us.store(0);
+                })) s_shell_reaction_started_us.store(prev);
+        })) s_shell_reaction_started_us.store(prev);
 }
 
 void update_shell_idle(int64_t now)
@@ -166,6 +217,7 @@ void poll_shell_touch(void *)
     static int64_t pressed_us = 0;
     static int64_t contact_us = 0;
     static int64_t first_tap_us = 0;
+    static int64_t last_pet_lift_us = 0;
     static int64_t released_us = 0;
     static int64_t reaction_cycle_us = kLovingCycleUs;
     static int64_t release_threshold = 0;
@@ -174,37 +226,57 @@ void poll_shell_touch(void *)
     static int64_t previous_sample_q8 = 0;
     static unsigned settling = 0;
     static unsigned invalid_samples = 0;
+    static unsigned recovery_attempts = 0;
+    static uint32_t tap_variety = 0;
     static bool waiting_for_release = false;
+    static unsigned uncertain_holds = 0;
+    static int64_t last_loving_trigger_us = 0;
+    static int64_t quiet_since_us = 0;
+    static unsigned stable_samples = 0;
+    static int64_t stable_candidate_q8 = 0;
     const auto now = esp_timer_get_time();
     auto requested = ShellCalibration::Requested;
     if (s_shell_calibration.compare_exchange_strong(requested, ShellCalibration::Collecting)) {
-        settling = invalid_samples = 0;
+        settling = invalid_samples = recovery_attempts = 0;
         waiting_for_release = touched = petting = false;
-        pressed_us = first_tap_us = edge_us = 0;
+        uncertain_holds = stable_samples = 0;
+        last_loving_trigger_us = quiet_since_us = 0;
+        pressed_us = first_tap_us = last_pet_lift_us = edge_us = 0;
         finish_shell_reaction();
         ESP_LOGI("VoCatIO", "Shell touch manual calibration requested");
     }
     uint32_t smooth[TOUCH_SAMPLE_CFG_NUM]{};
-    constexpr unsigned settling_samples = 600000 / kShellPollUs;
-    if (touch_channel_read_data(s_shell_electrode, TOUCH_CHAN_DATA_TYPE_SMOOTH, smooth) != ESP_OK ||
+    constexpr unsigned settling_samples = 300000 / kShellPollUs; // Fast 300 ms baseline settle
+    if (!s_shell_electrode || touch_channel_read_data(s_shell_electrode, TOUCH_CHAN_DATA_TYPE_SMOOTH, smooth) != ESP_OK ||
             smooth[0] == 0 || smooth[0] == UINT16_MAX) {
         settling = 0;
-        edge_us = pressed_us = first_tap_us = 0;
+        edge_us = pressed_us = first_tap_us = last_pet_lift_us = 0;
         if (petting) released_us = now;
         touched = petting = false;
+        uncertain_holds = stable_samples = 0;
         if (invalid_samples == 0) finish_shell_reaction();
         if (++invalid_samples == settling_samples) {
-            auto err = touch_sensor_stop_continuous_scanning(s_shell_controller);
-            if (err == ESP_OK) err = touch_sensor_disable(s_shell_controller);
-            if (err == ESP_OK) err = touch_sensor_enable(s_shell_controller);
-            if (err == ESP_OK) err = touch_sensor_start_continuous_scanning(s_shell_controller);
-            ESP_LOGW("VoCatIO", "Touch scan recovery: %s", esp_err_to_name(err));
+            invalid_samples = 0;
+            ++recovery_attempts;
+            esp_err_t err = ESP_OK;
+            if (recovery_attempts >= 2) {
+                // Failover to the second pin wired to the same copper foil (GPIO6 <-> GPIO7).
+                err = switch_shell_touch_channel(1 - s_shell_active_chan);
+                recovery_attempts = 0;
+            } else {
+                err = touch_sensor_stop_continuous_scanning(s_shell_controller);
+                if (err == ESP_OK) err = touch_sensor_disable(s_shell_controller);
+                if (err == ESP_OK) err = touch_sensor_enable(s_shell_controller);
+                if (err == ESP_OK) err = touch_sensor_start_continuous_scanning(s_shell_controller);
+                ESP_LOGW("VoCatIO", "Touch scan recovery (CH%d): %s", s_shell_active_chan, esp_err_to_name(err));
+            }
         }
         finish_shell_reaction();
         update_shell_idle(now);
         return;
     }
     invalid_samples = 0;
+    recovery_attempts = 0;
 
     const auto sample_q8 = int64_t(smooth[0]) * 256;
     const auto sample_change = std::abs(sample_q8 - previous_sample_q8);
@@ -214,7 +286,20 @@ void poll_shell_touch(void *)
             waiting_for_release = false;
             settling = 0;
             ESP_LOGI("VoCatIO", "Shell touch released after recovery: sample=%lu", (unsigned long)smooth[0]);
+        } else {
+            // A persistent offset can be the new idle reading after moving the pet or changing its power.
+            // Only relearn a stable plateau after the previous gesture has been suppressed.
+            const int64_t stable_band = std::max<int64_t>(8 * 256, 4 * noise_q8);
+            if (!stable_samples || std::abs(sample_q8 - stable_candidate_q8) > stable_band) {
+                stable_candidate_q8 = sample_q8;
+                stable_samples = 1;
+            } else if (++stable_samples >= settling_samples) {
+                waiting_for_release = false;
+                settling = 0;
+                ESP_LOGI("VoCatIO", "Relearning shell idle after repeated hold: sample=%lu", (unsigned long)smooth[0]);
+            }
         }
+        if (!waiting_for_release) uncertain_holds = stable_samples = 0;
         finish_shell_reaction();
         update_shell_idle(now);
         return;
@@ -231,34 +316,56 @@ void poll_shell_touch(void *)
         if (++settling == settling_samples) {
             auto collecting = ShellCalibration::Collecting;
             s_shell_calibration.compare_exchange_strong(collecting, ShellCalibration::Idle);
-            ESP_LOGI("VoCatIO", "Shell touch calibrated: idle=%lld noise=%lld", idle_q8 / 256, noise_q8 / 256);
+            ESP_LOGI("VoCatIO", "Shell touch calibrated (CH%d/GPIO%d): idle=%lld noise=%lld",
+                     s_shell_active_chan, s_shell_active_chan == 0 ? 6 : 7, idle_q8 / 256, noise_q8 / 256);
         }
         return;
     }
-    // The VoCat pad measured roughly 400 counts of startup drift and over 1200 on touch.
+    // Single copper foil shared by 2 pins has slightly higher stray capacitance; use an adaptive
+    // threshold sensitive to gentle pats (~280-450 counts) while rejecting slow thermal/USB drift.
     const auto delta = sample_q8 - idle_q8;
-    const auto press = std::max(idle_q8 / 32, 6 * noise_q8);
+    const auto raw_press = std::max(idle_q8 / 56, 7 * noise_q8);
+    const auto press = std::clamp<int64_t>(raw_press, int64_t(220) * 256, int64_t(520) * 256);
+    const auto quiet_band = std::max(4 * noise_q8, press / 4);
     if (!touched && delta < -press) {
         settling = 0;
-        edge_us = pressed_us = first_tap_us = 0;
+        edge_us = pressed_us = first_tap_us = last_pet_lift_us = 0;
         finish_shell_reaction();
         ESP_LOGI("VoCatIO", "Shell touch recalibrating: sample=%lu idle=%lld", (unsigned long)smooth[0], idle_q8 / 256);
         return;
     }
-    if (touched && now - contact_us >= kShellStuckHoldUs) {
-        waiting_for_release = true;
+    auto anchor_idle_now = [&](const char *reason) {
+        idle_q8 = sample_q8;
+        noise_q8 = std::min(noise_q8, int64_t(12) * 256);
+        waiting_for_release = false;
         touched = petting = false;
-        pressed_us = first_tap_us = edge_us = 0;
-        ESP_LOGW("VoCatIO", "Shell touch held too long: sample=%lu idle=%lld release=%lld",
-                 (unsigned long)smooth[0], idle_q8 / 256, release_threshold / 256);
+        uncertain_holds = stable_samples = 0;
+        last_loving_trigger_us = quiet_since_us = 0;
+        pressed_us = first_tap_us = last_pet_lift_us = edge_us = 0;
         finish_shell_reaction();
+        ESP_LOGW("VoCatIO", "Shell touch re-anchored idle (%s): new_idle=%lu", reason, (unsigned long)smooth[0]);
+    };
+    if (touched && now - contact_us >= kShellStuckHoldUs) {
+        // Two consecutive loving cycles held continuously -> adopt current reading as untouched idle baseline
+        // (normal slow drift tracking continues afterward).
+        anchor_idle_now("2_cycles_continuous_hold");
         return;
     }
     const bool active = delta >= (touched ? release_threshold : press);
+    if (!touched && !active && std::abs(delta) <= quiet_band) {
+        if (!quiet_since_us) quiet_since_us = now;
+        if (now - quiet_since_us >= 1500000) {
+            uncertain_holds = 0;
+            last_loving_trigger_us = 0;
+        }
+    } else {
+        quiet_since_us = 0;
+    }
     if (!touched && !edge_us && !first_tap_us && !active) {
-        const auto idle_delta = std::max(delta, -press / 2);
-        idle_q8 += idle_delta / 320;
-        noise_q8 += (std::min(sample_change, press / 2) - noise_q8) / 320;
+        // Track gentle baseline drift faster in idle (1/160 per 10 ms) so warm hands/USB never cause drift lockout.
+        const auto idle_delta = std::clamp(delta, -press / 2, press / 3);
+        idle_q8 += idle_delta / 160;
+        noise_q8 += (std::min(sample_change, press / 2) - noise_q8) / 200;
     }
     if (active == touched) {
         edge_us = 0;
@@ -266,56 +373,105 @@ void poll_shell_touch(void *)
         edge_us = now;
     } else {
         touched = active;
-        ESP_LOGI("VoCatIO", "Shell touch %s: sample=%lu idle=%lld press=%lld release=%lld",
-                 touched ? "down" : "up", (unsigned long)smooth[0], idle_q8 / 256, press / 256, release_threshold / 256);
+        ESP_LOGI("VoCatIO", "Shell touch %s (CH%d): sample=%lu idle=%lld delta=%lld press=%lld",
+                 touched ? "down" : "up", s_shell_active_chan, (unsigned long)smooth[0],
+                 idle_q8 / 256, delta / 256, press / 256);
         if (touched) {
-            contact_us = edge_us;
-            release_threshold = press / 2;
+            release_threshold = std::max(press * 45 / 100, 4 * noise_q8);
             began_speaking = ai_agents_is_speaking();
-            pressed_us = shell_on_emote() && (began_speaking ||
-                         (!s_shell_reaction_started_us.load() && can_show_shell_reaction())) ? edge_us : 0;
-            if (pressed_us) s_shell_activity_us.store(now);
+            const int64_t rstart = s_shell_reaction_started_us.load();
+            const bool reaction_ready = (rstart == 0) || (rstart > 0 && now - rstart >= kReactionInterruptUs);
+            // If user lifted finger briefly (<320 ms) during stroking/rubbing, resume petting seamlessly!
+            if (last_pet_lift_us && edge_us - last_pet_lift_us <= kPettingBridgeUs &&
+                    !began_speaking && can_show_shell_reaction()) {
+                last_pet_lift_us = 0;
+                first_tap_us = 0;
+                pressed_us = 0;
+                petting = true;
+                released_us = 0;
+                s_shell_activity_us.store(now);
+            } else {
+                contact_us = edge_us;
+                last_pet_lift_us = 0;
+                pressed_us = shell_on_emote() && (began_speaking || (reaction_ready && can_show_shell_reaction()))
+                                 ? edge_us
+                                 : 0;
+                if (pressed_us) s_shell_activity_us.store(now);
+            }
         } else if (petting) {
             petting = false;
+            if (last_loving_trigger_us && now - last_loving_trigger_us <= kConsecutiveTriggerWindowUs) {
+                ++uncertain_holds;
+            } else {
+                uncertain_holds = 1;
+            }
+            last_loving_trigger_us = now;
+            if (uncertain_holds >= 2) {
+                // Triggered happy/loving petting twice in a row -> adopt current reading as untouched idle baseline
+                // so a drifted foil never loops a 3rd time; normal slow idle drift tracking continues afterward.
+                anchor_idle_now("2x_consecutive_loving");
+                return;
+            }
+            last_pet_lift_us = now;
             released_us = now;
             s_shell_activity_us.store(now);
         } else if (pressed_us) {
-            const bool long_press = edge_us - pressed_us >= kPettingHoldUs;
-            if (long_press && shell_on_emote() && ai_agents_is_speaking()) {
+            const int64_t held_us = edge_us - pressed_us;
+            if (held_us >= kInterruptSpeakHoldUs && shell_on_emote() && ai_agents_is_speaking()) {
                 first_tap_us = 0;
                 ai_agents_interrupt_speaking();
             } else if (began_speaking || !can_show_shell_reaction()) {
                 first_tap_us = 0;
-            } else if (long_press) {
+            } else if (held_us >= kPettingHoldUs) {
                 first_tap_us = 0;
+                if (last_loving_trigger_us && now - last_loving_trigger_us <= kConsecutiveTriggerWindowUs) {
+                    ++uncertain_holds;
+                } else {
+                    uncertain_holds = 1;
+                }
+                last_loving_trigger_us = now;
+                if (uncertain_holds >= 2) {
+                    anchor_idle_now("2x_consecutive_hold");
+                    pressed_us = 0;
+                    edge_us = 0;
+                    return;
+                }
                 released_us = edge_us;
                 reaction_cycle_us = kLovingCycleUs;
-                play_shell_reaction("loving");
+                play_shell_reaction("loving", true);
             } else if (first_tap_us && pressed_us - first_tap_us <= kDoubleTapUs) {
                 first_tap_us = 0;
-                reaction_cycle_us = kConfusedCycleUs;
-                play_shell_reaction("confused");
-            } else first_tap_us = edge_us;
+                const bool alt = (tap_variety++ & 1U) != 0;
+                reaction_cycle_us = alt ? kHappyCycleUs : kConfusedCycleUs;
+                play_shell_reaction(alt ? "happy" : "confused", true);
+            } else {
+                first_tap_us = edge_us;
+            }
             pressed_us = 0;
         }
         edge_us = 0;
     }
-    if (active && touched && pressed_us && now - pressed_us >= kPettingHoldUs) {
-        pressed_us = first_tap_us = 0;
+    if (active && touched && pressed_us) {
+        const int64_t held_us = now - pressed_us;
         if (shell_on_emote() && ai_agents_is_speaking()) {
-            ai_agents_interrupt_speaking();
-        } else if (!began_speaking && can_show_shell_reaction()) {
+            if (held_us >= kInterruptSpeakHoldUs) {
+                pressed_us = first_tap_us = 0;
+                ai_agents_interrupt_speaking();
+            }
+        } else if (!began_speaking && held_us >= kPettingHoldUs && can_show_shell_reaction()) {
+            pressed_us = first_tap_us = 0;
             petting = true;
             released_us = 0;
             reaction_cycle_us = kLovingCycleUs;
-            play_shell_reaction("loving");
+            play_shell_reaction("loving", true);
         }
     }
-    // An in-flight press edge must finish debouncing before a single tap is emitted.
     if (!active && !touched && first_tap_us && now - first_tap_us >= kDoubleTapUs) {
         first_tap_us = 0;
-        reaction_cycle_us = kShockedCycleUs;
-        play_shell_reaction("shocked");
+        static constexpr const char *kTapFaces[3] = {"happy", "shocked", "winking"};
+        const uint32_t idx = tap_variety++ % 3U;
+        reaction_cycle_us = (idx == 0) ? kHappyCycleUs : kShockedCycleUs;
+        play_shell_reaction(kTapFaces[idx], true);
     }
     const auto started = s_shell_reaction_started_us.load();
     if (started > 0 && !petting &&
@@ -328,27 +484,25 @@ void poll_shell_touch(void *)
 
 esp_err_t start_shell_touch()
 {
-    // PAD1 and PAD2 may be wired to the same copper foil. Keep PAD2 high impedance.
-    gpio_config_t unused{};
-    unused.pin_bit_mask = 1ULL << GPIO_NUM_7;
-    unused.mode = GPIO_MODE_DISABLE;
-    auto err = gpio_config(&unused);
-    if (err != ESP_OK) return err;
+    // GPIO6 (CH0) and GPIO7 (CH1) are wired to the same copper foil.
+    // Start scanning on CH0 (GPIO6) with GPIO7 strictly high-Z; failover to CH1 automatically if saturated.
+    s_shell_active_chan = 0;
+    configure_inactive_foil_pin(s_shell_active_chan);
 
     touch_sensor_sample_config_t sample[] = {TOUCH_SENSOR_V3_DEFAULT_SAMPLE_CONFIG2(3, 29, 8, 3)};
     const touch_sensor_config_t config = TOUCH_SENSOR_DEFAULT_BASIC_CONFIG(1, sample);
     touch_sensor_handle_t controller = nullptr;
-    err = touch_sensor_new_controller(&config, &controller);
+    auto err = touch_sensor_new_controller(&config, &controller);
     if (err != ESP_OK) return err;
     touch_channel_config_t channel{};
-    channel.active_thresh[0] = 1000;
+    channel.active_thresh[0] = 800;
     const touch_sensor_filter_config_t filter = TOUCH_SENSOR_DEFAULT_FILTER_CONFIG();
     esp_timer_create_args_t timer_args{};
     timer_args.callback = poll_shell_touch;
     timer_args.name = "shell_touch";
     timer_args.skip_unhandled_events = true;
     esp_timer_handle_t timer = nullptr;
-    if ((err = touch_sensor_new_channel(controller, 0, &channel, &s_shell_electrode)) == ESP_OK &&
+    if ((err = touch_sensor_new_channel(controller, s_shell_active_chan, &channel, &s_shell_electrode)) == ESP_OK &&
         (err = touch_sensor_config_filter(controller, &filter)) == ESP_OK &&
         (err = touch_sensor_enable(controller)) == ESP_OK) {
         if ((err = touch_sensor_start_continuous_scanning(controller)) == ESP_OK) {
@@ -401,11 +555,59 @@ static void log_psram(const char *stage)
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
+static void log_settled_system_snapshot()
+{
+    log_psram("settled 18s");
+#if CONFIG_FREERTOS_USE_TRACE_FACILITY && CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+    const UBaseType_t count = uxTaskGetNumberOfTasks();
+    const UBaseType_t cap = count + 6;
+    auto *a0 = static_cast<TaskStatus_t *>(
+        heap_caps_calloc(cap, sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto *a1 = static_cast<TaskStatus_t *>(
+        heap_caps_calloc(cap, sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!a0 || !a1) {
+        heap_caps_free(a0);
+        heap_caps_free(a1);
+        return;
+    }
+    configRUN_TIME_COUNTER_TYPE rt0 = 0, rt1 = 0;
+    const UBaseType_t n0 = uxTaskGetSystemState(a0, cap, &rt0);
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    const UBaseType_t n1 = uxTaskGetSystemState(a1, cap, &rt1);
+    const uint64_t dt = (rt1 > rt0) ? static_cast<uint64_t>(rt1 - rt0) : 1ULL;
+    ESP_LOGI("SYSCHK", "Steady 2s window Tasks=%u (dt=%llu us, %% per single core):",
+             (unsigned)n1, (unsigned long long)dt);
+    for (UBaseType_t i = 0; i < n1; ++i) {
+        const auto &t = a1[i];
+        uint32_t prev_rt = 0;
+        for (UBaseType_t j = 0; j < n0; ++j) {
+            if (a0[j].xHandle == t.xHandle) {
+                prev_rt = a0[j].ulRunTimeCounter;
+                break;
+            }
+        }
+        const uint64_t d_task = (t.ulRunTimeCounter >= prev_rt) ? (t.ulRunTimeCounter - prev_rt) : 0ULL;
+        const unsigned pct10 = static_cast<unsigned>((d_task * 1000ULL) / dt);
+        uint8_t *stk = xTaskGetStackStart(t.xHandle);
+        const char *mem = (stk && esp_ptr_internal(stk)) ? "SRAM" : "PSRAM";
+        const int core = static_cast<int>(xTaskGetCoreID(t.xHandle));
+        if (pct10 >= 5 || strcmp(mem, "SRAM") == 0 || core == 1) {
+            ESP_LOGI("SYSCHK", "  %-16s c=%d p=%2u %-5s hwm=%5u cpu=%3u.%u%%",
+                     t.pcTaskName, core, (unsigned)t.uxCurrentPriority, mem,
+                     (unsigned)t.usStackHighWaterMark, pct10 / 10, pct10 % 10);
+        }
+    }
+    heap_caps_free(a0);
+    heap_caps_free(a1);
+#endif
+}
+
 using namespace esp_brookesia;
 
 static void reset_residual_dma_peripherals_if_soft_boot()
 {
     esp_reset_reason_t reason = esp_reset_reason();
+    ESP_LOGI("Main", "Boot reset reason=%d", (int)reason);
     if (reason == ESP_RST_POWERON || reason == ESP_RST_DEEPSLEEP) {
         return;
     }
@@ -472,6 +674,7 @@ static bool factory_components_present()
 
 extern "C" void app_main(void)
 {
+    netease_trace::init();
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
     // Hold BL low before the LCD and PWM drivers take ownership of GPIO46.
     gpio_set_level(GPIO_NUM_46, 0);
@@ -511,6 +714,7 @@ extern "C" void app_main(void)
     // Flash reads disable the cache on this build. Check from the IDF main
     // task's internal-SRAM stack before starting the PSRAM backend workers.
     const bool factory_ready = factory_components_present();
+    watch_audio::wake_model::init_from_flash();
 
     /* Create a task scheduler for backend usage */
     std::shared_ptr<lib_utils::TaskScheduler> backend_scheduler;
@@ -522,13 +726,13 @@ extern "C" void app_main(void)
             {
                 .name = "BackendWorker1",
                 .core_id = 0,
-                .priority = 6,
+                .priority = 5,
                 .stack_size = 10 * 1024,
             },
             {
                 .name = "BackendWorker2",
                 .core_id = 1,
-                .priority = 6,
+                .priority = 4,
                 .stack_size = 10 * 1024,
             },
         }
@@ -546,9 +750,12 @@ extern "C" void app_main(void)
 
         /* Load persistent runtime settings (music API, camera params, web stream toggle, UI theme). */
         watch_config::init();
+        watch_cloud::monitor_history::init();
         watch_ui::init_theme_id(watch_config::get().ui_theme);
         /* Initialize watch alarms & notification center store (NVS internal-SRAM safe). */
         watch_alarm::AlarmManager::get_instance().init();
+        /* Initialize persistent voice memo store (NVS internal-SRAM safe). */
+        watch_memo::MemoManager::get_instance().init();
         /* Initialize Caiyun Weather service (NVS city list + background refresh). */
         watch_weather::WeatherService::get_instance().init();
 
@@ -582,10 +789,15 @@ extern "C" void app_main(void)
             .factory_components_present = factory_ready,
         });
         backend_scheduler->post_periodic([] {
+            static int settled_ticks = 0;
+            if (++settled_ticks == 9) {
+                log_settled_system_snapshot();
+            }
             static std::atomic_bool queued{false};
             if (!queued.exchange(true) && !Display::get_instance().send_storage_task([] {
                 static uint32_t reported_generation = 0;
                 storage::poll_card();
+                netease_trace::save_previous();
                 const auto generation = storage::sd_generation();
                 if (reported_generation != generation && Display::get_instance().refresh_storage_screens()) {
                     reported_generation = generation;

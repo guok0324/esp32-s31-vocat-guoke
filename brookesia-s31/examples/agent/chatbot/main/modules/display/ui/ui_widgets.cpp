@@ -215,6 +215,15 @@ void eq_height_exec_cb(void *var, int32_t v)
     if (lv_obj_get_style_height(bar, LV_PART_MAIN) != v) lv_obj_set_height(bar, v);
 }
 
+int32_t eq_height_sampled_path(const lv_anim_t *anim)
+{
+    // Sample the decorative bars at about 30 Hz without slowing down touch or transitions.
+    constexpr int32_t kSampleMs = 33;
+    lv_anim_t sample = *anim;
+    if (sample.act_time < sample.duration) sample.act_time -= sample.act_time % kSampleMs;
+    return lv_anim_path_ease_in_out(&sample);
+}
+
 } // namespace
 
 void OrbitalRing::attach(lv_obj_t *parent, int diameter, int width)
@@ -358,7 +367,7 @@ void KineticEq::set_playing(bool playing)
         lv_anim_set_playback_time(&a, kDurMs[i % kMaxBars]);
         lv_anim_set_delay(&a, kDelayMs[i % kMaxBars]);
         lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-        lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+        lv_anim_set_path_cb(&a, eq_height_sampled_path);
         lv_anim_start(&a);
     }
 }

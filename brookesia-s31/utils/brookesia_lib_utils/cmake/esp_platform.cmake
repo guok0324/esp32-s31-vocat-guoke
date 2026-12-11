@@ -15,6 +15,10 @@ target_link_options(${COMPONENT_LIB}
     INTERFACE
         "-Wl,--wrap=pthread_mutex_init"
         "-Wl,--wrap=pthread_mutex_destroy"
+        "-Wl,--wrap=pthread_mutex_lock"
+        "-Wl,--wrap=pthread_mutex_trylock"
+        "-Wl,--wrap=pthread_mutex_timedlock"
+        "-Wl,--wrap=pthread_mutex_unlock"
 )
 
 include(package_manager)

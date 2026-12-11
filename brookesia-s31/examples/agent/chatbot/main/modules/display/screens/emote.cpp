@@ -15,6 +15,7 @@ using EmoteHelper = service::helper::ExpressionEmote;
 
 bool ai_agents_consume_pending_restart();
 void ai_agents_refresh_bt_emote_banner();
+void ai_agents_set_conversation_enabled(bool enabled);
 
 ScreenEmote::ScreenEmote():
     StateBase(BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote))
@@ -32,6 +33,7 @@ bool ScreenEmote::on_enter(const std::string &from_state, const std::string &act
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
     BROOKESIA_LOGI("Entering '%1%' from '%2%' with action '%3%'", get_name(), from_state, action);
+    ai_agents_set_conversation_enabled(true);
 
     // Trigger initial agent start on boot (from_state is empty), or resume a deferred
     // auto-restart that fired while the user was away on another UI screen.

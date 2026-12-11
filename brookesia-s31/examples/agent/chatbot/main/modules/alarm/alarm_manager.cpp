@@ -43,9 +43,46 @@ constexpr const char *kNvsBlobKey = "items_v1";
 constexpr size_t kMaxNotifications = 8;
 constexpr char kAlarmTone[] = "/littlefs/xiaozhi/vocat_alarm.mp3";
 constexpr char kTemporaryTone[] = "/littlefs/xiaozhi/.vocat_alarm.tmp";
+constexpr char kAlarmRingPath[] = "/littlefs/xiaozhi/vocat_alarm_ring_v1.mp3";
+constexpr char kAlarmRingUrl[] = "file://littlefs/xiaozhi/vocat_alarm_ring_v1.mp3";
+constexpr char kTemporaryRing[] = "/littlefs/xiaozhi/.vocat_alarm_ring.tmp";
+constexpr size_t kAlarmRepetitions = 15;
 extern const uint8_t alarm_tone_start[] asm("_binary_vocat_alarm_mp3_start");
 extern const uint8_t alarm_tone_end[] asm("_binary_vocat_alarm_mp3_end");
 std::atomic_bool s_alarm_tone_ready{false};
+std::atomic_bool s_alarm_ring_ready{false};
+
+bool prepare_alarm_ring(size_t clip_size)
+{
+    // The embedded MP3 starts with ID3v2 and has no Xing/Info duration header.
+    constexpr size_t tag_header = 10;
+    if (clip_size <= tag_header || std::memcmp(alarm_tone_start, "ID3", 3) != 0) return false;
+    size_t tag_size = 0;
+    for (size_t i = 6; i < tag_header; ++i) {
+        if (alarm_tone_start[i] & 0x80) return false;
+        tag_size = (tag_size << 7) | alarm_tone_start[i];
+    }
+    const size_t frame_offset = tag_header + tag_size;
+    if (frame_offset + 5 > clip_size || alarm_tone_start[frame_offset] != 0xFF ||
+            (alarm_tone_start[frame_offset + 1] & 0xE0) != 0xE0) return false;
+    const size_t audio_size = clip_size - frame_offset;
+    if (FILE *existing = fopen(kAlarmRingPath, "rb")) {
+        const bool complete = fseek(existing, 0, SEEK_END) == 0 &&
+            ftell(existing) == static_cast<long>(frame_offset + audio_size * kAlarmRepetitions);
+        fclose(existing);
+        if (complete) return true;
+    }
+    FILE *output = fopen(kTemporaryRing, "wb");
+    if (!output) return false;
+    bool written = fwrite(alarm_tone_start, 1, frame_offset, output) == frame_offset;
+    for (size_t i = 0; written && i < kAlarmRepetitions; ++i) {
+        written = fwrite(alarm_tone_start + frame_offset, 1, audio_size, output) == audio_size;
+    }
+    const bool closed = fclose(output) == 0;
+    if (written && closed && rename(kTemporaryRing, kAlarmRingPath) == 0) return true;
+    remove(kTemporaryRing);
+    return false;
+}
 
 #pragma pack(push, 1)
 struct PackedAlarm {
@@ -96,6 +133,7 @@ constexpr uint32_t kBlobMagic = 0x414C4D31; /* "ALM1" */
 std::mutex s_mu;
 std::vector<AlarmItem> s_alarms;
 std::vector<NotificationItem> s_notifications;
+std::vector<ActivityProgress> s_activities;
 uint32_t s_next_notify_id = 1;
 bool s_initialized = false;
 esp_timer_handle_t s_tick_timer = nullptr;
@@ -194,21 +232,50 @@ void AlarmManager::init()
 void AlarmManager::prepare_sound()
 {
     s_alarm_tone_ready.store(watch_config::run_on_internal_stack([] {
+        // Remove obsolete XiaoZhi digit/activation voice clips on OTA-upgraded watches.
+        remove("/littlefs/xiaozhi/activation.mp3");
+        for (int i = 0; i <= 9; ++i) {
+            char legacy[40];
+            std::snprintf(legacy, sizeof(legacy), "/littlefs/xiaozhi/%d.mp3", i);
+            remove(legacy);
+        }
+
         const auto size = static_cast<size_t>(alarm_tone_end - alarm_tone_start);
         if (FILE *old = fopen(kAlarmTone, "rb")) {
             fseek(old, 0, SEEK_END);
             const auto length = ftell(old);
+            bool same = (length == static_cast<long>(size));
+            if (same) {
+                fseek(old, 0, SEEK_SET);
+                uint8_t chunk[256];
+                size_t pos = 0;
+                while (pos < size) {
+                    const size_t want = std::min(sizeof(chunk), size - pos);
+                    if (fread(chunk, 1, want, old) != want || std::memcmp(chunk, alarm_tone_start + pos, want) != 0) {
+                        same = false;
+                        break;
+                    }
+                    pos += want;
+                }
+            }
             fclose(old);
-            if (length == static_cast<long>(size)) return true;
+            if (same) {
+                s_alarm_ring_ready.store(prepare_alarm_ring(size));
+                return true;
+            }
         }
         FILE *file = fopen(kTemporaryTone, "wb");
         if (!file) return false;
         const bool written = fwrite(alarm_tone_start, 1, size, file) == size;
         const bool closed = fclose(file) == 0;
-        if (written && closed && rename(kTemporaryTone, kAlarmTone) == 0) return true;
+        if (written && closed && rename(kTemporaryTone, kAlarmTone) == 0) {
+            s_alarm_ring_ready.store(prepare_alarm_ring(size));
+            return true;
+        }
         remove(kTemporaryTone);
         return false;
     }));
+    if (!s_alarm_ring_ready.load()) ESP_LOGW(TAG, "Alarm continuous tone unavailable, using single clip");
 }
 
 void AlarmManager::load_from_nvs()
@@ -489,12 +556,9 @@ void AlarmManager::trigger_alarm_ring(const AlarmItem &item)
     if (AudioPlaybackHelper::is_running()) {
         AudioHelper::PlayUrlConfig cfg{};
         cfg.interrupt = true;
-        cfg.loop_count = 15;
-        cfg.loop_interval_ms = 1000;
         AudioPlaybackHelper::call_function_async(
             AudioPlaybackHelper::FunctionId::Play,
-            s_alarm_tone_ready.load() ? std::string("file://littlefs/xiaozhi/vocat_alarm.mp3") :
-                std::string("file://littlefs/xiaozhi/0.mp3"),
+            std::string(s_alarm_ring_ready.load() ? kAlarmRingUrl : "file://littlefs/xiaozhi/vocat_alarm.mp3"),
             BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object());
     }
 
@@ -708,6 +772,56 @@ size_t AlarmManager::unread_count() const
 {
     std::lock_guard<std::mutex> lock(s_mu);
     return s_notifications.size();
+}
+
+void AlarmManager::update_activity(const std::string &key, const std::string &title,
+                                   const std::string &detail, int percent, int speed_kbps)
+{
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lock(s_mu);
+    const int64_t now = esp_timer_get_time();
+    for (auto &act : s_activities) {
+        if (act.key == key) {
+            act.title = title;
+            act.detail = detail;
+            act.percent = percent < 0 ? -1 : std::clamp(percent, 0, 100);
+            act.speed_kbps = std::max(0, speed_kbps);
+            act.updated_us = now;
+            return;
+        }
+    }
+    ActivityProgress act{};
+    act.key = key;
+    act.title = title;
+    act.detail = detail;
+    act.percent = percent < 0 ? -1 : std::clamp(percent, 0, 100);
+    act.speed_kbps = std::max(0, speed_kbps);
+    act.updated_us = now;
+    s_activities.insert(s_activities.begin(), std::move(act));
+    if (s_activities.size() > 6) {
+        s_activities.resize(6);
+    }
+}
+
+void AlarmManager::finish_activity(const std::string &key)
+{
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_activities.erase(
+        std::remove_if(s_activities.begin(), s_activities.end(),
+                       [&key](const ActivityProgress &a) { return a.key == key; }),
+        s_activities.end());
+}
+
+std::vector<ActivityProgress> AlarmManager::list_activities() const
+{
+    std::lock_guard<std::mutex> lock(s_mu);
+    const int64_t now = esp_timer_get_time();
+    s_activities.erase(
+        std::remove_if(s_activities.begin(), s_activities.end(),
+                       [now](const ActivityProgress &a) { return now - a.updated_us > 12000000LL; }),
+        s_activities.end());
+    return s_activities;
 }
 
 } // namespace watch_alarm

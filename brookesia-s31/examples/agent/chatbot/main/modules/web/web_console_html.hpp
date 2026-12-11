@@ -457,7 +457,7 @@ input:focus,select:focus{border-color:var(--accent)}
           <button class="btn primary" onclick="searchMusic()">搜索</button>
         </div>
         <div class="list mt" id="mResults">
-          <div class="sub">输入关键词搜索本地 SD 卡歌曲或在线曲库，支持一键在手表播放或下载到 SD 卡。</div>
+          <div class="sub">输入关键词搜索本地 SD 卡歌曲或在线曲库，支持直接在手表播放或下载到 SD 卡。</div>
         </div>
       </div>
     </div>
@@ -630,12 +630,12 @@ function switchTab(name){
 }
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
 
-let statusRequest=0;
+let statusRequestPending=false;
 async function refreshStatus(){
-  const request=++statusRequest;
+  if(uploadingFiles||statusRequestPending) return;
+  statusRequestPending=true;
   try{
     const s=await api('/api/status');
-    if(request!==statusRequest) return;
     q('dotNet').className='dot';
     q('bIp').textContent=s.ip||'--';
     if(q('bWeather')) q('bWeather').textContent=(s.weather&&s.weather.valid)?`${s.weather.city} ${s.weather.temp}°C ${s.weather.skycon_cn}`:'天气 --';
@@ -673,7 +673,9 @@ async function refreshStatus(){
     const fpsTxt=(s.stream_fps&&s.stream_fps>0)?` · ${s.stream_fps.toFixed(1)} fps`:'';
     q('camState').textContent=s.stream_active?('推流中'+fpsTxt):(s.camera_leases?'相机占用':'空闲');
   }catch(e){
-    if(request===statusRequest) q('dotNet').className='dot off';
+    if(!uploadingFiles) q('dotNet').className='dot off';
+  }finally{
+    statusRequestPending=false;
   }
 }
 
@@ -808,7 +810,7 @@ async function loadSdTracks(force){
       <div class="item">
         <div class="meta">
           <div class="name">${i+1}. 🎵 ${esc(c.title)}</div>
-          <div class="desc">${esc(c.source_label||'SD音乐')}</div>
+          <div class="desc">${esc(c.artist||c.source_label||'SD卡音乐')}</div>
         </div>
         <button class="btn sm primary" onclick="playTrack('${esc(c.track_id)}')">播放</button>
       </div>`).join('');
@@ -858,11 +860,13 @@ async function loadDir(dir,quiet=false){
           const isImg=['jpg','jpeg','png','bmp','webp'].includes(ext);
           const isVid=['mp4','webm','mjpg','mjpeg'].includes(ext);
           const icon=isAud?'🎵':isImg?'🖼️':isVid?'🎬':'📄';
+          const isMp4=ext==='mp4';
           const rawUrl='/api/files/raw?path='+encodeURIComponent(full);
           html+=`<div class="item">
             <div class="meta"><div class="name">${icon} ${esc(it.name)}</div><div class="desc">${fmtSize(it.size||0)}</div></div>
             <div class="row">
               ${(isAud||isImg||isVid)?`<button class="btn sm" data-file-preview="${esc(full)}" data-name="${esc(it.name)}" data-kind="${isAud?'aud':isImg?'img':'vid'}">预览</button>`:''}
+              ${isMp4?`<button class="btn sm primary" data-file-mobile="${esc(full)}" data-name="${esc(it.name)}">手机版</button>`:''}
               <a class="btn sm ghost" style="text-decoration:none" href="${rawUrl}&download=1">下载</a>
               <button class="btn sm danger" data-file-delete="${esc(full)}">删除</button>
             </div></div>`;
@@ -879,10 +883,11 @@ async function loadDir(dir,quiet=false){
 q('fileList').addEventListener('click',e=>{
   const button=e.target.closest('button');
   if(!button) return;
-  const {fileOpen,fileDelete,filePreview,name,kind}=button.dataset;
+  const {fileOpen,fileDelete,filePreview,fileMobile,name,kind}=button.dataset;
   if(fileOpen) loadDir(fileOpen);
   if(fileDelete) delPath(fileDelete);
   if(filePreview) previewFile(filePreview,name,kind);
+  if(fileMobile) exportMobileMp4('/api/files/raw?path='+encodeURIComponent(fileMobile),name,button);
 });
 function previewFile(path,name,kind){
   const url='/api/files/raw?path='+encodeURIComponent(path);
@@ -890,12 +895,138 @@ function previewFile(path,name,kind){
   if(kind==='img') q('modalBody').innerHTML=`<img src="${url}">`;
   else if(kind==='aud') q('modalBody').innerHTML=`<audio controls autoplay src="${url}"></audio>`;
   else {
-    const isMp4=name.toLowerCase().endsWith('.mp4')||name.toLowerCase().endsWith('.webm');
-    q('modalBody').innerHTML=isMp4
-      ? `<video controls autoplay src="${url}"></video>`
+    const isMp4=name.toLowerCase().endsWith('.mp4');
+    const isWebm=name.toLowerCase().endsWith('.webm');
+    q('modalBody').innerHTML=(isMp4||isWebm)
+      ? `<video controls autoplay src="${url}"></video>${isMp4?`<div class="sub mt">若浏览器只有声音无画面，可在当前浏览器直接转为手机通用 H.264 MP4（不占用手表性能）：</div><div class="row mt"><button class="btn primary" id="mExpBtn">导出手机兼容 MP4</button><a class="btn ghost" style="text-decoration:none" href="${url}&download=1">下载原文件</a></div>`:''}`
       : `<div class="sub">手表录像为原生 MJPEG 流格式，可直接下载用 VLC / PotPlayer 播放。</div><div class="mt"><a class="btn primary" style="text-decoration:none" href="${url}&download=1">下载视频文件</a></div>`;
+    const expBtn=q('mExpBtn');
+    if(expBtn) expBtn.onclick=()=>exportMobileMp4(url,name,expBtn);
   }
   q('modal').classList.add('open');
+}
+async function exportMobileMp4(url,name,btn){
+  if(typeof VideoEncoder==='undefined'||typeof VideoFrame==='undefined'||typeof createImageBitmap==='undefined'){
+    toast('当前浏览器不支持前端转码，请用 Chrome/Edge 导出或使用云端导出手机版');
+    return;
+  }
+  const origText=btn?btn.textContent:'';
+  if(btn){btn.disabled=true;btn.textContent='读取中...';}
+  try{
+    const resp=await fetch(url);
+    if(!resp.ok) throw new Error('下载失败 '+resp.status);
+    const bytes=new Uint8Array(await resp.arrayBuffer());
+    const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+    const r32=o=>dv.getUint32(o,false), r16=o=>dv.getUint16(o,false), tag=o=>String.fromCharCode(bytes[o],bytes[o+1],bytes[o+2],bytes[o+3]);
+    const boxes=(s,e)=>{const a=[];let p=s;while(p+8<=e){let sz=r32(p),t=tag(p+4),h=8;if(sz===1&&p+16<=e){sz=Number(dv.getBigUint64(p+8,false));h=16;}else if(sz===0)sz=e-p;if(sz<h||p+sz>e)break;a.push({t,s:p,d:p+h,e:p+sz});p+=sz;}return a;};
+    const f1=(l,t)=>l.find(b=>b.t===t);
+    const moov=f1(boxes(0,bytes.length),'moov');
+    if(!moov) throw new Error('不是有效 MP4 文件');
+    let vt=null, at=null;
+    for(const tr of boxes(moov.d,moov.e).filter(b=>b.t==='trak')){
+      const mdia=f1(boxes(tr.d,tr.e),'mdia'); if(!mdia) continue;
+      const mb=boxes(mdia.d,mdia.e), mdhd=f1(mb,'mdhd'), hdlr=f1(mb,'hdlr'), minf=f1(mb,'minf');
+      if(!mdhd||!hdlr||!minf) continue;
+      const mv=bytes[mdhd.d], ts=r32(mdhd.d+(mv===1?20:12));
+      const hType=tag(hdlr.d+8);
+      const stbl=f1(boxes(minf.d,minf.e),'stbl'); if(!stbl) continue;
+      const sb=boxes(stbl.d,stbl.e), stsd=f1(sb,'stsd'), stsz=f1(sb,'stsz'), stco=f1(sb,'stco'), co64=f1(sb,'co64'), stsc=f1(sb,'stsc'), stts=f1(sb,'stts');
+      if(!stsd||!stsz||(!stco&&!co64)||!stsc||!stts) continue;
+      const fixedSz=r32(stsz.d+4), cnt=r32(stsz.d+8), sizes=new Uint32Array(cnt);
+      for(let i=0;i<cnt;i++) sizes[i]=fixedSz||r32(stsz.d+12+i*4);
+      const cOffs=[];
+      if(stco){const n=r32(stco.d+4);for(let i=0;i<n;i++)cOffs.push(r32(stco.d+8+i*4));}
+      else{const n=r32(co64.d+4);for(let i=0;i<n;i++)cOffs.push(Number(dv.getBigUint64(co64.d+8+i*8,false)));}
+      const scN=r32(stsc.d+4), sc=[];
+      for(let i=0;i<scN;i++) sc.push({fc:r32(stsc.d+8+i*12),spc:r32(stsc.d+12+i*12)});
+      const offs=new Uint32Array(cnt); let si=0;
+      for(let ci=0;ci<cOffs.length&&si<cnt;ci++){
+        let spc=1; for(let k=sc.length-1;k>=0;k--){if(ci+1>=sc[k].fc){spc=sc[k].spc;break;}}
+        let cur=cOffs[ci]; for(let j=0;j<spc&&si<cnt;j++){offs[si]=cur;cur+=sizes[si];si++;}
+      }
+      const tsN=r32(stts.d+4), durs=new Uint32Array(cnt); let di=0;
+      for(let i=0;i<tsN&&di<cnt;i++){const c=r32(stts.d+8+i*8),d=r32(stts.d+12+i*8);for(let j=0;j<c&&di<cnt;j++)durs[di++]=d;}
+      const eOff=stsd.d+8, eSz=r32(eOff), eTag=tag(eOff+4), entryRaw=bytes.slice(eOff,eOff+eSz);
+      const samps=[];
+      for(let i=0;i<cnt;i++){if(offs[i]+sizes[i]<=bytes.length)samps.push({data:bytes.subarray(offs[i],offs[i]+sizes[i]),dur:durs[i]||1});}
+      if(hType==='vide'){vt={ts,codec:eTag,w:r16(eOff+32),h:r16(eOff+34),samps};}
+      else if(hType==='soun'){at={ts,codec:eTag,entryRaw,samps};}
+    }
+    if(!vt||!vt.samps.length) throw new Error('未找到视频轨');
+    if(vt.codec==='avc1'||vt.codec==='avc3'){
+      const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([bytes],{type:'video/mp4'}));a.download=name;a.click();
+      toast('已是标准 H.264 格式，已直接下载'); return;
+    }
+    const W=vt.w&~1, H=vt.h&~1, vChunks=[], vMetas=[]; let avcC=null;
+    const enc=new VideoEncoder({
+      output:(ch,meta)=>{const b=new Uint8Array(ch.byteLength);ch.copyTo(b);vChunks.push({data:b,key:ch.type==='key',ts:ch.timestamp,dur:ch.duration||0});if(meta?.decoderConfig?.description&&!avcC)avcC=new Uint8Array(meta.decoderConfig.description);vMetas.push(meta);},
+      error:e=>{throw e;}
+    });
+    const cfg={codec:'avc1.42E01E',width:W,height:H,bitrate:900000,framerate:15,avc:{format:'avc'}};
+    const sup=await VideoEncoder.isConfigSupported(cfg);
+    if(!sup.supported) throw new Error('浏览器不支持 H.264 编码');
+    enc.configure(cfg);
+    let tUs=0;
+    for(let i=0;i<vt.samps.length;i++){
+      if(btn&&i%4===0) btn.textContent=`转码 ${Math.round((i+1)*100/vt.samps.length)}%`;
+      const s=vt.samps[i], dUs=Math.max(1000,Math.round(s.dur*1e6/vt.ts));
+      const bmp=await createImageBitmap(new Blob([s.data],{type:'image/jpeg'}));
+      const vf=new VideoFrame(bmp,{timestamp:tUs,duration:dUs});
+      enc.encode(vf,{keyFrame:i===0||i%30===0});
+      vf.close(); bmp.close(); tUs+=dUs;
+      if(enc.encodeQueueSize>6) await new Promise(r=>setTimeout(r,8));
+    }
+    await enc.flush(); enc.close();
+    if(!vChunks.length||!avcC) throw new Error('H.264 编码未产出有效帧');
+    const cat=(...parts)=>{const n=parts.reduce((a,b)=>a+b.length,0),o=new Uint8Array(n);let p=0;for(const x of parts){o.set(x,p);p+=x.length;}return o;};
+    const u32=v=>new Uint8Array([(v>>>24)&255,(v>>>16)&255,(v>>>8)&255,v&255]);
+    const u16=v=>new Uint8Array([(v>>>8)&255,v&255]);
+    const str=s=>Uint8Array.from(s,c=>c.charCodeAt(0));
+    const box=(t,...p)=>{const b=cat(...p);return cat(u32(b.length+8),str(t),b);};
+    const fbox=(t,v,f,...p)=>box(t,new Uint8Array([v,(f>>>16)&255,(f>>>8)&255,f&255]),...p);
+    const vTs=90000, vDurs=vChunks.map((c,i)=>Math.max(1,Math.round(((i+1<vChunks.length?vChunks[i+1].ts-c.ts:c.dur)||66667)*vTs/1e6)));
+    const vTot=vDurs.reduce((a,b)=>a+b,0), mTs=1000, mDur=Math.max(1,Math.round(vTot*mTs/vTs));
+    const buildTrak=(id,isV,ts,durs,samps,offs,stsdEntry)=>{
+      const tot=durs.reduce((a,b)=>a+b,0), tkDur=Math.max(1,Math.round(tot*mTs/ts));
+      const tkhd=fbox('tkhd',0,3,u32(0),u32(0),u32(id),u32(0),u32(tkDur),new Uint8Array(8),u16(0),u16(0),u16(isV?0:0x0100),u16(0),u32(0x10000),u32(0),u32(0),u32(0),u32(0x10000),u32(0),u32(0),u32(0),u32(0x40000000),u32(isV?W<<16:0),u32(isV?H<<16:0));
+      const mdhd=fbox('mdhd',0,0,u32(0),u32(0),u32(ts),u32(tot),u16(0x55c4),u16(0));
+      const hdlr=fbox('hdlr',0,0,u32(0),str(isV?'vide':'soun'),new Uint8Array(12),new Uint8Array([0]));
+      const mhd=isV?fbox('vmhd',0,1,new Uint8Array(8)):fbox('smhd',0,0,new Uint8Array(4));
+      const dinf=box('dinf',fbox('dref',0,0,u32(1),fbox('url ',0,1)));
+      const stsd=fbox('stsd',0,0,u32(1),stsdEntry);
+      const sttsRuns=[]; for(const d of durs){if(sttsRuns.length&&sttsRuns[sttsRuns.length-1][1]===d)sttsRuns[sttsRuns.length-1][0]++;else sttsRuns.push([1,d]);}
+      const stts=fbox('stts',0,0,u32(sttsRuns.length),...sttsRuns.flatMap(([c,d])=>[u32(c),u32(d)]));
+      const keys=isV?samps.map((s,i)=>s.key?i+1:0).filter(Boolean):[];
+      const stss=isV&&keys.length?fbox('stss',0,0,u32(keys.length),...keys.map(u32)):new Uint8Array(0);
+      const stsc=fbox('stsc',0,0,u32(1),u32(1),u32(1),u32(1));
+      const stsz=fbox('stsz',0,0,u32(0),u32(samps.length),...samps.map(s=>u32(s.data.length)));
+      const stco=fbox('stco',0,0,u32(offs.length),...offs.map(u32));
+      return box('trak',tkhd,box('mdia',mdhd,hdlr,box('minf',mhd,dinf,box('stbl',stsd,stts,stss,stsc,stsz,stco))));
+    };
+    const avcEntry=box('avc1',new Uint8Array(6),u16(1),new Uint8Array(16),u16(W),u16(H),u32(0x480000),u32(0x480000),u32(0),u16(1),new Uint8Array(32),u16(24),u16(0xffff),box('avcC',avcC));
+    const ftyp=box('ftyp',str('isom'),u32(512),str('isom'),str('iso2'),str('avc1'),str('mp41'));
+    const hasA=!!(at&&at.samps.length&&at.entryRaw);
+    const buildMoov=(vBase,aBase)=>{
+      let p=vBase; const vOffs=vChunks.map(c=>{const o=p;p+=c.data.length;return o;});
+      let aTrak=new Uint8Array(0);
+      if(hasA){let ap=aBase;const aOffs=at.samps.map(s=>{const o=ap;ap+=s.data.length;return o;});aTrak=buildTrak(2,false,at.ts,at.samps.map(s=>s.dur),at.samps,aOffs,at.entryRaw);}
+      const mvhd=fbox('mvhd',0,0,u32(0),u32(0),u32(mTs),u32(mDur),u32(0x10000),u16(0x0100),new Uint8Array(10),u32(0x10000),u32(0),u32(0),u32(0),u32(0x10000),u32(0),u32(0),u32(0),u32(0x40000000),new Uint8Array(24),u32(hasA?3:2));
+      return box('moov',mvhd,buildTrak(1,true,vTs,vDurs,vChunks,vOffs,avcEntry),aTrak);
+    };
+    const vBytes=vChunks.reduce((a,c)=>a+c.data.length,0);
+    const m0=buildMoov(0,0), mdatStart=ftyp.length+m0.length+8;
+    const moovOut=buildMoov(mdatStart,mdatStart+vBytes);
+    const mdatPayload=cat(...vChunks.map(c=>c.data),...(hasA?at.samps.map(s=>s.data):[]));
+    const out=cat(ftyp,moovOut,box('mdat',mdatPayload));
+    const dlName=name.replace(/\.mp4$/i,'')+'_mobile.mp4';
+    const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([out],{type:'video/mp4'})); a.download=dlName; a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),15000);
+    toast('手机兼容 MP4 已导出：'+dlName);
+  }catch(e){
+    toast('导出失败：'+(e.message||e));
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent=origText;}
+  }
 }
 function closeModal(){ q('modalBody').innerHTML=''; q('modal').classList.remove('open'); }
 async function mkFolder(){
@@ -944,11 +1075,15 @@ async function uploadFiles(fileList){
           xhr.timeout=0;
           xhr.responseType='json';
           xhr.upload.onprogress=e=>{
-            if(e.lengthComputable) q('upBar').style.width=Math.round(e.loaded*100/e.total)+'%';
+            if(e.lengthComputable && e.total>0){
+              const percent=Math.round(e.loaded*100/e.total);
+              q('upBar').style.width=percent+'%';
+              q('upStatus').textContent=`电脑发送 ${percent}% · ${fmtSize(e.loaded)} / ${fmtSize(e.total)} · ${f.name}`;
+            }
           };
           xhr.upload.onload=()=>{
             row.textContent=`${f.name} · 等待桌宠确认写入`;
-            q('upStatus').textContent=`等待桌宠写入 MicroSD · ${f.name}`;
+            q('upStatus').textContent=`电脑发送完成，等待喵伴确认写入 · ${f.name}`;
           };
           xhr.onload=()=>{
             const result=xhr.response;
@@ -976,11 +1111,11 @@ async function uploadFiles(fileList){
       `成功 ${saved} 个，未确认写入 ${files.length-saved} 个`;
     q('upStatus').textContent=result;
     if(saved) toast(result);
-    refreshStatus();
   }finally{
     uploadingFiles=false;
     q('dropzone').disabled=false;
     q('fileInput').value='';
+    refreshStatus();
   }
 }
 const dz=q('dropzone');

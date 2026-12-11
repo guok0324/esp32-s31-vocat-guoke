@@ -11,6 +11,58 @@
 
 namespace watch_ui {
 
+bool animate_progress(lv_obj_t *target, void *context, int from, int to, uint32_t duration,
+                      lv_anim_custom_exec_cb_t step, lv_anim_completed_cb_t done)
+{
+    lv_anim_delete(target, nullptr);
+    lv_anim_t motion;
+    lv_anim_init(&motion);
+    lv_anim_set_var(&motion, target);
+    lv_anim_set_user_data(&motion, context);
+    lv_anim_set_values(&motion, from, to);
+    lv_anim_set_duration(&motion, duration);
+    lv_anim_set_path_cb(&motion, lv_anim_path_ease_out);
+    lv_anim_set_custom_exec_cb(&motion, step);
+    lv_anim_set_completed_cb(&motion, done);
+    return lv_anim_start(&motion) != nullptr;
+}
+
+void position_card_reveal(lv_obj_t *clip, const lv_area_t &origin, int radius,
+                          int progress, lv_obj_t *content)
+{
+    constexpr int edge = round_ui::kScreenSize;
+    const auto lerp = [progress](int from, int to) { return from + (to - from) * progress / 256; };
+    const int x = lerp(origin.x1, 0);
+    const int y = lerp(origin.y1, 0);
+    lv_obj_set_pos(clip, x, y);
+    lv_obj_set_size(clip, lerp(origin.x2 + 1, edge) - x, lerp(origin.y2 + 1, edge) - y);
+    // Keep a curved leading edge while the sheet grows. At full size the LCD clips the corners.
+    lv_obj_set_style_radius(clip, progress < 256 ? lerp(radius, edge / 2) : 0, 0);
+    if (content) lv_obj_set_pos(content, -x, -y);
+}
+
+void animate_tap(lv_obj_t *target)
+{
+    if (!target || !lv_obj_has_flag(target, LV_OBJ_FLAG_CLICKABLE) ||
+        lv_obj_has_state(target, LV_STATE_DISABLED)) return;
+    const auto width = lv_obj_get_width(target);
+    const auto height = lv_obj_get_height(target);
+    if (width < 20 || height < 18 || width > 260 || height > 120 ||
+        (!lv_obj_check_type(target, &lv_button_class) && lv_obj_get_event_count(target) == 0) ||
+        lv_obj_get_style_transform_width(target, LV_PART_MAIN) != 0) return;
+
+    lv_anim_t motion;
+    lv_anim_init(&motion);
+    lv_anim_set_var(&motion, target);
+    lv_anim_set_duration(&motion, 100);
+    lv_anim_set_values(&motion, -2, 0);
+    lv_anim_set_path_cb(&motion, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&motion, [](void *object, int32_t pixels) {
+        lv_obj_set_style_transform_width(static_cast<lv_obj_t *>(object), pixels, 0);
+    });
+    lv_anim_start(&motion);
+}
+
 void apply_round_dial_drag(lv_obj_t *panel, lv_obj_t *bg_emote, DragAxis axis, int offset)
 {
     if (!panel) return;

@@ -27,6 +27,8 @@ enum class OtaStage {
 struct CloudSnapshot {
     bool connected = false;
     bool bound = false;
+    bool internet_offline = false;
+    bool internet_checking = false;
     bool unbind_pending = false;
     int32_t binding_generation = -1;
     std::string owner;
@@ -37,6 +39,7 @@ struct CloudSnapshot {
     std::string latest_version;
     std::string changelog;
     std::string ota_status;
+    std::string ota_transfer_version;
     int ota_progress = 0;
     size_t ota_total_bytes = 0;
     size_t ota_downloaded_bytes = 0;
@@ -64,9 +67,15 @@ public:
 
     /** Wake loop to reconnect immediately (e.g., user tapped retry in Settings -> Cloud). */
     void reconnect_now();
+    /** Trigger immediate internet reachability & reconnect check when offline. */
+    void probe_internet_now();
+    void note_internet_available();
     bool viewing() const;
     bool viewing_live() const;
-    void end_viewing();
+    bool monitoring_allowed() const;
+    bool set_monitoring_allowed(bool allowed);
+    uint32_t viewing_epoch() const;
+    void end_viewing(const char *reason = "stopped", uint32_t expected_epoch = 0);
     void stop_call_camera();
 
     /** Thread-safe snapshot for Watch About / Settings UI. */
@@ -98,5 +107,13 @@ private:
     CloudClient(const CloudClient &) = delete;
     CloudClient &operator=(const CloudClient &) = delete;
 };
+
+/** Build HMAC-signed cloud audio proxy URL (stream or buffered download), or "" to use direct URL. */
+std::string build_music_proxy_url(const std::string &upstream_url, bool for_download = false);
+
+/** Build HMAC-signed URL for bound-device cloud APIs (e.g. NetEase), or "" if unbound / unsynced. */
+std::string build_signed_device_url(const std::string &path,
+                                    const std::string &extra_query = "",
+                                    const std::string &sign_payload = "");
 
 } // namespace watch_cloud

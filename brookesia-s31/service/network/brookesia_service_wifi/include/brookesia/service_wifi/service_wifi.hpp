@@ -323,6 +323,7 @@ private:
     std::queue<GeneralAction> general_action_ready_queue_;
     lib_utils::TaskSchedulerTaskId general_action_queue_processing_task_ = 0;
     lib_utils::TaskSchedulerTaskId auto_connect_task_ = 0;
+    lib_utils::TaskSchedulerTaskId reconnect_retry_task_ = 0;
 
     /* Direct synchronization for on_stop -> HAL Deinited handshake.
      * We can't go through publish_event() here because ServiceBase::stop() holds a unique

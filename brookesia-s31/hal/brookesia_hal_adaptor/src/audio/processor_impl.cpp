@@ -88,10 +88,13 @@ bool audio_recorder_close_wrapper(audio_recorder_handle_t recorder_handle)
     return true;
 }
 
-void set_recorder_afe_suspended(audio_recorder_handle_t recorder, bool suspended)
+void set_recorder_afe_suspended(audio_recorder_handle_t recorder, bool suspended, bool rearm_wakenet = false)
 {
     esp_gmf_afe_manager_handle_t afe = nullptr;
     if (audio_recorder_get_afe_manager_handle(recorder, &afe) == ESP_OK) {
+        if (rearm_wakenet) {
+            esp_gmf_afe_manager_enable_features(afe, ESP_AFE_FEATURE_WAKENET, true);
+        }
         esp_gmf_afe_manager_suspend(afe, suspended);
     }
 }
@@ -202,15 +205,18 @@ void AudioProcessorCore::reset_rx_decimator()
     rx_cal_logged_ = false;
     std::memset(rx_cal_peak_, 0, sizeof(rx_cal_peak_));
     std::memset(rx_cal_sum_sq_, 0, sizeof(rx_cal_sum_sq_));
+    rx_cal_cross_13_ = 0;
 }
 
 bool AudioProcessorCore::read_and_decimate_48k_to_16k(uint8_t *data, size_t size)
 {
     /* 21-tap linear-phase Hamming low-pass FIR (fc=6.8 kHz @ 48 kHz, Q15 exact sum = 32768).
        Hardware calibration confirmed ES8389 32-bit 2-ch RX carries two 32-bit signed PCM slots
-       (upper 16 bits of each 32-bit word are the significant audio samples). Filtering both
-       32-bit slots in 64-bit precision preserves exact phase alignment and full dynamic range. */
-    static constexpr int64_t kFirCoeff[kDecimTaps] = {
+       whose upper 16 bits hold the active audio samples. Pre-shifting newly arrived 32-bit
+       slots to signed 16-bit range lets the entire 21-tap symmetric FIR execute in single-cycle
+       32-bit RV32IM multiply-accumulate (max |acc| <= 32768 * 42312 = 1.386e9 < INT32_MAX),
+       eliminating 64-bit software multiply overhead on Core 1. */
+    static constexpr int32_t kFirCoeff[kDecimTaps] = {
         42, 117, 162, -21, -558, -1085, -722, 1276, 4641, 7903, 9258,
         7903, 4641, 1276, -722, -1085, -558, -21, 162, 117, 42
     };
@@ -227,28 +233,33 @@ bool AudioProcessorCore::read_and_decimate_48k_to_16k(uint8_t *data, size_t size
     while (remaining_out > 0) {
         const size_t chunk_out = std::min(remaining_out, kDecimMaxOutFrames);
         const size_t chunk_in = chunk_out * 3;
-        auto *in_dst = reinterpret_cast<uint8_t *>(decim_buf_ + kDecimHist * kDecimSlots);
+        int32_t *in_samples = decim_buf_ + kDecimHist * kDecimSlots;
+        auto *in_dst = reinterpret_cast<uint8_t *>(in_samples);
         if (!recorder_iface_->read_data(in_dst, chunk_in * kFrameBytes)) {
             return false;
+        }
+        const size_t new_words = chunk_in * kDecimSlots;
+        for (size_t k = 0; k < new_words; ++k) {
+            in_samples[k] >>= 16;
         }
 
         for (size_t j = 0; j < chunk_out; ++j) {
             const size_t base = j * 3;
             for (size_t ch = 0; ch < kDecimSlots; ++ch) {
-                int64_t acc = static_cast<int64_t>(decim_buf_[(base + 10) * kDecimSlots + ch]) * kFirCoeff[10];
+                int32_t acc = decim_buf_[(base + 10) * kDecimSlots + ch] * kFirCoeff[10];
                 for (size_t t = 0; t < 10; ++t) {
-                    const int64_t pair_sum =
-                        static_cast<int64_t>(decim_buf_[(base + t) * kDecimSlots + ch]) +
-                        static_cast<int64_t>(decim_buf_[(base + 20 - t) * kDecimSlots + ch]);
+                    const int32_t pair_sum =
+                        decim_buf_[(base + t) * kDecimSlots + ch] +
+                        decim_buf_[(base + 20 - t) * kDecimSlots + ch];
                     acc += pair_sum * kFirCoeff[t];
                 }
-                int64_t sample = (acc + 16384) >> 15;
-                if (sample > INT32_MAX) {
-                    sample = INT32_MAX;
-                } else if (sample < INT32_MIN) {
-                    sample = INT32_MIN;
+                int32_t s16 = (acc + 16384) >> 15;
+                if (s16 > INT16_MAX) {
+                    s16 = INT16_MAX;
+                } else if (s16 < INT16_MIN) {
+                    s16 = INT16_MIN;
                 }
-                out32[j * kDecimSlots + ch] = static_cast<int32_t>(sample);
+                out32[j * kDecimSlots + ch] = static_cast<int32_t>(static_cast<uint32_t>(s16) << 16);
             }
 
             if (!rx_cal_logged_) {
@@ -261,6 +272,7 @@ bool AudioProcessorCore::read_and_decimate_48k_to_16k(uint8_t *data, size_t size
                     }
                     rx_cal_sum_sq_[l] += static_cast<uint64_t>(static_cast<int64_t>(v) * v);
                 }
+                rx_cal_cross_13_ += static_cast<int64_t>(lanes[1]) * static_cast<int64_t>(lanes[3]);
             }
         }
 
@@ -280,13 +292,19 @@ bool AudioProcessorCore::read_and_decimate_48k_to_16k(uint8_t *data, size_t size
                 for (size_t l = 0; l < 4; ++l) {
                     rms[l] = static_cast<uint32_t>(std::sqrt(static_cast<double>(rx_cal_sum_sq_[l]) / rx_cal_frames_));
                 }
+                const double denom = std::sqrt(
+                    static_cast<double>(rx_cal_sum_sq_[1]) * static_cast<double>(rx_cal_sum_sq_[3]));
+                const int corr_pct = denom > 1.0
+                    ? static_cast<int>(std::lround((static_cast<double>(rx_cal_cross_13_) / denom) * 100.0))
+                    : 0;
                 BROOKESIA_LOGI(
-                    "RX 48k->16k 32-bit slot calibration (%1% frames): L0(lo=%2%/%3%) L1(hi=%4%/%5%) L2(lo=%6%/%7%) L3(hi=%8%/%9%)",
+                    "RX 48k->16k 32-bit slot calibration (%1% frames): L0(lo=%2%/%3%) L1(hi=%4%/%5%) L2(lo=%6%/%7%) L3(hi=%8%/%9%) corr13=%10%%%",
                     rx_cal_frames_,
                     rx_cal_peak_[0], rms[0],
                     rx_cal_peak_[1], rms[1],
                     rx_cal_peak_[2], rms[2],
-                    rx_cal_peak_[3], rms[3]
+                    rx_cal_peak_[3], rms[3],
+                    corr_pct
                 );
             }
         }
@@ -309,7 +327,10 @@ bool AudioProcessorCore::open_common(audio::PlaybackIface::EventCallback callbac
     if (decimate_48k_to_16k_) {
         target_hw_rate = 48000;
         reset_rx_decimator();
-        BROOKESIA_LOGI("Hi-Fi 48k mode enabled: shared I2S 48000 Hz, AFE decimated 3:1 to 16000 Hz");
+        BROOKESIA_LOGI(
+            "Hi-Fi 48k mode enabled: shared I2S 48000 Hz, AFE decimated 3:1 to 16000 Hz (core=%1%, input=%2%)",
+            static_cast<const void *>(this), static_cast<const void *>(recorder_iface_.get())
+        );
     }
 #endif
     // Player and recorder share an I2S clock. Keep both endpoints on the coordinated hardware format.
@@ -358,6 +379,22 @@ bool AudioProcessorCore::open_common(audio::PlaybackIface::EventCallback callbac
 #endif
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
         if (result) {
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && BROOKESIA_HAL_ADAPTOR_AUDIO_HIFI_48K_MODE
+            // Preserve the wake model's former input level without raising the analog
+            // gain or amplifying the DAC reference used by echo cancellation.
+            if (self->decimate_48k_to_16k_ && self->config_.afe.wakenet.has_value()) {
+                const auto mic = self->recorder_iface_->get_info().mic_layout.find('M');
+                constexpr size_t kLanes = kDecimSlots * 2;
+                if (mic < kLanes) {
+                    auto *pcm = reinterpret_cast<int16_t *>(data);
+                    const size_t frames = static_cast<size_t>(size) / (kLanes * sizeof(int16_t));
+                    for (size_t i = 0; i < frames; ++i) {
+                        int16_t &sample = pcm[i * kLanes + mic];
+                        sample = static_cast<int16_t>(std::clamp<int>(2 * sample, INT16_MIN, INT16_MAX));
+                    }
+                }
+            }
+#endif
             self->on_recorder_input_data(data, size);
         }
 #endif
@@ -396,9 +433,19 @@ bool AudioProcessorCore::open_common(audio::PlaybackIface::EventCallback callbac
         },
         .mic_layout = {0},
     };
-    if (!recorder_info.mic_layout.empty()) {
+    const char *afe_mic_layout = recorder_info.mic_layout.c_str();
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && BROOKESIA_HAL_ADAPTOR_AUDIO_HIFI_48K_MODE
+    if (decimate_48k_to_16k_ && config_.afe.wakenet.has_value() && recorder_info.mic_layout == "NMNR") {
+        // The decimator clears lane 0. Lane 3 has tracked the microphone's gain
+        // and noise floor even with the speaker idle, so keep it out of WakeNet AEC.
+        // Raw capture consumers continue to use the codec's physical lane layout.
+        afe_mic_layout = "RMNN";
+        BROOKESIA_LOGI("Wake AFE uses mic lane 1 and a silent reference");
+    }
+#endif
+    if (*afe_mic_layout) {
         std::strncpy(
-            manager_config.mic_layout, recorder_info.mic_layout.c_str(), sizeof(manager_config.mic_layout) - 1
+            manager_config.mic_layout, afe_mic_layout, sizeof(manager_config.mic_layout) - 1
         );
         manager_config.mic_layout[sizeof(manager_config.mic_layout) - 1] = '\0';
     }
@@ -490,19 +537,22 @@ bool AudioProcessorCore::read_voice_pcm(int16_t *samples, size_t count, int16_t 
     if (!voice_capture_active_ || !is_opened_ || is_encoder_started_ || !decimate_48k_to_16k_ ||
             !samples || count > 320) return false;
     const auto &layout = recorder_iface_->get_info().mic_layout;
-    const auto mic = layout.find('M');
-    const auto ref = layout.find('R');
-    if (mic >= kDecimSlots || (reference && ref >= kDecimSlots)) return false;
+    constexpr size_t kLanesPerFrame = kDecimSlots * 2; // 4 x int16 lanes packed in 2 x int32 I2S slots
+    const auto mic_lane = layout.find('M');
+    const auto ref_lane = layout.find('R');
+    if (mic_lane >= kLanesPerFrame || (reference && ref_lane >= kLanesPerFrame)) return false;
     int32_t pcm[320 * kDecimSlots];
     if (!read_and_decimate_48k_to_16k(reinterpret_cast<uint8_t *>(pcm), count * kDecimSlots * sizeof(int32_t))) return false;
+    const auto *lanes = reinterpret_cast<const int16_t *>(pcm);
     for (size_t i = 0; i < count; ++i) {
-        if (reference) reference[i] = static_cast<int16_t>(pcm[i * kDecimSlots + ref] >> 16);
-        samples[i] = static_cast<int16_t>(pcm[i * kDecimSlots + mic] >> 16);
+        if (reference) reference[i] = lanes[i * kLanesPerFrame + ref_lane];
+        samples[i] = lanes[i * kLanesPerFrame + mic_lane];
     }
     return true;
 #else
     (void)samples;
     (void)count;
+    (void)reference;
     return false;
 #endif
 }
@@ -641,6 +691,7 @@ bool AudioProcessorCore::start_encoder(
 )
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+    std::lock_guard recorder_lock(recorder_mutex_);
 
     if (is_encoder_started()) {
         BROOKESIA_LOGD("Encoder is already running");
@@ -650,9 +701,7 @@ bool AudioProcessorCore::start_encoder(
     if (recorder_parked_) {
         auto parked = AudioProcessorTypeConverter::to_recorder_handle(recorder_handle_);
         if (recorder_config_ == dynamic_config) {
-            if (recorder_config_.enable_afe) set_recorder_afe_suspended(parked, false);
             if (audio_recorder_resume(parked) != ESP_OK) {
-                if (recorder_config_.enable_afe) set_recorder_afe_suspended(parked, true);
                 BROOKESIA_LOGE("Failed to resume parked recorder");
                 return false;
             }
@@ -662,6 +711,9 @@ bool AudioProcessorCore::start_encoder(
             }
             recorder_parked_ = false;
             is_encoder_started_ = true;
+            if (recorder_config_.enable_afe) {
+                set_recorder_afe_suspended(parked, false, config_.afe.wakenet.has_value());
+            }
             BROOKESIA_LOGI("Resumed recorder after raw voice capture");
             return true;
         }
@@ -716,26 +768,23 @@ bool AudioProcessorCore::start_encoder(
 int AudioProcessorCore::read_encoded_data(uint8_t *data, size_t size)
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+    std::lock_guard recorder_lock(recorder_mutex_);
 
-    BROOKESIA_CHECK_FALSE_RETURN(is_encoder_started(), -1, "Encoder is not running");
     BROOKESIA_CHECK_NULL_RETURN(data, -1, "Invalid encoder data buffer");
-    if (size == 0) {
-        return 0;
-    }
-    if (is_encoder_paused()) {
+    if (size == 0 || !is_encoder_started() || is_encoder_paused()) {
         return 0;
     }
 
     auto recorder_handle = AudioProcessorTypeConverter::to_recorder_handle(recorder_handle_);
     BROOKESIA_CHECK_NULL_RETURN(recorder_handle, -1, "Invalid recorder handle");
 
-    int read_ret = audio_recorder_read_data(recorder_handle, data, size);
-    return read_ret;
+    return audio_recorder_try_read_data(recorder_handle, data, size);
 }
 
 void AudioProcessorCore::stop_encoder()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+    std::lock_guard recorder_lock(recorder_mutex_);
 
     if (!recorder_handle_) {
         return;
@@ -990,8 +1039,9 @@ bool AudioPlaybackImpl::open(EventCallback callback)
     }
     try {
         BROOKESIA_THREAD_CONFIG_GUARD({
+            .name = "AudioClose",
             .stack_size = PLAYBACK_CLOSE_THREAD_STACK_SIZE,
-            .stack_in_ext = false,
+            .stack_in_ext = true,
         });
         boost::thread(&AudioPlaybackImpl::run_close_worker, lifecycle, core).detach();
     } catch (const std::exception &error) {

@@ -9,7 +9,18 @@
 #include <cstdio>
 #include <sys/stat.h>
 
+extern "C" uint32_t esp_asp_http_buffer_get_wait_ms() __attribute__((weak));
+
 namespace esp_brookesia::service {
+
+static uint32_t http_wait_ms(const std::string &url)
+{
+    if (esp_asp_http_buffer_get_wait_ms &&
+            (url.starts_with("http://") || url.starts_with("https://"))) {
+        return esp_asp_http_buffer_get_wait_ms();
+    }
+    return 0;
+}
 
 std::string AudioPlayback::get_component_version()
 {
@@ -257,6 +268,9 @@ std::expected<void, std::string> AudioPlayback::function_seek(double position_ms
     if (play_state_ != AudioPlayState::Playing && play_state_ != AudioPlayState::Paused) {
         return std::unexpected("Playback is not active");
     }
+    if (playback_url_.starts_with("http://") || playback_url_.starts_with("https://")) {
+        return std::unexpected("Online audio is not seekable");
+    }
     if (!(duration_ms > 0.0) || position_ms < 0.0) {
         return std::unexpected("Invalid seek parameters");
     }
@@ -319,6 +333,7 @@ std::expected<void, std::string> AudioPlayback::function_seek(double position_ms
     item_elapsed_ms_ = static_cast<int64_t>(target_ms);
     if (play_state_ == AudioPlayState::Playing) {
         item_playing_since_ms_ = get_current_time_ms();
+        http_wait_at_play_ms_ = http_wait_ms(playback_url_);
     }
     BROOKESIA_LOGI("Seeked '%1%' to %2%/%3% ms (byte %4%/%5%)",
                    playback_url_, target_ms, dur_ms, byte_pos, total_size);
@@ -326,12 +341,16 @@ std::expected<void, std::string> AudioPlayback::function_seek(double position_ms
 }
 
 
+int64_t AudioPlayback::playback_elapsed_at(int64_t now_ms) const
+{
+    if (item_playing_since_ms_ == 0) return item_elapsed_ms_;
+    const uint32_t stalled_ms = http_wait_ms(playback_url_) - http_wait_at_play_ms_;
+    return item_elapsed_ms_ + std::max<int64_t>(0, now_ms - item_playing_since_ms_ - stalled_ms);
+}
+
 std::expected<boost::json::object, std::string> AudioPlayback::function_get_playback_status()
 {
-    auto elapsed_ms = item_elapsed_ms_;
-    if (item_playing_since_ms_ > 0) {
-        elapsed_ms += get_current_time_ms() - item_playing_since_ms_;
-    }
+    const auto elapsed_ms = playback_elapsed_at(get_current_time_ms());
     const int64_t stream_bytes = playback_iface_ ? static_cast<int64_t>(playback_iface_->get_stream_size()) : 0;
     return boost::json::object{
         {"url", playback_url_},
@@ -649,13 +668,16 @@ void AudioPlayback::on_playback_event(AudioPlayState event)
         const bool starting = new_state == AudioPlayState::Playing &&
                               (playlist_state_.phase == PlaylistPhase::WaitingToStart ||
                                playlist_state_.phase == PlaylistPhase::StartingItem);
+        const bool startup_failed = new_state == AudioPlayState::Idle &&
+                                    playlist_state_.phase == PlaylistPhase::StartingItem &&
+                                    !stop_for_pending_interrupt_;
         const bool pending_interrupt = new_state == AudioPlayState::Idle &&
                                        stop_for_pending_interrupt_ && pending_interrupt_request_.has_value();
-        if (new_state == play_state_ && !starting && !pending_interrupt && !playback_failed) {
+        if (new_state == play_state_ && !starting && !pending_interrupt && !playback_failed && !startup_failed) {
             return;
         }
         // GMF can fail before Playing, or while an HTTP stream is already active.
-        if (playback_failed) {
+        if (playback_failed || startup_failed) {
             cancel_playlist_scheduled_task();
         }
         const PlaylistPhase playlist_phase = playlist_state_.phase;
@@ -664,9 +686,16 @@ void AudioPlayback::on_playback_event(AudioPlayState event)
         const int64_t now_ms = get_current_time_ms();
         if (new_state == AudioPlayState::Playing) {
             item_playing_since_ms_ = now_ms;
+            http_wait_at_play_ms_ = http_wait_ms(playback_url_);
         } else if (item_playing_since_ms_ > 0) {
-            item_elapsed_ms_ += now_ms - item_playing_since_ms_;
+            item_elapsed_ms_ = playback_elapsed_at(now_ms);
             item_playing_since_ms_ = 0;
+        }
+        if (play_state_ == AudioPlayState::Playing && new_state != AudioPlayState::Playing) {
+            BROOKESIA_LOGI("Playback transition: %1%, source=%2%, elapsed_ms=%3%, pause_requested=%4%",
+                           BROOKESIA_DESCRIBE_TO_STR(event),
+                           playback_url_.starts_with("file://") ? "file" : "stream",
+                           item_elapsed_ms_, pause_requested_);
         }
         play_state_ = new_state;
         if (new_state == AudioPlayState::Paused) {

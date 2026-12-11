@@ -33,12 +33,14 @@ public:
     ScreenAlbum();
     ~ScreenAlbum();
     void on_storage_changed();
+    void on_media_saved();
 
     bool on_enter(const std::string &from_state, const std::string &action) override;
     bool on_exit(const std::string &to_state, const std::string &action) override;
 
     bool is_subview_open() const;
     bool is_zoomed() const { return zoomed_ && view_mode_ == ViewMode::Photo; }
+    bool owns_video_seek_at(const lv_point_t &point) const;
     bool handle_back();
 
 private:
@@ -81,11 +83,15 @@ private:
     void open_media_index(int filtered_idx);
     void show_grid_view(bool animate = false);
     void show_photo_item(const MediaItem &item);
-    void show_video_item(const MediaItem &item);
+    void show_video_item(const MediaItem &item, uint32_t position = 0, bool paused = false, bool keep_fit = false);
     void stop_video_playback();
-    void step_video_frame();
+    void toggle_video_fit_mode();
+    void apply_video_fit();
+    void update_video_time(uint32_t position);
     void set_zoom(bool zoomed);
     void set_hud_visible(bool visible);
+    void schedule_hud_autohide();
+    void cancel_hud_autohide();
     void open_delete_modal();
     void close_delete_modal();
     void confirm_delete_current();
@@ -131,7 +137,10 @@ private:
     std::vector<MediaItem> all_items_;
     std::vector<int> filtered_indices_;
     std::vector<ThumbSlot> thumb_slots_;
+    size_t grid_offset_ = 0;
+    std::shared_ptr<std::atomic<uint32_t>> scan_request_ = std::make_shared<std::atomic<uint32_t>>(0);
     int32_t saved_grid_scroll_y_ = 0;
+    bool rescan_on_grid_ = false;
 
     FilterMode filter_ = FilterMode::All;
     ViewMode view_mode_ = ViewMode::Grid;
@@ -144,10 +153,15 @@ private:
     std::shared_ptr<uint16_t> photo_pixels_;
     lv_image_dsc_t photo_dsc_{};
 
-    std::shared_ptr<media_decoder::MjpgStream> mjpg_stream_;
+    std::shared_ptr<media_decoder::VideoPlayer> video_player_;
+    std::shared_ptr<const uint16_t> video_pixels_;
     lv_image_dsc_t video_dsc_{};
-    lv_timer_t *video_timer_ = nullptr;
+    lv_timer_t *hud_hide_timer_ = nullptr;
     bool video_paused_ = false;
+    bool video_fullscreen_ = false;
+    bool video_ended_ = false;
+    bool video_seeking_ = false;
+    uint32_t video_duration_ms_ = 0;
 
     std::shared_ptr<std::atomic<uint32_t>> decode_request_ = std::make_shared<std::atomic<uint32_t>>(0);
     std::shared_ptr<std::atomic<uint32_t>> thumb_request_ = std::make_shared<std::atomic<uint32_t>>(0);

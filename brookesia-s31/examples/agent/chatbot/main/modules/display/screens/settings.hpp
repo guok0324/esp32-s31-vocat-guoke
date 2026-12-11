@@ -12,6 +12,7 @@
 #include "lvgl.h"
 #include "brookesia/lib_utils/state_base.hpp"
 #include "brookesia/service_manager/event/registry.hpp"
+#include "modules/display/ui/round_keyboard.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
 #include "common.hpp"
 
@@ -41,6 +42,8 @@ public:
     /* Direct sub-page entry (e.g. long-pressing Bluetooth in Control Center):
      * opens directly into Bluetooth and returns straight back to caller on back. */
     void request_direct_bluetooth_page();
+    void request_direct_cloud_page();
+    void request_direct_monitor_page();
     void open_binding_or_update(bool binding, bool already_in_settings);
     bool lan_pairing_open() const { return lan_pair_open_.load(); }
     void show_lan_pairing(bool remote = false);
@@ -51,9 +54,11 @@ private:
         Main,
         Theme,
         Cloud,
+        Monitor,
         XiaoZhi,
         Wifi,
         Bluetooth,
+        BtName,
         Sound,
         Display,
         Ota,
@@ -67,22 +72,27 @@ private:
     void refresh_theme_cards();
     void show_unbind_confirmation(int32_t generation);
     void close_unbind_confirmation();
+    void show_monitor_confirmation();
+    void close_monitor_confirmation();
     void refresh_lan_pairing(bool new_code = false);
     lv_obj_t *create_page(lv_obj_t *parent);
     lv_obj_t *create_group_title(lv_obj_t *parent, const char *text);
     lv_obj_t *create_card(lv_obj_t *parent);
     lv_obj_t *create_row(lv_obj_t *parent, const char *symbol, const char *text, uint32_t tint,
-                         lv_event_cb_t cb, void *user_data, lv_obj_t **value_label);
+                         lv_event_cb_t cb, void *user_data, lv_obj_t **value_label, const lv_font_t *title_font = nullptr);
     lv_obj_t *create_separator(lv_obj_t *parent);
     lv_obj_t *create_sub_header(lv_obj_t *parent, const char *title);
     lv_obj_t *create_slider_page(lv_obj_t *parent, const char *title, uint32_t tint, const char *symbol,
                                  lv_obj_t **value_label, lv_obj_t **minus_btn, lv_obj_t **plus_btn);
-    void show_page(Page page);
+    void show_page(Page page, bool animate = true);
     void refresh_value_labels();
     lv_timer_t *refresh_timer_ = nullptr;
     void refresh_wifi_state();
     void refresh_bluetooth_state();
     void refresh_cloud_and_about();
+    void open_bt_name_editor();
+    void refresh_bt_name_input();
+    void save_bt_name();
 
     /* Service plumbing */
     bool init_wifi();
@@ -116,30 +126,43 @@ private:
     lv_obj_t *page_main_ = nullptr;
     lv_obj_t *page_theme_ = nullptr;
     lv_obj_t *page_cloud_ = nullptr;
+    lv_obj_t *page_monitor_ = nullptr;
     lv_obj_t *page_xiaozhi_ = nullptr;
     lv_obj_t *label_xiaozhi_value_ = nullptr;
     lv_obj_t *label_xiaozhi_code_ = nullptr;
     lv_obj_t *label_xiaozhi_hint_ = nullptr;
     lv_obj_t *page_wifi_ = nullptr;
     lv_obj_t *page_bluetooth_ = nullptr;
+    lv_obj_t *page_bt_name_ = nullptr;
     lv_obj_t *page_sound_ = nullptr;
     lv_obj_t *page_display_ = nullptr;
     lv_obj_t *page_ota_ = nullptr;
     lv_obj_t *page_about_ = nullptr;
+    lv_obj_t *main_list_ = nullptr;
+    lv_obj_t *bt_name_title_lbl_ = nullptr;
+    lv_obj_t *bt_name_field_lbl_ = nullptr;
+    lv_obj_t *bt_name_count_lbl_ = nullptr;
+    watch_ui::RoundKeyboard bt_name_kb_{};
+    std::string bt_name_draft_;
+    bool bt_name_saving_ = false;
 
     lv_obj_t *label_theme_value_ = nullptr;
     lv_obj_t *label_monitor_value_ = nullptr;
+    lv_obj_t *label_monitor_permission_ = nullptr;
+    lv_obj_t *label_music_app_value_ = nullptr;
     lv_obj_t *label_cloud_value_ = nullptr;
     lv_obj_t *label_wifi_value_ = nullptr;
     lv_obj_t *label_bt_value_ = nullptr;
     lv_obj_t *label_sound_value_ = nullptr;
     lv_obj_t *label_display_value_ = nullptr;
+    lv_obj_t *label_cc_ring_value_ = nullptr;
     lv_obj_t *label_shell_calibration_ = nullptr;
     lv_obj_t *label_ota_value_ = nullptr;
     lv_obj_t *theme_cards_[3]{};
     lv_obj_t *theme_checks_[3]{};
     std::vector<lv_obj_t *> themed_pages_;
     std::vector<lv_obj_t *> themed_rows_;
+    std::vector<lv_obj_t *> themed_row_titles_;
     uint32_t theme_listener_ = 0;
     lv_obj_t *label_sound_sub_value_ = nullptr;
     lv_obj_t *cloud_id_card_ = nullptr;
@@ -148,6 +171,7 @@ private:
     lv_obj_t *label_cloud_status_ = nullptr;
     lv_obj_t *btn_cloud_action_ = nullptr;
     lv_obj_t *cloud_unbind_overlay_ = nullptr;
+    lv_obj_t *monitor_confirmation_ = nullptr;
     std::atomic<bool> lan_pair_open_{false};
     bool lan_pair_remote_ = false;
     lv_timer_t *lan_pair_timer_ = nullptr;
