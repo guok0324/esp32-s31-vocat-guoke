@@ -41,6 +41,19 @@ void position_card_reveal(lv_obj_t *clip, const lv_area_t &origin, int radius,
     if (content) lv_obj_set_pos(content, -x, -y);
 }
 
+void position_disc_reveal(lv_obj_t *disc, const lv_area_t &origin, int progress)
+{
+    constexpr int center = round_ui::kScreenSize / 2;
+    const int start_x = (origin.x1 + origin.x2 + 1) / 2;
+    const int start_y = (origin.y1 + origin.y2 + 1) / 2;
+    const int seed = std::clamp<int>(std::min(lv_area_get_width(&origin), lv_area_get_height(&origin)), 20, 72);
+    const int diameter = seed + (round_ui::kScreenSize + 16 - seed) * progress / 256;
+    const int x = start_x + (center - start_x) * progress / 256;
+    const int y = start_y + (center - start_y) * progress / 256;
+    lv_obj_set_size(disc, diameter, diameter);
+    lv_obj_set_pos(disc, x - diameter / 2, y - diameter / 2);
+}
+
 void animate_tap(lv_obj_t *target)
 {
     if (!target || !lv_obj_has_flag(target, LV_OBJ_FLAG_CLICKABLE) ||

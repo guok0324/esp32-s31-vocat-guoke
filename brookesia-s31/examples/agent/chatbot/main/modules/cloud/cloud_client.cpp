@@ -3297,6 +3297,8 @@ void run_cloud_connection()
 {
     int backoff_ms = 2500;
     int64_t last_dns_recovery_us = 0;
+    char last_cloud_peer[INET_ADDRSTRLEN]{};
+    int64_t last_cloud_peer_us = 0;
     while (s_running.load()) {
         s_force_reconnect.store(false);
         s_probe_requested.store(false);
@@ -3334,7 +3336,27 @@ void run_cloud_connection()
         esp_tls_t *tls = esp_tls_init();
         bool conn_ok = false;
         bool dns_failed = false;
-        const bool tls_ok = tls && esp_tls_conn_new_sync(kCloudHost, std::strlen(kCloudHost), kCloudPort, &tls_cfg, tls) == 1;
+        bool tls_ok = tls && esp_tls_conn_new_sync(kCloudHost, std::strlen(kCloudHost), kCloudPort, &tls_cfg, tls) == 1;
+        if (!tls_ok) {
+            esp_tls_error_handle_t error = nullptr;
+            int code = 0;
+            int flags = 0;
+            const auto result = (tls && esp_tls_get_error_handle(tls, &error) == ESP_OK)
+                                ? esp_tls_get_and_clear_last_error(error, &code, &flags) : ESP_FAIL;
+            dns_failed = result == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME;
+            ESP_LOGW(TAG, "Cloud TLS connect failed (%s, tls=%d, flags=%d)", esp_err_to_name(result), code, flags);
+            const int64_t now = esp_timer_get_time();
+            if (dns_failed && last_cloud_peer[0] && now - last_cloud_peer_us < 30 * 60 * 1000000LL) {
+                if (tls) esp_tls_conn_destroy(tls);
+                tls = esp_tls_init();
+                // Use the last verified peer for routing and still send SNI and verify the DNS name.
+                tls_cfg.common_name = kCloudHost;
+                tls_cfg.timeout_ms = 3500;
+                tls_ok = tls && esp_tls_conn_new_sync(last_cloud_peer, std::strlen(last_cloud_peer),
+                                                      kCloudPort, &tls_cfg, tls) == 1;
+                ESP_LOGI(TAG, "Cloud DNS fallback using recent verified peer: %s", tls_ok ? "connected" : "unreachable");
+            }
+        }
         if (tls_ok) {
             CloudClient::get_instance().note_internet_available();
             int fd = -1;
@@ -3344,17 +3366,16 @@ void run_cloud_connection()
             }
             if (ws_handshake(tls)) {
                 conn_ok = true;
+                sockaddr_in peer{};
+                socklen_t size = sizeof(peer);
+                if (!dns_failed && fd >= 0 &&
+                    getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &size) == 0 &&
+                    peer.sin_family == AF_INET && inet_ntop(AF_INET, &peer.sin_addr, last_cloud_peer, sizeof(last_cloud_peer))) {
+                    last_cloud_peer_us = esp_timer_get_time();
+                }
             } else {
                 ESP_LOGW(TAG, "WebSocket handshake failed");
             }
-        } else {
-            esp_tls_error_handle_t error = nullptr;
-            int code = 0;
-            int flags = 0;
-            const auto result = (tls && esp_tls_get_error_handle(tls, &error) == ESP_OK)
-                                ? esp_tls_get_and_clear_last_error(error, &code, &flags) : ESP_FAIL;
-            dns_failed = result == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME;
-            ESP_LOGW(TAG, "Cloud TLS connect failed (%s, tls=%d, flags=%d)", esp_err_to_name(result), code, flags);
         }
 
         if (!conn_ok) {

@@ -23,9 +23,6 @@ public:
 
     bool is_subview_open() const;
     bool can_swipe_left() const;
-    bool can_follow_back(const lv_point_t &point) const;
-    void set_back_drag(int offset);
-    void settle_back_drag(bool commit);
     void handle_swipe_left();
     void handle_back();
     bool owns_drag_at(const lv_point_t &point) const;
@@ -93,12 +90,6 @@ private:
     void build_lyrics_view();
     void build_menu_view();
     lv_obj_t *panel_for(View view) const;
-    static int menu_preview_slot(Tab tab, PlaylistSource source);
-    int menu_back_preview_slot() const;
-    void capture_menu_preview(int slot);
-    void clear_menu_previews();
-    void position_back_drag(int offset);
-    void finish_back_drag(bool commit);
     void build_search_results_view();
     void build_handwriting_view();
     void build_pinyin_view();
@@ -108,15 +99,13 @@ private:
     void destroy_ui();
     void apply_theme_styles();
 
-    void set_view(View v);
+    void set_view(View v, int slide_offset = 0);
     void set_tab(Tab tab);
     void set_vol_popup(bool open, bool animate = true);
     void set_more_popup(bool open, bool animate = false);
     lv_obj_t *make_panel_clip(uint32_t color);
-    void animate_panel(lv_obj_t *clip, lv_obj_t *content, const lv_area_t &origin,
-                       uint32_t color, int radius, bool opening);
+    void animate_panel(lv_obj_t *clip, const lv_area_t &origin, uint32_t color, bool opening);
     void finish_panel_motion(bool commit);
-    void position_lyrics_back(int progress);
     void show_song_actions(const OnlineSong &song);
     void close_song_actions();
     void rebuild_active_tab();
@@ -229,13 +218,7 @@ private:
 
     /* View::Player (Round-screen reference watch layout) */
     lv_obj_t *player_view_ = nullptr;
-    lv_obj_t *back_drag_view_ = nullptr;
-    lv_obj_t *back_underlay_ = nullptr;
-    lv_obj_t *back_preview_ = nullptr;
-    lv_obj_t *back_shade_ = nullptr;
     // Music library, account, and the intermediate list on the current route.
-    lv_draw_buf_t menu_previews_[3]{};
-    bool finishing_back_drag_ = false;
     lv_obj_t *p_title_lbl_ = nullptr;
     lv_obj_t *p_artist_lbl_ = nullptr;
     lv_obj_t *p_badge_lbl_ = nullptr;
@@ -342,10 +325,9 @@ private:
     lv_obj_t *lyrics_clip_ = nullptr;
     lv_obj_t *player_clip_ = nullptr;
     lv_obj_t *motion_clip_ = nullptr;
-    lv_obj_t *motion_content_ = nullptr;
+    lv_obj_t *motion_disc_ = nullptr;
     lv_area_t motion_origin_{};
     uint32_t motion_color_ = 0;
-    int motion_radius_ = 0;
     bool motion_opening_ = false;
     lv_area_t volume_origin_{};
     lv_area_t more_origin_{};
@@ -353,7 +335,6 @@ private:
     lv_area_t player_origin_{};
     bool lyrics_has_origin_ = false;
     bool player_from_pill_ = false;
-    int back_drag_offset_ = 0;
     lv_obj_t *more_dl_lbl_ = nullptr;
     lv_obj_t *song_actions_ = nullptr;
     OnlineSong action_song_{};
@@ -382,6 +363,7 @@ private:
     int daily_view_start_ = 0;
     int32_t browse_scroll_y_ = 0;
     bool has_rendered_tab_ = false;
+    bool menu_returning_ = false;
     PlaylistSource rendered_source_ = PlaylistSource::Liked;
     int64_t rendered_playlist_ = 0;
     bool rebuild_queued_ = false;

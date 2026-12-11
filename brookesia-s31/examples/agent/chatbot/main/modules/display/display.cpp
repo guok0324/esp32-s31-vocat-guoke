@@ -55,9 +55,9 @@
 extern lv_font_t font_ui_14;
 extern lv_font_t font_ui_20;
 extern lv_font_t font_ui_28;
+extern "C" bool brookesia_emote_get_frozen_frame(const uint8_t **data, uint32_t *w, uint32_t *h);
 
 namespace {
-constexpr int kFollowNeteaseBack = 9;
 constexpr int kFollowNotificationContent = 10;
 }
 
@@ -1480,14 +1480,6 @@ void Display::handle_gesture(const GestureInfo &info)
         return;
     }
     if (watch_intercom::foreground_call() || watch_intercom::monitor_page_visible()) {
-        if (follow_mode_.load() == kFollowNeteaseBack) {
-            follow_active_.store(false);
-            follow_mode_.store(0);
-            follow_offset_.store(0);
-            follow_settling_ = false;
-            pending_touch_frame_us_ = 0;
-            screen_netease_->settle_back_drag(false);
-        }
         gesture_consumed_ = true;
         return;
     }
@@ -1531,12 +1523,10 @@ void Display::handle_gesture(const GestureInfo &info)
                 removed = screen_control_center_->dismiss_status_at(info.start_x, info.start_y);
             } else if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease)) {
                 const lv_point_t start{info.start_x, info.start_y};
-                if (screen_netease_->can_follow_back(start)) {
+                if (!screen_netease_->owns_drag_at(start) &&
+                    (!pointer_indev_ || !lv_indev_get_scroll_obj(pointer_indev_))) {
                     cancel_pointer_press();
-                    screen_netease_->handle_back();
-                } else if (!screen_netease_->is_subview_open() && !screen_netease_->owns_drag_at(start)) {
-                    cancel_pointer_press();
-                    pending_touch_frame_us_ = gesture_sample_us_;
+                    if (!screen_netease_->is_subview_open()) pending_touch_frame_us_ = gesture_sample_us_;
                     if (!trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::EdgeScrollRight))) {
                         pending_touch_frame_us_ = 0;
                     }
@@ -1556,7 +1546,11 @@ void Display::handle_gesture(const GestureInfo &info)
                     info.start_x >= 100 && info.start_x < 260 && info.start_y >= 36 && info.start_y < 84) {
                     open_binding_or_update(true);
                 } else if (ai_agents_is_any_music_playing()) {
-                    trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenMusic));
+                    const auto music = media::MusicSession::get_instance().snapshot(false);
+                    const bool netease = music.source == media::MusicSource::Netease ||
+                        (music.source == media::MusicSource::None &&
+                         watch_config::get().default_music_app == watch_config::MusicApp::Netease);
+                    reveal_emote_music(netease ? DisplayAction::OpenNetease : DisplayAction::OpenMusic);
                 } else {
                     const auto ts = timer_snapshot();
                     if ((ts.is_countdown || ts.is_pomodoro) && ts.running && ts.remaining_ms > 0) {
@@ -2253,6 +2247,16 @@ bool Display::start_ui_state_machine()
         } else if (to == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Memo)) {
             memo_entry_screen_ = from;
         }
+        const bool from_music = (from == kMusic && music_motion_app_ == DisplayAction::OpenMusic) ||
+                                (from == kNetease && music_motion_app_ == DisplayAction::OpenNetease);
+        if (from_music && to != kSettings) music_motion_app_ = DisplayAction::Max;
+        if (from == kNotifications) {
+            notification_motion_page_ = esp_timer_get_time() < notification_entry_deadline_us_ ? to : "";
+            notification_entry_deadline_us_ = 0;
+        } else if (to == kNotifications && notification_motion_page_ == from) {
+            notification_motion_page_.clear();
+            animate_caller_reveal(notification_entry_origin_, false, false, {});
+        }
 
         const bool is_emote = (to == kEmote);
         const bool keep_awake = suppress_next_agent_sleep_.exchange(false, std::memory_order_acq_rel);
@@ -2577,6 +2581,16 @@ bool Display::trigger_ui_action(const std::string &action)
         return true;
     }
 
+    const bool returning_music = (cur == kMusic && music_motion_app_ == DisplayAction::OpenMusic) ||
+                                 (cur == kNetease && music_motion_app_ == DisplayAction::OpenNetease);
+    if (returning_music && mapped_action == kBackToEmote) {
+        if (send_display_task([this, cur, mapped_action]() {
+            if (current_screen_name() != cur || reveal_overlay_) return;
+            music_motion_app_ = DisplayAction::Max;
+            auto go_back = [this, mapped_action]() { trigger_ui_action(mapped_action); };
+            if (!animate_caller_reveal(lv_area_t{100, 42, 259, 85}, true, false, go_back)) go_back();
+        })) return true;
+    }
     auto result = ui_state_machine_->trigger_action(mapped_action);
     BROOKESIA_CHECK_FALSE_RETURN(result, false, "Failed to trigger action '%1%' in state '%2%'", mapped_action, cur);
 
@@ -2586,9 +2600,94 @@ bool Display::trigger_ui_action(const std::string &action)
 
 void Display::reveal_action(lv_event_t *event, DisplayAction action)
 {
-    reveal_from(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), [this, action] {
+    auto *anchor = static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+    reveal_from(anchor, [this, action] {
         trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(action));
     });
+}
+
+void Display::reveal_emote_music(DisplayAction action)
+{
+    if (!is_click_allowed() || reveal_overlay_) return;
+    auto finish = [this, action]() {
+        music_motion_app_ = action;
+        if (!trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(action))) {
+            music_motion_app_ = DisplayAction::Max;
+            if (!watch_intercom::overlay_visible()) set_active_source_role(DrawSource::Emote);
+        }
+    };
+    const uint8_t *frame = nullptr;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    if (!brookesia_emote_get_frozen_frame(&frame, &w, &h) || !frame || !w || !h) {
+        finish();
+    } else if (!set_active_source_role(DrawSource::Lvgl, [this, finish]() {
+        if (current_screen_name() != BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) return;
+        if (!animate_caller_reveal(lv_area_t{100, 42, 259, 85}, true, true, finish)) finish();
+    })) {
+        finish();
+    } else {
+        lock_input_for_ms(210);
+    }
+}
+
+bool Display::animate_caller_reveal(const lv_area_t &origin, bool use_emote, bool opening, std::function<void()> finished)
+{
+    if (reveal_overlay_ || watch_intercom::foreground_call() || watch_intercom::monitor_page_visible()) return false;
+    const uint8_t *frame = nullptr;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    if (use_emote && (!brookesia_emote_get_frozen_frame(&frame, &w, &h) || !frame || !w || !h)) return false;
+    auto *overlay = reveal_overlay_ = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(overlay);
+    lv_obj_set_size(overlay, round_ui::kScreenSize, round_ui::kScreenSize);
+    lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(overlay, [](lv_event_t *event) {
+        auto &self = *static_cast<Display *>(lv_event_get_user_data(event));
+        self.reveal_overlay_ = nullptr;
+        self.reveal_open_ = {};
+    }, LV_EVENT_DELETE, this);
+    if (frame) {
+        music_motion_emote_.header.magic = LV_IMAGE_HEADER_MAGIC;
+        music_motion_emote_.header.cf = LV_COLOR_FORMAT_RGB565;
+        music_motion_emote_.header.w = w;
+        music_motion_emote_.header.h = h;
+        music_motion_emote_.header.stride = w * 2;
+        music_motion_emote_.data_size = w * h * 2;
+        music_motion_emote_.data = frame;
+        lv_image_cache_drop(&music_motion_emote_);
+        auto *backdrop = lv_image_create(overlay);
+        lv_image_set_src(backdrop, &music_motion_emote_);
+    }
+    auto *disc = lv_obj_create(overlay);
+    lv_obj_remove_style_all(disc);
+    lv_obj_remove_flag(disc, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(disc, watch_ui::lv_col(watch_ui::theme().bg), 0);
+    lv_obj_set_style_bg_opa(disc, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(disc, LV_RADIUS_CIRCLE, 0);
+    reveal_origin_ = origin;
+    reveal_open_ = std::move(finished);
+    pending_touch_frame_us_ = esp_timer_get_time();
+    constexpr uint32_t duration = 145;
+    lock_input_for_ms(duration + 10);
+    const bool started = watch_ui::animate_progress(disc, this, opening ? 0 : 256, opening ? 256 : 0, duration,
+        [](lv_anim_t *anim, int32_t progress) {
+            auto &self = *static_cast<Display *>(lv_anim_get_user_data(anim));
+            auto *shape = static_cast<lv_obj_t *>(anim->var);
+            if (lv_obj_get_child_count(self.reveal_overlay_) == 2) {
+                watch_ui::position_disc_reveal(shape, self.reveal_origin_, progress);
+            } else {
+                watch_ui::position_card_reveal(shape, self.reveal_origin_, 20, progress);
+            }
+        }, [](lv_anim_t *anim) {
+            auto &self = *static_cast<Display *>(lv_anim_get_user_data(anim));
+            auto done = std::move(self.reveal_open_);
+            lv_obj_delete_delayed(self.reveal_overlay_, 35);
+            if (done && !watch_intercom::foreground_call() && !watch_intercom::monitor_page_visible()) done();
+        });
+    if (!started) lv_obj_delete(overlay);
+    return started;
 }
 
 void Display::reveal_from(lv_obj_t *anchor, std::function<void()> open, uint32_t duration_ms)
@@ -2605,7 +2704,13 @@ void Display::reveal_from(lv_obj_t *anchor, std::function<void()> open, uint32_t
     reveal_color_ = lv_obj_get_style_bg_opa(anchor, LV_PART_MAIN) > LV_OPA_20
                   ? lv_obj_get_style_bg_color(anchor, LV_PART_MAIN)
                   : watch_ui::lv_col(watch_ui::theme().surface_hi);
-    reveal_open_ = std::move(open);
+    reveal_open_ = [this, open = std::move(open), origin = reveal_origin_]() {
+        if (current_screen_name() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Notifications)) {
+            notification_entry_origin_ = origin;
+            notification_entry_deadline_us_ = esp_timer_get_time() + 500000;
+        }
+        if (open) open();
+    };
     pending_touch_frame_us_ = esp_timer_get_time();
     auto *overlay = reveal_overlay_ = lv_obj_create(lv_screen_active());
     lv_obj_remove_style_all(overlay);
@@ -2679,8 +2784,6 @@ void Display::apply_follow_offset(int offset)
         screen_notifications_->set_drag_offset(offset);
     } else if (mode == 7 || mode == 8) {
         screen_minus_one_->set_drag_offset(offset);
-    } else if (mode == kFollowNeteaseBack) {
-        screen_netease_->set_back_drag(offset);
     } else if (mode == kFollowNotificationContent) {
         screen_notifications_->set_short_drag_offset(offset);
     }
@@ -2706,8 +2809,6 @@ bool Display::handle_follow_pressing(const GestureInfo &info)
         static const std::string kNotif = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Notifications);
         static const std::string kMinus = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::MinusOne);
         static const std::string kLauncher = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Launcher);
-        static const std::string kNetease = BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease);
-
         if (cur == kEmote) {
             if (dy <= -kFollowStartPx && ady * 10 > adx * 13) {
                 /* Emote -> pull UP -> ControlCenter follows 1:1 from bottom (+360..0) */
@@ -2833,18 +2934,6 @@ bool Display::handle_follow_pressing(const GestureInfo &info)
                 apply_follow_offset(init_off);
                 return true;
             }
-        } else if (cur == kNetease) {
-            if (dx >= kFollowStartPx && adx * 10 > ady * 15 &&
-                screen_netease_->can_follow_back({info.start_x, info.start_y})) {
-                follow_start_pos_ = info.start_x;
-                follow_mode_.store(kFollowNeteaseBack, std::memory_order_release);
-                follow_active_.store(true, std::memory_order_release);
-                gesture_consumed_ = true;
-                pending_touch_frame_us_ = gesture_sample_us_;
-                cancel_pointer_press();
-                apply_follow_offset(dx);
-                return true;
-            }
         } else if (cur == kLauncher) {
             const bool strong_hor = (dx >= 22 && adx * 10 > ady * 11);
             const bool scrolling_ver = (esp_timer_get_time() - last_scroll_us_.load(std::memory_order_acquire)) < 120000;
@@ -2877,7 +2966,7 @@ bool Display::handle_follow_pressing(const GestureInfo &info)
         off = std::clamp(dy, 0, round_ui::kScreenSize);
     } else if (mode == kFollowNotificationContent) {
         off = std::clamp((info.stop_y - follow_start_pos_) / 2, -36, 36);
-    } else if (mode == 4 || mode == kFollowNeteaseBack) {
+    } else if (mode == 4) {
         const int dx = info.stop_x - follow_start_pos_;
         off = std::clamp(dx, 0, round_ui::kScreenSize);
     } else if (mode == 5) {
@@ -2907,7 +2996,7 @@ void Display::handle_follow_release(const GestureInfo &info)
         delta = follow_start_pos_ - info.stop_x;
     } else if (mode == 3) {
         delta = info.stop_y - follow_start_pos_;
-    } else if (mode == 4 || mode == kFollowNeteaseBack) {
+    } else if (mode == 4) {
         delta = info.stop_x - follow_start_pos_;
     } else if (mode == 5) {
         delta = info.stop_y - follow_start_pos_;
@@ -2942,8 +3031,6 @@ void Display::handle_follow_release(const GestureInfo &info)
             screen_notifications_->settle_drag(commit, mode == 6);
         } else if (mode == 7 || mode == 8) {
             screen_minus_one_->settle_drag(commit, mode == 8);
-        } else if (mode == kFollowNeteaseBack) {
-            screen_netease_->settle_back_drag(commit);
         } else if (mode == kFollowNotificationContent) {
             screen_notifications_->settle_short_drag();
         }
@@ -3001,10 +3088,6 @@ DisplayAction Display::get_ui_action_from_gesture(const GestureInfo &info) const
     }
 
     const lv_point_t start{info.start_x, info.start_y};
-    if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease) &&
-        info.direction == GestureDirection::Right && screen_netease_->can_follow_back(start)) {
-        return DisplayAction::Max;
-    }
     if (current == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Settings)) {
         if (screen_settings_->owns_drag_at(start)) {
             return DisplayAction::Max;

@@ -139,6 +139,7 @@ public:
     bool trigger_ui_action(const std::string &action);
     void reveal_from(lv_obj_t *anchor, std::function<void()> open, uint32_t duration_ms = 155);
     void reveal_action(lv_event_t *event, DisplayAction action);
+    void reveal_emote_music(DisplayAction action);
     bool open_app(const std::string &app_id, std::string &active_app, std::string &error, bool keep_agent_awake = false,
                   std::function<void()> on_open = {});
     void show_music_player(bool bluetooth);
@@ -273,6 +274,12 @@ private:
     lv_area_t reveal_origin_{};
     lv_color_t reveal_color_{};
     std::function<void()> reveal_open_;
+    DisplayAction music_motion_app_ = DisplayAction::Max;
+    lv_image_dsc_t music_motion_emote_{};
+    int64_t notification_entry_deadline_us_ = 0;
+    lv_area_t notification_entry_origin_{};
+    std::string notification_motion_page_;
+    bool animate_caller_reveal(const lv_area_t &origin, bool from_emote, bool opening, std::function<void()> finished);
     std::atomic<int64_t> last_scroll_us_{0};
     bool wait_indev_release_ = false;
     std::atomic<bool> pointer_pressed_{false};

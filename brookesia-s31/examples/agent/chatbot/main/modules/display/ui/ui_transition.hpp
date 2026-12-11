@@ -17,6 +17,7 @@ bool animate_progress(lv_obj_t *target, void *context, int from, int to, uint32_
 
 void position_card_reveal(lv_obj_t *clip, const lv_area_t &origin, int radius,
                           int progress, lv_obj_t *content = nullptr);
+void position_disc_reveal(lv_obj_t *disc, const lv_area_t &origin, int progress);
 
 enum class DragAxis : uint8_t {
     Horizontal = 0, // MinusOne (-360..0) & Launcher (+360..0)

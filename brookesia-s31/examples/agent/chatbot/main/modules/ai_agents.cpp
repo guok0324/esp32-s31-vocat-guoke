@@ -1027,11 +1027,14 @@ void ai_agents_refresh_bt_emote_banner()
             msg = !bt_t.empty() ? ("蓝牙音乐: " + bt_t) : "蓝牙音乐播放中 · 点此进入";
         } else {
             std::string loc_t = s_local_music_title;
-            if (loc_t.empty()) {
-                const auto snap = media::MusicSession::get_instance().snapshot(false);
-                if (!snap.title.empty()) loc_t = snap.title;
+            const auto snap = media::MusicSession::get_instance().snapshot(false);
+            if (snap.source == media::MusicSource::Netease && !snap.current_lyric.empty()) {
+                msg = snap.current_lyric;
+                std::replace_if(msg.begin(), msg.end(), [](char c) { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
+            } else {
+                if (loc_t.empty()) loc_t = snap.title;
+                msg = !loc_t.empty() ? ("正在播放: " + loc_t) : "音乐播放中 · 点此进入";
             }
-            msg = !loc_t.empty() ? ("正在播放: " + loc_t) : "音乐播放中 · 点此进入";
         }
     }
     s_emote_banner.store(EmoteBanner::Activity);

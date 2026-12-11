@@ -568,17 +568,15 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
         self->set_view(View::Player);
         if (self->player_from_pill_) {
             lv_obj_remove_flag(self->menu_view_, LV_OBJ_FLAG_HIDDEN);
-            self->animate_panel(self->player_clip_, self->player_view_, self->player_origin_,
-                                kPlayerBaseColor, 16, true);
+            self->animate_panel(self->player_clip_, self->player_origin_, kPlayerBaseColor, true);
         }
         break;
     case BtnAct::OpenMenu:
         if (self->player_from_pill_ && !lv_obj_has_flag(self->now_pill_, LV_OBJ_FLAG_HIDDEN)) {
             lv_obj_remove_flag(self->menu_view_, LV_OBJ_FLAG_HIDDEN);
-            self->animate_panel(self->player_clip_, self->player_view_, self->player_origin_,
-                                kPlayerBaseColor, 16, false);
+            self->animate_panel(self->player_clip_, self->player_origin_, kPlayerBaseColor, false);
         } else {
-            self->set_view(View::Menu);
+            self->set_view(View::Menu, 16);
             self->set_tab(Tab::Browse);
         }
         break;
@@ -586,8 +584,7 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
         lv_obj_get_coords(tgt, &self->lyrics_origin_);
         self->lyrics_has_origin_ = true;
         self->set_view(View::Lyrics);
-        self->animate_panel(self->lyrics_clip_, self->lyrics_view_, self->lyrics_origin_, 0,
-                            self->more_open_ ? 15 : 10, true);
+        self->animate_panel(self->lyrics_clip_, self->lyrics_origin_, 0, true);
         break;
     }
     case BtnAct::StartQr: self->start_qr_login(); break;
@@ -671,6 +668,7 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
         }
         break;
     case BtnAct::BackPlaylists:
+        self->menu_returning_ = true;
         self->pl_src_ = PlaylistSource::UserPlaylists;
         self->rebuild_active_tab();
         break;
@@ -747,12 +745,12 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
     case BtnAct::OpenHwSearch:
         self->input_query_.clear();
         self->search_return_view_ = View::Menu;
-        self->set_view(View::HandwritingSearch);
+        self->set_view(View::HandwritingSearch, 16);
         break;
     case BtnAct::OpenPinyinSearch:
         self->input_query_.clear();
         self->py_return_view_ = View::Menu;
-        self->set_view(View::PinyinSearch);
+        self->set_view(View::PinyinSearch, 16);
         break;
     case BtnAct::StartVoiceTap:
         if (self->voice_mode_ == 0 && !self->voice_holding_) {
@@ -934,17 +932,8 @@ void ScreenNetease::build_ui()
     build_qr_view();
     build_vol_overlay();
     build_more_overlay();
-    back_preview_ = lv_image_create(root_);
-    lv_obj_remove_flag(back_preview_, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(back_preview_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_center(back_preview_);
-    back_shade_ = lv_obj_create(root_);
-    lv_obj_remove_style_all(back_shade_);
-    lv_obj_remove_flag(back_shade_, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(back_shade_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(back_shade_, 360, 360);
-    lv_obj_set_style_bg_color(back_shade_, lv_color_black(), 0);
-    lv_obj_add_flag(back_shade_, LV_OBJ_FLAG_HIDDEN);
+    motion_disc_ = make_panel_clip(0);
+    lv_obj_set_style_radius(motion_disc_, LV_RADIUS_CIRCLE, 0);
     apply_theme_styles();
 }
 
@@ -1464,7 +1453,7 @@ void ScreenNetease::build_handwriting_view()
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenNetease *>(lv_event_get_user_data(e))) {
             self->py_return_view_ = View::HandwritingSearch;
-            self->set_view(View::PinyinSearch);
+            self->set_view(View::PinyinSearch, 16);
         }
     }, this, BtnAct::Back, nullptr, 17);
     lv_obj_set_pos(py, 224, 256);
@@ -1614,11 +1603,11 @@ void ScreenNetease::build_qr_view()
 
 void ScreenNetease::build_vol_overlay()
 {
-    vol_clip_ = make_panel_clip(kBg);
+    vol_clip_ = make_panel_clip(0);
     vol_overlay_ = lv_obj_create(vol_clip_);
     lv_obj_remove_style_all(vol_overlay_);
     lv_obj_set_size(vol_overlay_, 360, 360);
-    lv_obj_set_style_bg_color(vol_overlay_, col(kBg), 0);
+    lv_obj_set_style_bg_color(vol_overlay_, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(vol_overlay_, LV_OPA_COVER, 0);
     lv_obj_remove_flag(vol_overlay_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(vol_overlay_, LV_OBJ_FLAG_CLICKABLE);
@@ -1626,7 +1615,7 @@ void ScreenNetease::build_vol_overlay()
     lv_obj_add_event_cb(vol_overlay_, on_ui_btn, LV_EVENT_SHORT_CLICKED, this);
 
     center_heading(vol_overlay_, "音量", 46);
-    auto *back = make_clean_btn(vol_overlay_, WI_BACK, kBg, kSurfHi, kNeCrimson, &font_icons,
+    auto *back = make_clean_btn(vol_overlay_, WI_BACK, 0, kSurfHi, kNeCrimson, &font_icons,
                                 34, 34, on_ui_btn, this, BtnAct::VolClose);
     lv_obj_set_pos(back, 78, 39);
     auto *card = lv_obj_create(vol_overlay_);
@@ -1746,9 +1735,7 @@ void ScreenNetease::apply_theme_styles()
 
 void ScreenNetease::destroy_ui()
 {
-    if (back_drag_view_) finish_back_drag(false);
     finish_panel_motion(false);
-    clear_menu_previews();
     has_rendered_tab_ = false;
     rebuild_after_scroll_ = false;
     if (rebuild_queued_) {
@@ -1787,13 +1774,13 @@ void ScreenNetease::destroy_ui()
     py_query_lbl_ = py_hint_lbl_ = nullptr;
     qr_card_ = qr_status_lbl_ = qr_refresh_btn_ = nullptr;
     vol_overlay_ = vol_popup_lbl_ = vol_slider_ = more_overlay_ = more_dl_lbl_ = more_mode_lbl_ = nullptr;
-    more_clip_ = vol_clip_ = player_clip_ = lyrics_clip_ = nullptr;
+    more_clip_ = vol_clip_ = player_clip_ = lyrics_clip_ = motion_disc_ = nullptr;
     download_title_ = download_detail_ = download_progress_ = nullptr;
 }
 
 bool ScreenNetease::is_subview_open() const
 {
-    if (vol_popup_open_ || more_open_ || bind_prompt_overlay_ != nullptr ||
+    if (motion_clip_ || vol_popup_open_ || more_open_ || bind_prompt_overlay_ != nullptr ||
         logout_modal_ != nullptr || unlike_modal_ != nullptr || song_actions_ != nullptr) {
         return true;
     }
@@ -1804,11 +1791,6 @@ bool ScreenNetease::can_swipe_left() const
 {
     return view_ == View::Player && !motion_clip_ && !vol_popup_open_ && !more_open_ &&
            !bind_prompt_overlay_ && !logout_modal_ && !unlike_modal_;
-}
-
-bool ScreenNetease::can_follow_back(const lv_point_t &point) const
-{
-    return is_active_.load() && !motion_clip_ && view_ != View::Player && !owns_drag_at(point);
 }
 
 lv_obj_t *ScreenNetease::panel_for(View view) const
@@ -1825,185 +1807,12 @@ lv_obj_t *ScreenNetease::panel_for(View view) const
     return nullptr;
 }
 
-int ScreenNetease::menu_preview_slot(Tab tab, PlaylistSource source)
-{
-    if (tab == Tab::Browse) return 0;
-    if (tab == Tab::Account) return 1;
-    if (tab == Tab::Charts || tab == Tab::CacheQuality ||
-        (tab == Tab::Playlist && source == PlaylistSource::UserPlaylists)) return 2;
-    return -1;
-}
-
-int ScreenNetease::menu_back_preview_slot() const
-{
-    if (tab_ == Tab::Browse || tab_ == Tab::Queue) return -1;
-    if (tab_ == Tab::Profile || tab_ == Tab::CacheQuality) return 1;
-    if ((tab_ == Tab::Playlist && pl_src_ == PlaylistSource::PlaylistTracks) ||
-        (tab_ == Tab::Downloads && opened_upgrade_progress_)) return 2;
-    return 0;
-}
-
-void ScreenNetease::capture_menu_preview(int slot)
-{
-#if LV_USE_SNAPSHOT
-    // Full-size RGB565. Allocate only when visiting a child of this menu.
-    constexpr uint32_t size = 360;
-    const uint32_t stride = lv_draw_buf_width_to_stride(size, LV_COLOR_FORMAT_RGB565);
-    auto &preview = menu_previews_[slot];
-    if (!preview.data) {
-        auto *pixels = heap_caps_malloc(stride * size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!pixels) return;
-        if (lv_draw_buf_init(&preview, size, size, LV_COLOR_FORMAT_RGB565, stride,
-                             pixels, stride * size) != LV_RESULT_OK) {
-            heap_caps_free(pixels);
-            preview = {};
-            return;
-        }
-    }
-    lv_image_cache_drop(&preview);
-    if (lv_snapshot_take_to_draw_buf(menu_view_, LV_COLOR_FORMAT_RGB565, &preview) != LV_RESULT_OK) {
-        heap_caps_free(preview.data);
-        preview = {};
-    }
-#else
-    (void)slot;
-#endif
-}
-
-void ScreenNetease::clear_menu_previews()
-{
-    if (back_preview_) lv_image_set_src(back_preview_, nullptr);
-    for (auto &preview : menu_previews_) {
-        if (!preview.data) continue;
-        lv_image_cache_drop(&preview);
-        heap_caps_free(preview.data);
-        preview = {};
-    }
-}
-
-void ScreenNetease::set_back_drag(int offset)
-{
-    if (!back_drag_view_) {
-        back_drag_view_ = panel_for(view_);
-        if (!back_drag_view_) return;
-        if (view_ == View::Lyrics && lyrics_has_origin_) {
-            position_back_drag(offset);
-            return;
-        }
-        auto *parent = player_clip_;
-        switch (view_) {
-        case View::Menu: {
-            const int slot = menu_back_preview_slot();
-            if (slot >= 0) {
-                auto &preview = menu_previews_[slot];
-                parent = preview.data ? back_preview_ : nullptr;
-                if (parent) lv_image_set_src(parent, &preview);
-            }
-            lv_obj_stop_scroll_anim(list_container_);
-            break;
-        }
-        case View::SearchResults: parent = panel_for(search_return_view_); break;
-        case View::PinyinSearch: parent = panel_for(py_return_view_); break;
-        case View::HandwritingSearch:
-        case View::QrLogin: parent = menu_view_; break;
-        default: break;
-        }
-        lv_anim_delete(back_drag_view_, nullptr);
-        if (parent && parent != back_drag_view_) {
-            back_underlay_ = parent;
-            if (parent != back_preview_) {
-                lv_anim_delete(parent, nullptr);
-                lv_obj_set_x(parent, 0);
-            }
-            lv_obj_move_background(parent);
-            lv_obj_remove_flag(parent, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_to_index(back_shade_, 1);
-            lv_obj_remove_flag(back_shade_, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-    position_back_drag(offset);
-}
-
-void ScreenNetease::position_back_drag(int offset)
-{
-    back_drag_offset_ = offset;
-    if (back_drag_view_ == lyrics_clip_ && lyrics_has_origin_) {
-        position_lyrics_back(256 - offset * 256 / 360);
-        return;
-    }
-    if (!back_underlay_) return;
-    lv_obj_set_x(back_drag_view_, offset);
-    const int radius = offset == 0 ? 0 : LV_RADIUS_CIRCLE;
-    if (lv_obj_get_style_radius(back_drag_view_, LV_PART_MAIN) != radius) {
-        lv_obj_set_style_radius(back_drag_view_, radius, 0);
-    }
-    const int shade = (56 * (360 - offset) / 360) & ~7;
-    if (lv_obj_get_style_bg_opa(back_shade_, LV_PART_MAIN) != shade) lv_obj_set_style_bg_opa(back_shade_, shade, 0);
-}
-
-void ScreenNetease::finish_back_drag(bool commit)
-{
-    if (!back_drag_view_) return;
-    lv_anim_delete(back_drag_view_, nullptr);
-    position_back_drag(0);
-    back_drag_view_ = nullptr;
-    if (back_underlay_) {
-        lv_obj_add_flag(back_underlay_, LV_OBJ_FLAG_HIDDEN);
-        back_underlay_ = nullptr;
-    }
-    lv_obj_add_flag(back_shade_, LV_OBJ_FLAG_HIDDEN);
-    if (commit && is_active_.load() && lv_screen_active() == root_) {
-        finishing_back_drag_ = true;
-        handle_back();
-        if (rebuild_queued_ && view_ == View::Menu) {
-            lv_async_call_cancel(on_render_tab, this);
-            on_render_tab(this);
-        }
-        finishing_back_drag_ = false;
-    } else if (rebuild_after_scroll_) {
-        rebuild_active_tab();
-    }
-    auto &display = Display::get_instance();
-    display.follow_settling_ = false;
-    display.follow_settling_since_us_ = 0;
-}
-
-void ScreenNetease::settle_back_drag(bool commit)
-{
-    if (!back_drag_view_ || (!back_underlay_ && !(back_drag_view_ == lyrics_clip_ && lyrics_has_origin_))) {
-        if (back_drag_view_) finish_back_drag(commit);
-        else Display::get_instance().follow_settling_ = false;
-        return;
-    }
-    const int from = back_drag_offset_;
-    const int to = commit ? 360 : 0;
-    if (from == to) {
-        finish_back_drag(commit);
-        return;
-    }
-    lv_anim_t motion;
-    lv_anim_init(&motion);
-    lv_anim_set_var(&motion, back_drag_view_);
-    lv_anim_set_user_data(&motion, this);
-    lv_anim_set_values(&motion, from, to);
-    lv_anim_set_duration(&motion, std::clamp(55 + std::abs(to - from) / 5, 65, 115));
-    lv_anim_set_path_cb(&motion, lv_anim_path_ease_out);
-    lv_anim_set_custom_exec_cb(&motion, [](lv_anim_t *anim, int32_t offset) {
-        static_cast<ScreenNetease *>(lv_anim_get_user_data(anim))->position_back_drag(offset);
-    });
-    lv_anim_set_completed_cb(&motion, [](lv_anim_t *anim) {
-        auto *self = static_cast<ScreenNetease *>(lv_anim_get_user_data(anim));
-        self->finish_back_drag(self->back_drag_offset_ != 0);
-    });
-    if (!lv_anim_start(&motion)) finish_back_drag(commit);
-}
-
 void ScreenNetease::handle_swipe_left()
 {
     if (!can_swipe_left()) return;
     player_from_pill_ = false;
     tab_ = Tab::Browse;
-    set_view(View::Menu);
+    set_view(View::Menu, 16);
 }
 
 void ScreenNetease::handle_back()
@@ -2019,8 +1828,8 @@ void ScreenNetease::handle_back()
         return;
     }
     if (view_ == View::Lyrics) {
-        if (lyrics_has_origin_ && !finishing_back_drag_) {
-            animate_panel(lyrics_clip_, lyrics_view_, lyrics_origin_, 0, more_open_ ? 15 : 10, false);
+        if (lyrics_has_origin_) {
+            animate_panel(lyrics_clip_, lyrics_origin_, 0, false);
         } else {
             set_view(View::Player);
         }
@@ -2045,27 +1854,28 @@ void ScreenNetease::handle_back()
     if (view_ == View::QrLogin) {
         stop_qr_timer();
         destroy_qr_widget();
-        set_view(View::Menu);
+        set_view(View::Menu, -16);
         if (watch_cloud::CloudClient::get_instance().snapshot().bound) {
             fetch_status_and_liked(false);
         }
         return;
     }
     if (view_ == View::SearchResults) {
-        set_view(search_return_view_);
+        set_view(search_return_view_, -16);
         return;
     }
     if (view_ == View::PinyinSearch) {
         clear_pinyin_buffer();
-        set_view(py_return_view_);
+        set_view(py_return_view_, -16);
         return;
     }
     if (view_ == View::HandwritingSearch) {
         free_hw_canvas();
-        set_view(View::Menu);
+        set_view(View::Menu, -16);
         return;
     }
     if (view_ == View::Menu) {
+        menu_returning_ = tab_ != Tab::Browse && tab_ != Tab::Queue;
         if (tab_ == Tab::Playlist && pl_src_ == PlaylistSource::PlaylistTracks) {
             if (playlist_from_charts_) set_tab(Tab::Charts);
             else {
@@ -2073,7 +1883,7 @@ void ScreenNetease::handle_back()
                 rebuild_active_tab();
             }
         } else if (tab_ == Tab::Browse || tab_ == Tab::Queue) {
-            set_view(View::Player);
+            set_view(View::Player, -16);
         } else if (tab_ == Tab::Profile || tab_ == Tab::CacheQuality) {
             set_tab(Tab::Account);
         } else if (tab_ == Tab::Downloads && opened_upgrade_progress_) {
@@ -2088,9 +1898,15 @@ void ScreenNetease::handle_back()
 
 bool ScreenNetease::owns_drag_at(const lv_point_t &point) const
 {
-    if (motion_clip_ || vol_popup_open_ || (more_open_ && view_ != View::Lyrics) || progress_dragging_ || voice_holding_ ||
+    if (motion_clip_ || progress_dragging_ || voice_holding_ ||
         unlike_modal_ || logout_modal_ || bind_prompt_overlay_ || song_actions_) {
         return true;
+    }
+    if (vol_popup_open_ && vol_slider_) {
+        lv_area_t area{};
+        lv_obj_get_coords(vol_slider_, &area);
+        return point.x >= area.x1 - 16 && point.x <= area.x2 + 16 &&
+               point.y >= area.y1 - 16 && point.y <= area.y2 + 16;
     }
     if (view_ == View::HandwritingSearch && hw_pad_img_) {
         lv_area_t area{};
@@ -2140,16 +1956,6 @@ bool ScreenNetease::on_exit(const std::string &to_state, const std::string &acti
 {
     ESP_LOGI(TAG, "Exiting Netease to '%s' action '%s'", to_state.c_str(), action.c_str());
     is_active_.store(false, std::memory_order_release);
-    if (back_drag_view_) {
-        finish_back_drag(false);
-        auto &display = Display::get_instance();
-        display.follow_active_.store(false, std::memory_order_release);
-        display.follow_mode_.store(0, std::memory_order_relaxed);
-        display.follow_offset_.store(0, std::memory_order_relaxed);
-        display.follow_settling_ = false;
-        display.pending_touch_frame_us_ = 0;
-    }
-    clear_menu_previews();
     finish_panel_motion(false);
     player_from_pill_ = false;
     reset_voice_ui(voice_holding_ || voice_mode_ != 0);
@@ -2172,7 +1978,7 @@ bool ScreenNetease::on_exit(const std::string &to_state, const std::string &acti
     clear_pinyin_buffer();
 
     const bool keep_bg_sync = (play_state_ == 1 || expect_auto_next_) &&
-                              (active_is_online_ || !lyrics_.empty());
+        (active_is_online_ || !lyrics_.empty() || current_local_.url.starts_with("file://sdcard/music/netease/"));
     if (refresh_timer_) {
         if (keep_bg_sync) {
             lv_timer_set_period(refresh_timer_, 700);
@@ -2184,7 +1990,7 @@ bool ScreenNetease::on_exit(const std::string &to_state, const std::string &acti
     return true;
 }
 
-void ScreenNetease::set_view(View v)
+void ScreenNetease::set_view(View v, int slide_offset)
 {
     const View prev = view_;
     if (prev != v) finish_panel_motion(false);
@@ -2241,6 +2047,12 @@ void ScreenNetease::set_view(View v)
         update_input_bars();
     }
     if (prev != v) lv_obj_invalidate(root_);
+    if (prev != v && slide_offset != 0) {
+        auto &display = Display::get_instance();
+        display.pending_touch_frame_us_ = esp_timer_get_time();
+        display.lock_input_for_ms(120);
+        watch_ui::slide_in_panel_x(panel_for(v), slide_offset, 110);
+    }
 }
 
 void ScreenNetease::set_tab(Tab tab)
@@ -2275,32 +2087,33 @@ lv_obj_t *ScreenNetease::make_panel_clip(uint32_t color)
     return clip;
 }
 
-void ScreenNetease::animate_panel(lv_obj_t *clip, lv_obj_t *content, const lv_area_t &origin,
-                                 uint32_t color, int radius, bool opening)
+void ScreenNetease::animate_panel(lv_obj_t *clip, const lv_area_t &origin, uint32_t color, bool opening)
 {
     finish_panel_motion(false);
     motion_clip_ = clip;
-    motion_content_ = content;
     motion_origin_ = origin;
-    motion_radius_ = radius;
     motion_color_ = color;
     motion_opening_ = opening;
-    lv_obj_move_foreground(clip);
-    lv_obj_remove_flag(clip, LV_OBJ_FLAG_HIDDEN);
-    const uint32_t duration = opening ? 170 : 150;
+    lv_anim_delete(clip, nullptr);
+    lv_obj_set_x(clip, 0);
+    lv_obj_add_flag(clip, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_radius(motion_disc_, LV_RADIUS_CIRCLE, 0);
+    lv_obj_move_foreground(motion_disc_);
+    lv_obj_remove_flag(motion_disc_, LV_OBJ_FLAG_HIDDEN);
+    const uint32_t duration = opening ? 170 : 145;
     auto &display = Display::get_instance();
     display.pending_touch_frame_us_ = esp_timer_get_time();
     display.lock_input_for_ms(duration + 10);
-    if (!watch_ui::animate_progress(clip, this, opening ? 0 : 256, opening ? 256 : 0, duration,
+    if (!watch_ui::animate_progress(motion_disc_, this, opening ? 0 : 256, opening ? 256 : 0, duration,
             [](lv_anim_t *anim, int32_t progress) {
                 auto &self = *static_cast<ScreenNetease *>(lv_anim_get_user_data(anim));
-                auto *body = self.motion_content_;
-                lv_obj_set_flag(body, LV_OBJ_FLAG_HIDDEN, progress < 36);
-                watch_ui::position_card_reveal(self.motion_clip_, self.motion_origin_,
-                                               self.motion_radius_, progress, body);
-                const int blend = std::min<int32_t>(progress * 4, 255);
-                lv_obj_set_style_bg_color(self.motion_clip_,
-                    lv_color_mix(col(self.motion_color_), col(kPlayingRow), blend), 0);
+                if (self.motion_clip_ == self.lyrics_clip_) {
+                    watch_ui::position_disc_reveal(self.motion_disc_, self.motion_origin_, progress);
+                } else {
+                    watch_ui::position_card_reveal(self.motion_disc_, self.motion_origin_, 20, progress);
+                }
+                lv_obj_set_style_bg_color(self.motion_disc_,
+                    lv_color_mix(col(self.motion_color_), col(kPlayingRow), progress * 255 / 256), 0);
             }, [](lv_anim_t *anim) {
                 static_cast<ScreenNetease *>(lv_anim_get_user_data(anim))->finish_panel_motion(true);
             })) finish_panel_motion(true);
@@ -2310,25 +2123,27 @@ void ScreenNetease::finish_panel_motion(bool commit)
 {
     if (!motion_clip_) return;
     auto *clip = motion_clip_;
-    auto *content = motion_content_;
-    motion_clip_ = motion_content_ = nullptr;
-    lv_anim_delete(clip, nullptr);
-    lv_obj_remove_flag(content, LV_OBJ_FLAG_HIDDEN);
-    watch_ui::position_card_reveal(clip, motion_origin_, motion_radius_, 256, content);
-    lv_obj_set_style_bg_color(clip, col(motion_color_), 0);
+    motion_clip_ = nullptr;
+    lv_anim_delete(motion_disc_, nullptr);
+    lv_obj_add_flag(motion_disc_, LV_OBJ_FLAG_HIDDEN);
     if (clip == player_clip_) {
         if (commit && !motion_opening_) set_view(View::Menu);
-        else if (view_ == View::Player) lv_obj_add_flag(menu_view_, LV_OBJ_FLAG_HIDDEN);
+        else if (view_ == View::Player) {
+            lv_obj_add_flag(menu_view_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(clip, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(clip);
+        }
     } else if (clip == lyrics_clip_) {
         if (commit && !motion_opening_) set_view(View::Player);
+        else if (view_ == View::Lyrics) {
+            lv_obj_remove_flag(clip, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(clip);
+        }
     } else {
-        lv_obj_set_flag(clip, LV_OBJ_FLAG_HIDDEN, clip == more_clip_ ? !more_open_ : !vol_popup_open_);
+        const bool visible = clip == more_clip_ ? more_open_ : vol_popup_open_;
+        lv_obj_set_flag(clip, LV_OBJ_FLAG_HIDDEN, !visible);
+        if (visible) lv_obj_move_foreground(clip);
     }
-}
-
-void ScreenNetease::position_lyrics_back(int progress)
-{
-    watch_ui::position_card_reveal(lyrics_clip_, lyrics_origin_, more_open_ ? 15 : 10, progress, lyrics_view_);
 }
 
 void ScreenNetease::set_vol_popup(bool open, bool animate)
@@ -2343,7 +2158,7 @@ void ScreenNetease::set_vol_popup(bool open, bool animate)
         set_volume_direct(volume_, false);
     }
     if (changed && animate && view_ == View::Player && is_active_.load() && lv_screen_active() == root_) {
-        animate_panel(vol_clip_, vol_overlay_, volume_origin_, kBg, 20, open);
+        animate_panel(vol_clip_, volume_origin_, 0, open);
     } else {
         lv_obj_set_flag(vol_clip_, LV_OBJ_FLAG_HIDDEN, !open);
     }
@@ -2357,7 +2172,7 @@ void ScreenNetease::set_more_popup(bool open, bool animate)
     if (!more_clip_) return;
     if (open && changed) lv_obj_get_coords(more_btn_, &more_origin_);
     if (changed && animate && view_ == View::Player && is_active_.load() && lv_screen_active() == root_) {
-        animate_panel(more_clip_, more_overlay_, more_origin_, 0, 20, open);
+        animate_panel(more_clip_, more_origin_, 0, open);
     } else if (motion_clip_ != more_clip_) {
         lv_obj_set_flag(more_clip_, LV_OBJ_FLAG_HIDDEN, !open);
     }
@@ -2464,18 +2279,25 @@ void ScreenNetease::on_render_tab(void *arg)
     if (!self->is_active_.load() || self->view_ != View::Menu || !self->list_container_) return;
     const bool same = self->rendered_tab_matches();
     if (same && self->tab_ == Tab::Browse) {
+        self->menu_returning_ = false;
         self->rebuild_after_scroll_ = false;
         lv_obj_remove_flag(self->list_container_, LV_OBJ_FLAG_HIDDEN);
         self->update_now_playing_pill();
         return;
     }
-    if (self->back_drag_view_ || (same && (Display::get_instance().pointer_pressed_ ||
-                                         lv_obj_is_scrolling(self->list_container_)))) {
+    if (same && (Display::get_instance().pointer_pressed_ || lv_obj_is_scrolling(self->list_container_))) {
         self->rebuild_after_scroll_ = true;
         return;
     }
     self->rebuild_after_scroll_ = false;
-    const bool change_page = !same && self->has_rendered_tab_;
+    const auto in_settings = [](Tab tab) {
+        return tab == Tab::Account || tab == Tab::Profile || tab == Tab::CacheQuality;
+    };
+    const bool change_page = self->has_rendered_tab_ &&
+        (self->tab_ != self->rendered_tab_ || self->pl_src_ != self->rendered_source_ ||
+         self->selected_pl_id_ != self->rendered_playlist_) &&
+        !in_settings(self->tab_) && !in_settings(self->rendered_tab_);
+    const bool returning = std::exchange(self->menu_returning_, false);
     if (!same && self->has_rendered_tab_ && self->rendered_tab_ == Tab::Browse) {
         self->browse_scroll_y_ = std::max<int32_t>(0, lv_obj_get_scroll_y(self->list_container_));
     }
@@ -2483,11 +2305,6 @@ void ScreenNetease::on_render_tab(void *arg)
         auto &display = Display::get_instance();
         if (display.pointer_pressed_ || lv_obj_is_scrolling(self->list_container_)) display.cancel_pointer_press();
         lv_obj_stop_scroll_anim(self->list_container_);
-        const int slot = self->menu_back_preview_slot();
-        if (change_page && !self->finishing_back_drag_ && slot >= 0 &&
-            slot == menu_preview_slot(self->rendered_tab_, self->rendered_source_)) {
-            self->capture_menu_preview(slot);
-        }
     }
     const int y = same ? lv_obj_get_scroll_y(self->list_container_)
                       : self->tab_ == Tab::Browse ? self->browse_scroll_y_ : 0;
@@ -2504,6 +2321,12 @@ void ScreenNetease::on_render_tab(void *arg)
     self->has_rendered_tab_ = true;
     netease_trace::mark(netease_trace::Step::RebuildEnd, static_cast<int>(self->tab_));
     if (!same) lv_obj_invalidate(self->menu_view_);
+    if (change_page) {
+        auto &display = Display::get_instance();
+        display.pending_touch_frame_us_ = esp_timer_get_time();
+        display.lock_input_for_ms(110);
+        watch_ui::slide_in_x(self->list_container_, returning ? -12 : 12, 105);
+    }
 }
 
 void ScreenNetease::render_active_tab()
@@ -4876,7 +4699,7 @@ void ScreenNetease::show_voice_search(std::string query, std::vector<OnlineSong>
     search_loading_ = false;
     last_error_.clear();
     search_songs_ = std::move(songs);
-    set_view(View::SearchResults);
+    set_view(View::SearchResults, 16);
 }
 
 void ScreenNetease::play_voice_online(OnlineSong song, std::vector<OnlineSong> queue, bool favorites,
@@ -4940,7 +4763,7 @@ void ScreenNetease::start_online_search(const std::string &query)
     search_loading_ = true;
     last_error_.clear();
     search_songs_.clear();
-    set_view(View::SearchResults);
+    set_view(View::SearchResults, 16);
 
     const auto gen_ptr = req_gen_;
     const uint32_t gen = req_gen_->load(std::memory_order_acquire);

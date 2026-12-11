@@ -24,6 +24,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "brookesia/service_helper.hpp"
+#include "modules/ai_agents.hpp"
 #include "modules/cloud/cloud_client.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
@@ -1596,10 +1597,18 @@ void MusicSession::note_watch_track_selected(const TrackItem &item, const std::s
 
 void MusicSession::note_netease_meta(int64_t song_id, bool liked, const std::string &lyric_line)
 {
-    std::lock_guard<std::mutex> lock(s_mu);
-    s_netease_song_id = song_id;
-    s_netease_liked = liked;
-    s_netease_lyric_line = lyric_line;
+    bool lyric_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        lyric_changed = s_active_watch_track.source == MusicSource::Netease && s_netease_lyric_line != lyric_line;
+        s_netease_song_id = song_id;
+        s_netease_liked = liked;
+        s_netease_lyric_line = lyric_line;
+    }
+    if (lyric_changed &&
+        Display::get_instance().current_screen_name() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
+        ai_agents_refresh_bt_emote_banner();
+    }
 }
 
 void MusicSession::set_netease_controller(std::function<bool(const std::string &action)> fn)
