@@ -1922,6 +1922,8 @@ void ScreenSettings::refresh_cloud_and_about()
     if (label_cloud_value_) {
         if (cs.bound) {
             set_label_if_changed(label_cloud_value_, cs.unbind_pending ? "解绑中" : "已绑定");
+        } else if (!cs.reclaim_code.empty()) {
+            set_label_if_changed(label_cloud_value_, "待认领");
         } else if (cs.connected) {
             set_label_if_changed(label_cloud_value_, "未绑定");
         } else if (cs.last_error.find("密钥") != std::string::npos) {
@@ -1934,7 +1936,14 @@ void ScreenSettings::refresh_cloud_and_about()
     if (current_page_ == Page::Cloud && label_cloud_status_ && btn_cloud_action_ && label_cloud_btn_) {
         std::string st;
         bool warn_status = false;
-        if (cs.bound) {
+        const bool reclaiming = !cs.reclaim_code.empty();
+        lv_obj_set_style_text_font(label_cloud_status_, reclaiming ? &font_ui_20 : &font_ui_14, 0);
+        if (reclaiming) {
+            st = "设备确认码  " + cs.reclaim_code;
+            lv_obj_set_style_bg_color(btn_cloud_action_, col(t.accent), 0);
+            lv_obj_set_style_text_color(label_cloud_btn_, col(t.accent_fg), 0);
+            set_label_if_changed(label_cloud_btn_, "刷新确认码");
+        } else if (cs.bound) {
             st = cs.unbind_pending ? "解绑已提交\n联网后将自动确认" :
                 (cs.connected ? "云端在线 · 已绑定账号\n" : "云端离线 · 已绑定账号\n") +
                  (cs.owner.empty() ? std::string("当前用户") : cs.owner);
@@ -1952,7 +1961,7 @@ void ScreenSettings::refresh_cloud_and_about()
         if (cs.unbind_pending) lv_obj_add_state(btn_cloud_action_, LV_STATE_DISABLED);
         else lv_obj_remove_state(btn_cloud_action_, LV_STATE_DISABLED);
         lv_obj_set_style_text_color(label_cloud_status_, warn_status ? col(0xFBBF24) : col(t.text_sub), 0);
-        lv_label_set_text(label_cloud_status_, st.c_str());
+        set_label_if_changed(label_cloud_status_, st.c_str());
     }
 
     const std::string fw = watch_config::firmware_version();

@@ -225,16 +225,15 @@ bool StateMachine::trigger_action(const std::string &action, bool use_dispatch)
             callback(last_state, action, final_state);
         }
     };
-    if (use_dispatch) {
-        BROOKESIA_CHECK_FALSE_RETURN(
-            scheduler->dispatch(std::move(task), nullptr, task_group_name_), false,
-            "Failed to dispatch trigger action task"
-        );
-    } else {
-        BROOKESIA_CHECK_FALSE_RETURN(
-            scheduler->post(std::move(task), nullptr, task_group_name_), false,
-            "Failed to post trigger action task"
-        );
+    const bool accepted = use_dispatch ? scheduler->dispatch(std::move(task), nullptr, task_group_name_) :
+                          scheduler->post(std::move(task), nullptr, task_group_name_);
+    if (!accepted) {
+        // The task's completion guard will never run on a rejected post.
+        // Leaving the counter set would stall every subsequent queued action.
+        boost::lock_guard lock(mutex_);
+        if (transition_count_ > 0) --transition_count_;
+        BROOKESIA_LOGE("Failed to schedule trigger action task");
+        return false;
     }
 
     return true;

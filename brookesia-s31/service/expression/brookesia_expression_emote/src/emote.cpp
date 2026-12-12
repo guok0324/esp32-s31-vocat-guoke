@@ -54,6 +54,10 @@ struct MusicOverlay {
     static constexpr size_t Pixels = Width * Height;
     static constexpr int64_t LoopUs = 2222222; // Four beats at 108 BPM.
     static constexpr int64_t FadeUs = 200000;
+    static constexpr uint32_t FadePeriodMs = 50;
+    // Leave CPU1 time for AFE, LVGL and IDLE1 during sustained playback.
+    // Phase remains wall-clock based even when a source frame is skipped.
+    static constexpr uint32_t PlaybackPeriodMs = 66;
 
     PackedAnimation clip;
     emote_handle_t native = nullptr;
@@ -104,27 +108,28 @@ struct MusicOverlay {
                 return;
             }
             descriptor.header.magic = C_ARRAY_HEADER_MAGIC;
-            descriptor.header.cf = GFX_COLOR_FORMAT_RGB565A8;
             descriptor.header.w = Width;
             descriptor.header.h = Height;
             descriptor.header.stride = Width * sizeof(uint16_t);
-            descriptor.data_size = Pixels * 3;
             descriptor.data = reinterpret_cast<const uint8_t *>(pixels);
             gfx_obj_set_pos(image, 0, 90);
         }
         const bool new_frame = frame != displayed_frame;
-        if (new_frame && !clip.decode(frame, {pixels, Pixels})) {
+        if (new_frame && !clip.decode(frame, {pixels, Pixels}, swap16)) {
             clear_frame();
             gfx_timer_pause(timer);
             return;
         }
-        if (new_frame && swap16) {
-            for (size_t i = 0; i < Pixels; ++i) pixels[i] = __builtin_bswap16(pixels[i]);
-        }
         if (new_frame || opa != displayed_opa) {
-            if (displayed_frame == UINT32_MAX || opa != displayed_opa) {
+            // At full opacity the same pixels can use the direct row-copy path.
+            // Keep the trailing alpha plane allocated only for the two fades.
+            const bool opaque = opa == 255;
+            descriptor.header.cf = opaque ? GFX_COLOR_FORMAT_RGB565 : GFX_COLOR_FORMAT_RGB565A8;
+            descriptor.data_size = Pixels * (opaque ? 2 : 3);
+            if (!opaque && (displayed_frame == UINT32_MAX || opa != displayed_opa)) {
                 std::memset(reinterpret_cast<uint8_t *>(pixels + Pixels), opa, Pixels);
             }
+            gfx_timer_set_period(timer, opaque ? PlaybackPeriodMs : FadePeriodMs);
             gfx_img_set_src(image, &descriptor);
             displayed_frame = frame;
             displayed_opa = opa;
@@ -202,7 +207,7 @@ bool Emote::set_music_clip(std::span<const uint8_t> clip)
     s_music.native = native;
     s_music.swap16 = native_swap_color_bytes_;
     s_music.timer = gfx_timer_create(native->gfx_handle,
-        [](void *overlay) { static_cast<MusicOverlay *>(overlay)->update(); }, 50, &s_music);
+        [](void *overlay) { static_cast<MusicOverlay *>(overlay)->update(); }, MusicOverlay::FadePeriodMs, &s_music);
     if (!s_music.timer) return false;
     gfx_timer_pause(s_music.timer);
     return true;
@@ -215,6 +220,7 @@ void Emote::set_music_active(bool active)
     if (gfx_emote_lock(native->gfx_handle) != ESP_OK) return;
     if (s_music.timer && display_source_active_.load() && (active || s_music.image)) {
         s_music.last_tick_us = 0;
+        gfx_timer_set_period(s_music.timer, MusicOverlay::FadePeriodMs);
         gfx_timer_resume(s_music.timer);
     } else if (s_music.timer && !active && s_music.image) {
         gfx_timer_pause(s_music.timer);
@@ -300,19 +306,22 @@ bool Emote::on_start()
            frozen animation frame underneath instead of flashing black. */
         capture_emote_rect(x_start, y_start, x_end, y_end, data, self->native_swap_color_bytes_);
 
-        EmoteHelper::FlushReadyEventParam param = {
-            .x_start = x_start,
-            .y_start = y_start,
-            .x_end = x_end,
-            .y_end = y_end,
-            .data = data,
-        };
-        self->publish_event(BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventId::FlushReady), service::EventItemMap{
-            {
-                "Param",
-                BROOKESIA_DESCRIBE_TO_JSON(param).as_object(),
-            },
-        });
+        // The display service takes the pixels directly. Avoid serializing a
+        // separate JSON event per strip when no external consumer is attached.
+        const auto registry = self->get_event_registry();
+        const auto event = BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventId::FlushReady);
+        if (registry && registry->has_subscribers(event)) {
+            EmoteHelper::FlushReadyEventParam param = {
+                .x_start = x_start,
+                .y_start = y_start,
+                .x_end = x_end,
+                .y_end = y_end,
+                .data = data,
+            };
+            self->publish_event(event, service::EventItemMap{
+                {"Param", BROOKESIA_DESCRIBE_TO_JSON(param).as_object()},
+            });
+        }
 
         if (auto_notify_flush_finished) {
             auto ret = self->submit_display_frame(x_start, y_start, x_end, y_end, data);

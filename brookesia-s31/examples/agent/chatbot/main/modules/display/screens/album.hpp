@@ -149,6 +149,8 @@ private:
     bool hud_visible_ = true;
     bool delete_modal_open_ = false;
     bool thumb_worker_busy_ = false;
+    std::shared_ptr<std::atomic<bool>> thumb_handoff_failed_;
+    lv_timer_t *thumb_retry_timer_ = nullptr;
 
     std::shared_ptr<uint16_t> photo_pixels_;
     lv_image_dsc_t photo_dsc_{};

@@ -13,7 +13,7 @@ public:
     PackedAnimation &operator=(const PackedAnimation &) = delete;
 
     bool set_source(std::span<const uint8_t> bytes);
-    bool decode(unsigned frame, std::span<uint16_t> pixels);
+    bool decode(unsigned frame, std::span<uint16_t> pixels, bool swap16 = false);
     void release_workspace();
     unsigned width() const { return width_; }
     unsigned height() const { return height_; }

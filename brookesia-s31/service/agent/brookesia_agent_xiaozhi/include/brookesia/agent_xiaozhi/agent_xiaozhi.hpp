@@ -13,6 +13,8 @@
 #include "brookesia/agent_manager/base.hpp"
 #include "brookesia/agent_xiaozhi/macro_configs.h"
 
+struct esp_mcp_s;
+
 namespace esp_brookesia::agent {
 
 /**
@@ -171,6 +173,7 @@ private:
     bool on_sleep() override;
     bool on_wakeup() override;
     void on_shutdown() override;
+    void release_chat();
     bool on_interrupt_speaking() override;
     bool on_manual_start_listening() override;
     bool on_manual_stop_listening() override;
@@ -233,6 +236,7 @@ private:
     std::atomic<bool> is_xiaozhi_audio_channel_opened_ = false;
 
     uint32_t chat_handle_ = 0;
+    esp_mcp_s *mcp_engine_ = nullptr;
     esp_event_handler_instance_t agent_event_instance_ = nullptr;
     lib_utils::TaskSchedulerTaskId get_chat_info_task_ = 0;
     lib_utils::TaskSchedulerTaskId open_audio_channel_task_ = 0;

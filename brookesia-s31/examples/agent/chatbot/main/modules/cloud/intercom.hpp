@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -8,7 +9,7 @@ namespace watch_intercom {
 using DeclineCallback = std::function<void(const std::string &, const char *)>;
 using AnswerCallback = std::function<void(const std::string &)>;
 
-void invite(const std::string &token, bool video, bool monitor, const DeclineCallback &decline,
+void invite(const std::string &token, bool video, uint32_t monitor_epoch, const DeclineCallback &decline,
             const AnswerCallback &answer);
 void cancel(const std::string &token = {});
 void cancel_monitor();

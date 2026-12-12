@@ -132,12 +132,12 @@ private:
     uint32_t agent_restart_delay_s_ = 0;
     uint32_t coze_error_show_emote_delay_s_ = 0;
 
-    bool is_listening_ = false;
-    bool is_speaking_ = false;
-    bool is_suspended_ = false;
-    bool is_sleeping_ = false;
-    bool is_stopped_ = false;
-    bool is_wifi_connected_ = false;
+    std::atomic_bool is_listening_{false};
+    std::atomic_bool is_speaking_{false};
+    std::atomic_bool is_suspended_{false};
+    std::atomic_bool is_sleeping_{false};
+    std::atomic_bool is_stopped_{false};
+    std::atomic_bool is_wifi_connected_{false};
     std::atomic_bool should_resume_bt_speaker_{false};
     std::atomic_int paused_bt_connection_id_{-1};
 

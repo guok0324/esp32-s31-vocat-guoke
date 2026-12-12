@@ -69,6 +69,8 @@ constexpr size_t kMaxOnlineResponseBytes = 8192;
 std::mutex s_mu;
 std::atomic<uint32_t> s_request_seq{0};
 uint32_t s_session_epoch = 1;
+uint32_t s_stopping_epoch = 0;
+uint32_t s_unavailable_epoch = 0;
 
 std::vector<TrackItem> s_local_tracks;
 std::vector<TrackItem> s_catalog;
@@ -115,14 +117,27 @@ bool is_cloud_stream_proxy(const std::string &url)
     return url.find("/api/device/music/stream.mp3") != std::string::npos;
 }
 
+bool is_http_url(const std::string &url);
+
+// A status poll and the previous track's Idle event can both beat an
+// asynchronous Play to the audio service. Neither proves a start failure.
+// Called with s_mu held. Explicit service rejections skip the grace period.
+bool pending_network_start_locked(const std::string &state, bool rejected)
+{
+    return !rejected && state == "Idle" && s_watch_state == "Starting" &&
+           s_watch_selection_us && is_http_url(s_active_play_url) &&
+           esp_timer_get_time() - s_watch_selection_us < 1500000;
+}
+
 bool maybe_trigger_proxy_fallback(const std::string &url, const std::string &state,
-                                  uint32_t elapsed_ms, bool repeated_underrun = false)
+                                  uint32_t elapsed_ms, bool repeated_underrun = false, bool rejected = false)
 {
     std::string direct_url;
     std::string title;
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        if (!s_proxy_fb_active) return false;
+        if (!s_proxy_fb_active || s_unavailable_epoch == s_session_epoch ||
+            pending_network_start_locked(state, rejected)) return false;
         const bool netease = s_active_watch_track.source == MusicSource::Netease;
         const bool same_stream = url == s_proxy_fb_proxy_url || (url.empty() && s_active_play_url == s_proxy_fb_proxy_url);
         if (!same_stream) return false;
@@ -526,6 +541,27 @@ void persist_last_local_track(const std::string &url)
 }
 
 }  // namespace
+
+// The song-id endpoint tries standard quality before returning a source
+// refusal. A validation error or a transport failure must still allow fallback.
+extern "C" void vocat_music_source_refused(const char *url, const char *body)
+{
+    if (!url || !body) return;
+    cJSON *root = cJSON_ParseWithOpts(body, nullptr, true);
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "detail"));
+    const std::string_view detail = text ? text : "";
+    const bool unavailable = detail == "版权受限或需要VIP" || detail == "VIP试听片段" || detail == "无完整音源";
+    cJSON_Delete(root);
+    if (!unavailable) return;
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (s_active_watch_track.source != MusicSource::Netease || s_active_play_url != url ||
+        s_stopping_epoch == s_session_epoch) return;
+    s_unavailable_epoch = s_session_epoch;
+    s_last_error = "暂无完整音源";
+    s_proxy_fb_active = false;
+    ESP_LOGW(TAG, "No full NetEase source for current selection, epoch=%lu",
+             static_cast<unsigned long>(s_session_epoch));
+}
 
 const char *music_source_name(MusicSource src)
 {
@@ -1014,7 +1050,7 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
             AudioPlaybackHelper::FunctionId::Play, play_url, BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object(),
             [proxy_u = play_url](service::FunctionResult &&result) {
                 if (!result.success) {
-                    (void)maybe_trigger_proxy_fallback(proxy_u, "Idle", 0);
+                    (void)maybe_trigger_proxy_fallback(proxy_u, "Idle", 0, false, true);
                 }
             });
         if (!submitted) {
@@ -1164,7 +1200,7 @@ PlayCommandResult MusicSession::step_local_track(int delta, bool from_saved)
     return play_track_id(locals[idx].track_id, false);
 }
 
-PlayCommandResult MusicSession::control(const std::string &raw_action)
+PlayCommandResult MusicSession::control(const std::string &raw_action, uint32_t expected_epoch)
 {
     PlayCommandResult out{};
     std::string action = to_lower_ascii(trim_copy(raw_action));
@@ -1176,8 +1212,18 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
         return out;
     }
 
-    ai_agents_invalidate_music_resume();
     auto snap = snapshot(true);
+    // A queued player tap belongs to the session shown at touch time. Never
+    // turn a stale resume into a new selection after a stop or a source switch.
+    if (expected_epoch && (snap.session_epoch != expected_epoch || snap.explicitly_stopped ||
+            (action == "resume" && snap.state != PlayStatus::Paused) ||
+            (action == "pause" && !snap.can_pause))) {
+        out.status = "error";
+        out.error = "播放状态已变化";
+        out.snapshot = std::move(snap);
+        return out;
+    }
+    ai_agents_invalidate_music_resume();
     if (snap.source == MusicSource::Netease &&
             (action == "next" || action == "previous" || action == "prev" || action == "like")) {
         std::function<bool(const std::string &)> ctrl;
@@ -1257,14 +1303,32 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
             return step_local_track(0);
         }
     } else if (action == "stop") {
-        clear_proxy_fallback();
-        MusicDownloader::get_instance().set_stream_boost(false);
-        (void)AudioPlaybackHelper::call_function_sync(AudioPlaybackHelper::FunctionId::Stop);
+        // Mark intent before calling the service: it can publish Idle before
+        // the synchronous Stop call returns. Do not advance the playlist.
         {
             std::lock_guard<std::mutex> lock(s_mu);
+            if (snap.session_epoch != s_session_epoch) {
+                out.status = "error";
+                out.error = "播放已切换";
+                return out;
+            }
+            s_stopping_epoch = snap.session_epoch;
+        }
+        clear_proxy_fallback();
+        auto stopped = AudioPlaybackHelper::call_function_sync(AudioPlaybackHelper::FunctionId::Stop);
+        {
+            std::lock_guard<std::mutex> lock(s_mu);
+            if (!stopped || s_session_epoch != snap.session_epoch) {
+                if (s_stopping_epoch == snap.session_epoch) s_stopping_epoch = 0;
+                out.status = "error";
+                out.error = "停止播放失败";
+                return out;
+            }
             s_watch_state = "Idle";
             s_watch_elapsed_ms = 0;
+            s_watch_selection_us = 0;
         }
+        MusicDownloader::get_instance().set_stream_boost(false);
         ai_agents_set_local_music_status(false, false, "", "");
         out.ok = true;
         out.status = "stopped";
@@ -1275,6 +1339,17 @@ PlayCommandResult MusicSession::control(const std::string &raw_action)
     }
 
     out.snapshot = snapshot(false);
+    // The notification and voice controls can resume a track while the
+    // NetEase page and its lyrics/queue timer are both asleep.
+    if (out.ok && snap.source == MusicSource::Netease && out.snapshot.source == MusicSource::Netease &&
+            (action == "pause" || action == "resume" || action == "play" || action == "stop")) {
+        std::function<bool(const std::string &)> ctrl;
+        {
+            std::lock_guard<std::mutex> lock(s_mu);
+            ctrl = s_netease_ctrl;
+        }
+        if (ctrl) ctrl("sync");
+    }
     return out;
 }
 
@@ -1430,6 +1505,8 @@ MusicSnapshot MusicSession::snapshot(bool query_services_sync)
     std::lock_guard<std::mutex> lock(s_mu);
     snap.request_id = s_request_seq.load(std::memory_order_relaxed);
     snap.session_epoch = s_session_epoch;
+    snap.explicitly_stopped = s_stopping_epoch == s_session_epoch;
+    snap.netease_source_unavailable = s_unavailable_epoch == s_session_epoch;
     snap.bt_connected = s_bt_connected;
     snap.bt_playing = s_bt_playing;
     snap.bt_peer = s_bt_peer;
@@ -1476,7 +1553,9 @@ MusicSnapshot MusicSession::snapshot(bool query_services_sync)
         esp_asp_http_buffer_stats_t bstats{};
         if (net_active) esp_asp_http_buffer_get_stats(&bstats, s_active_play_url.c_str());
         if (net_active && bstats.active) {
-            snap.buffering = bstats.buffering || (s_watch_state == "Starting");
+            // The network producer may still be filling an explicitly paused
+            // session. The next transport action must remain Resume.
+            snap.buffering = s_watch_state != "Paused" && (bstats.buffering || s_watch_state == "Starting");
             snap.buffer_bytes = bstats.filled_bytes;
             snap.buffer_capacity = bstats.capacity_bytes;
             const uint32_t denom = snap.buffering ? bstats.target_bytes : bstats.capacity_bytes;
@@ -1522,14 +1601,16 @@ MusicSnapshot MusicSession::snapshot(bool query_services_sync)
 }
 
 void MusicSession::note_watch_playback(const std::string &url, const std::string &state,
-                                       uint32_t elapsed_ms, uint32_t duration_ms)
+                                       uint32_t elapsed_ms, uint32_t duration_ms, bool play_rejected)
 {
     esp_asp_http_buffer_stats_t buffer{};
     if (state == "Playing" && is_http_url(url)) esp_asp_http_buffer_get_stats(&buffer, url.c_str());
-    if (maybe_trigger_proxy_fallback(url, state, elapsed_ms, buffer.active && buffer.underrun_count >= 2)) {
+    if (maybe_trigger_proxy_fallback(url, state, elapsed_ms, buffer.active && buffer.underrun_count >= 2, play_rejected)) {
         return;
     }
     std::lock_guard<std::mutex> lock(s_mu);
+    if (pending_network_start_locked(state, play_rejected)) return;
+    if (play_rejected && url != s_active_play_url) return;
     if (s_watch_selection_us != 0) {
         if (url != s_active_play_url && esp_timer_get_time() - s_watch_selection_us < 5000000) return;
         s_watch_selection_us = 0;

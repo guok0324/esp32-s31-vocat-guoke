@@ -574,6 +574,21 @@ static void log_settled_system_snapshot()
     const UBaseType_t n0 = uxTaskGetSystemState(a0, cap, &rt0);
     vTaskDelay(pdMS_TO_TICKS(2000));
     const UBaseType_t n1 = uxTaskGetSystemState(a1, cap, &rt1);
+    // The snapshot owns neither the TCB nor pcTaskName. Short-lived camera/audio
+    // workers may disappear even while we print the preceding line. Look up
+    // known labels under the scheduler lock and only compare handle values.
+    static constexpr const char *labels[] = {
+        "ipc0", "ipc1", "IDLE0", "IDLE1", "nvs_io", "lvgl", "gfx_render", "swdraw",
+        "wifi", "tcpip", "sys_evt", "esp_timer", "Tmr Svc", "ota_worker", "intercom",
+        "AudioRender", "afe_feed", "afe_fetch", "audio_recorder_", "svc_display_tou",
+        "SvcMgrMain0", "SvcMgrMain1", "SvcMgrMain2", "SvcMgrSec0", "BackendWorker1", "BackendWorker2"
+    };
+    TaskHandle_t known[std::size(labels)]{};
+#if INCLUDE_xTaskGetHandle
+    for (size_t i = 0; i < std::size(labels); ++i) {
+        if (std::strlen(labels[i]) < configMAX_TASK_NAME_LEN) known[i] = xTaskGetHandle(labels[i]);
+    }
+#endif
     const uint64_t dt = (rt1 > rt0) ? static_cast<uint64_t>(rt1 - rt0) : 1ULL;
     ESP_LOGI("SYSCHK", "Steady 2s window Tasks=%u (dt=%llu us, %% per single core):",
              (unsigned)n1, (unsigned long long)dt);
@@ -581,19 +596,27 @@ static void log_settled_system_snapshot()
         const auto &t = a1[i];
         uint32_t prev_rt = 0;
         for (UBaseType_t j = 0; j < n0; ++j) {
-            if (a0[j].xHandle == t.xHandle) {
+            if (a0[j].xTaskNumber == t.xTaskNumber) {
                 prev_rt = a0[j].ulRunTimeCounter;
                 break;
             }
         }
         const uint64_t d_task = (t.ulRunTimeCounter >= prev_rt) ? (t.ulRunTimeCounter - prev_rt) : 0ULL;
         const unsigned pct10 = static_cast<unsigned>((d_task * 1000ULL) / dt);
-        uint8_t *stk = xTaskGetStackStart(t.xHandle);
+        const auto *stk = t.pxStackBase;
         const char *mem = (stk && esp_ptr_internal(stk)) ? "SRAM" : "PSRAM";
-        const int core = static_cast<int>(xTaskGetCoreID(t.xHandle));
+#if configTASKLIST_INCLUDE_COREID
+        const int core = static_cast<int>(t.xCoreID);
+#else
+        const int core = -1;
+#endif
         if (pct10 >= 5 || strcmp(mem, "SRAM") == 0 || core == 1) {
+            char id[20];
+            snprintf(id, sizeof(id), "task-%u", (unsigned)t.xTaskNumber);
+            const auto *found = std::find(std::begin(known), std::end(known), t.xHandle);
+            const char *name = found == std::end(known) ? id : labels[found - known];
             ESP_LOGI("SYSCHK", "  %-16s c=%d p=%2u %-5s hwm=%5u cpu=%3u.%u%%",
-                     t.pcTaskName, core, (unsigned)t.uxCurrentPriority, mem,
+                     name, core, (unsigned)t.uxCurrentPriority, mem,
                      (unsigned)t.usStackHighWaterMark, pct10 / 10, pct10 % 10);
         }
     }

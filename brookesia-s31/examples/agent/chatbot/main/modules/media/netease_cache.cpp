@@ -50,13 +50,16 @@ struct StreamCache {
     size_t min_complete = kMinValidAudioBytes;
     bool accepting = true;
     bool write_ok = true;
+    // StorageIO writes are serialized, but the card poller can unmount between blocks.
+    // Retain the lease for the full FILE lifetime, including a failed close enqueue.
+    storage::SdAccess sd{false};
     FILE *fp = nullptr;
     uint8_t *wbuf = nullptr;
     size_t wfill = 0;
 
     ~StreamCache() {
         if (fp) {
-            std::fclose(fp);
+            close_partial(fp, partial);
             fp = nullptr;
         }
         if (wbuf) {
@@ -74,7 +77,21 @@ uint32_t s_stream_duration_ms = 0;
 std::string s_stream_title;
 std::atomic<size_t> s_cache_blocks{0};
 std::atomic<uint32_t> s_clear_generation{0};
+// Serialize cache publication, eviction and promotion. Offline recovery must
+// remain independent of a potentially long copy from the cache.
+std::mutex s_cache_file_mu;
 std::mutex s_quality_file_mu;
+std::mutex s_metadata_mu;
+std::mutex s_partial_mu;
+std::vector<std::string> s_open_partials;
+
+void remove_inactive_partial(const std::string &path)
+{
+    std::lock_guard lock(s_partial_mu);
+    if (std::find(s_open_partials.begin(), s_open_partials.end(), path) == s_open_partials.end()) {
+        std::remove(path.c_str());
+    }
+}
 
 bool ensure_dirs_locked()
 {
@@ -226,7 +243,7 @@ void evict_cache_lru_locked()
         if (stat(full.c_str(), &st) != 0) continue;
         if (fn.ends_with(".part")) {
             if (now > 0 && st.st_mtime > 0 && (now - st.st_mtime) > 600) {
-                std::remove(full.c_str());
+                remove_inactive_partial(full);
             }
             continue;
         }
@@ -261,23 +278,25 @@ bool flush_stream_wbuf(StreamCache &stream)
 void release_stream_io(StreamCache &stream, bool remove_partial)
 {
     if (stream.fp) {
-        if (std::fclose(stream.fp) != 0) stream.write_ok = false;
+        if (!close_partial(stream.fp, stream.partial)) stream.write_ok = false;
         stream.fp = nullptr;
+        if (remove_partial && storage::sd_ready() && stream.sd_generation == storage::sd_generation()) {
+            std::remove(stream.partial.c_str());
+        }
     }
+    stream.sd.reset();
     if (stream.wbuf) {
         heap_caps_free(stream.wbuf);
         stream.wbuf = nullptr;
         stream.wfill = 0;
     }
-    if (remove_partial && !stream.partial.empty()) {
-        std::remove(stream.partial.c_str());
-    }
 }
 
 void write_stream_block(StreamCache &stream, const uint8_t *data, size_t size, size_t offset)
 {
-    storage::SdAccess sd;
-    if (!stream.write_ok || !sd || !same_card(stream) || stream.written != offset) {
+    if (!stream.write_ok) return;
+    if (offset == 0) stream.sd = storage::SdAccess{};
+    if (!stream.sd || !storage::sd_ready() || !same_card(stream) || stream.written != offset) {
         stream.write_ok = false;
         release_stream_io(stream, true);
         return;
@@ -285,10 +304,11 @@ void write_stream_block(StreamCache &stream, const uint8_t *data, size_t size, s
     if (offset == 0) {
         if (!ensure_dirs_locked() || storage::free_kb() < 128 * 1024) {
             stream.write_ok = false;
+            stream.sd.reset();
             return;
         }
         stream.wbuf = static_cast<uint8_t *>(storage::allocate_sd_io_buffer(kSdWriteBufBytes));
-        stream.fp = stream.wbuf ? std::fopen(stream.partial.c_str(), "wb") : nullptr;
+        stream.fp = stream.wbuf ? open_partial(stream.partial, 0) : nullptr;
         if (!stream.fp) {
             stream.write_ok = false;
             release_stream_io(stream, true);
@@ -317,6 +337,27 @@ void write_stream_block(StreamCache &stream, const uint8_t *data, size_t size, s
 
 }  // namespace
 
+FILE *open_partial(const std::string &path, int64_t resume_offset)
+{
+    std::lock_guard lock(s_partial_mu);
+    if (std::find(s_open_partials.begin(), s_open_partials.end(), path) != s_open_partials.end()) return nullptr;
+    // A cache clear may have removed a paused partial while HTTP was reconnecting.
+    // Never create a suffix-only file with fopen("ab") in that case.
+    struct stat st{};
+    if (resume_offset && (stat(path.c_str(), &st) != 0 || st.st_size != resume_offset)) return nullptr;
+    auto *fp = std::fopen(path.c_str(), resume_offset ? "ab" : "wb");
+    if (fp) s_open_partials.push_back(path);
+    return fp;
+}
+
+bool close_partial(FILE *fp, const std::string &path)
+{
+    const bool ok = std::fclose(fp) == 0;
+    std::lock_guard lock(s_partial_mu);
+    std::erase(s_open_partials, path);
+    return ok;
+}
+
 void arm_stream_cache(int64_t song_id, const std::string &url, const std::string &alternate_mp3_url,
                       uint32_t duration_ms, const std::string &title)
 {
@@ -340,7 +381,8 @@ extern "C" void *vocat_music_stream_cache_open(const char *url)
     stream->final = audio_path(s_stream_song, high);
     stream->song_id = s_stream_song;
     stream->title = s_stream_title;
-    stream->partial = stream->final + (s_stream_url == url ? ".part" : ".alt.part");
+    // A high-quality upgrade can write <id>.high.mp3.part at the same time.
+    stream->partial = stream->final + (s_stream_url == url ? ".stream.part" : ".alt.part");
     if (std::string_view(url).find("/api/device/music/stream.mp3") != std::string_view::npos) {
         const auto expected = static_cast<uint64_t>(s_stream_duration_ms) * (high ? 16 : 12) * 95 / 100;
         stream->min_complete = std::max<uint64_t>(stream->min_complete, expected);
@@ -350,8 +392,9 @@ extern "C" void *vocat_music_stream_cache_open(const char *url)
 
 extern "C" void vocat_music_stream_cache_write(void *capture, const uint8_t *data, size_t size)
 {
+    if (!capture || !size) return;
     const auto stream = *static_cast<std::shared_ptr<StreamCache> *>(capture);
-    if (!stream->accepting || size > kMaxStreamBytes - stream->submitted) {
+    if (!data || !stream->accepting || size > kMaxStreamBytes - stream->submitted) {
         stream->accepting = false;
         return;
     }
@@ -383,14 +426,16 @@ extern "C" void vocat_music_stream_cache_write(void *capture, const uint8_t *dat
 
 extern "C" void vocat_music_stream_cache_close(void *capture, bool complete)
 {
+    if (!capture) return;
     std::unique_ptr<std::shared_ptr<StreamCache>> handle(static_cast<std::shared_ptr<StreamCache> *>(capture));
     const auto stream = *handle;
     const bool finished = complete && stream->accepting;
     const size_t total = stream->submitted;
     Display::get_instance().send_storage_task([stream, total, finished]() {
         storage::SdAccess sd;
+        std::lock_guard lock(s_cache_file_mu);
         if (!sd || !same_card(*stream)) {
-            release_stream_io(*stream, false);
+            release_stream_io(*stream, true);
             return;
         }
         if (stream->write_ok && stream->fp && !flush_stream_wbuf(*stream)) {
@@ -443,6 +488,7 @@ bool promote_cache_to_download(int64_t song_id, const std::string &title,
     storage::SdAccess sd;
     if (!sd || !ensure_dirs_locked()) return false;
 
+    std::lock_guard lock(s_cache_file_mu);
     const std::string dst = make_netease_dest_path(title, artist);
     const std::string dst_url = std::string("file://") + dst.substr(1);
     struct stat st_dst{};
@@ -459,7 +505,7 @@ bool promote_cache_to_download(int64_t song_id, const std::string &title,
     uint8_t *buf = storage::allocate_sd_io_buffer(kSdWriteBufBytes);
     if (!buf) return false;
 
-    const std::string part = dst + ".part";
+    const std::string part = dst + ".promote.part";
     std::remove(part.c_str());
     FILE *in = std::fopen(src.c_str(), "rb");
     FILE *out = in ? std::fopen(part.c_str(), "wb") : nullptr;
@@ -484,11 +530,9 @@ bool promote_cache_to_download(int64_t song_id, const std::string &title,
     heap_caps_free(buf);
 
     if (ok) {
-        if (std::rename(part.c_str(), dst.c_str()) == 0) {
+        if (storage::publish_new_file(part, dst, static_cast<size_t>(st_src.st_size)) == storage::PublishResult::Saved) {
             out_local_url = dst_url;
-            Display::get_instance().send_storage_task([]() {
-                MusicSession::get_instance().scan_local_tracks();
-            });
+            // The caller rescans once the metadata is present.
             return true;
         }
     }
@@ -503,7 +547,7 @@ bool load_cached_lyric(int64_t song_id, std::string &out_json)
     return load_cached_file(name.c_str(), out_json);
 }
 
-bool load_download_info(const std::string &file_url, std::string &out_json)
+static bool load_download_info_locked(const std::string &file_url, std::string &out_json)
 {
     out_json.clear();
     constexpr std::string_view prefix = "file://sdcard/music/netease/";
@@ -512,7 +556,12 @@ bool load_download_info(const std::string &file_url, std::string &out_json)
     if (!sd) return false;
     const std::string path = "/" + file_url.substr(7) + ".json";
     struct stat st{};
-    if (stat(path.c_str(), &st) != 0 || st.st_size <= 0 || st.st_size > 32768) return false;
+    if (stat(path.c_str(), &st) != 0) {
+        // Power can fail between the two FAT renames in save_download_info_locked.
+        if (errno != ENOENT || std::rename((path + ".bak").c_str(), path.c_str()) != 0 ||
+            stat(path.c_str(), &st) != 0) return false;
+    }
+    if (st.st_size <= 0 || st.st_size > 32768) return false;
     FILE *fp = std::fopen(path.c_str(), "rb");
     if (!fp) return false;
     out_json.resize(static_cast<size_t>(st.st_size));
@@ -520,6 +569,12 @@ bool load_download_info(const std::string &file_url, std::string &out_json)
     std::fclose(fp);
     if (!ok) out_json.clear();
     return ok;
+}
+
+bool load_download_info(const std::string &file_url, std::string &out_json)
+{
+    std::lock_guard lock(s_metadata_mu);
+    return load_download_info_locked(file_url, out_json);
 }
 
 int64_t download_song_id(const std::string &file_url)
@@ -534,19 +589,64 @@ int64_t download_song_id(const std::string &file_url)
     return result;
 }
 
-void save_download_info(const std::string &path, const std::string &json)
+static bool save_download_info_locked(const std::string &path, const std::string &json)
 {
-    if (!path.starts_with("/sdcard/music/netease/") || json.empty() || json.size() > 32768) return;
+    if (!path.starts_with("/sdcard/music/netease/") || json.empty() || json.size() > 32768) return false;
     const std::string dest = path + ".json", part = dest + ".part";
     FILE *fp = std::fopen(part.c_str(), "wb");
-    if (!fp) return;
+    if (!fp) return false;
     bool ok = std::fwrite(json.data(), 1, json.size(), fp) == json.size();
     ok = std::fclose(fp) == 0 && ok;
     if (ok) {
-        std::remove(dest.c_str());
-        if (std::rename(part.c_str(), dest.c_str()) == 0) return;
+        const auto backup = dest + ".bak";
+        struct stat st{};
+        const bool replacing = stat(dest.c_str(), &st) == 0;
+        if (replacing) std::remove(backup.c_str());
+        if (!replacing || std::rename(dest.c_str(), backup.c_str()) == 0) {
+            if (std::rename(part.c_str(), dest.c_str()) == 0) {
+                if (replacing) std::remove(backup.c_str());
+                return true;
+            }
+            if (replacing) std::rename(backup.c_str(), dest.c_str());
+        }
     }
     std::remove(part.c_str());
+    return false;
+}
+
+bool save_download_info(const std::string &path, const std::string &json)
+{
+    std::lock_guard lock(s_metadata_mu);
+    return save_download_info_locked(path, json);
+}
+
+static bool set_metadata_quality(std::string &json, int64_t song_id, const char *quality)
+{
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_Parse(json.c_str()), cJSON_Delete);
+    const auto *id = cJSON_GetObjectItemCaseSensitive(root.get(), "song_id");
+    if (!cJSON_IsNumber(id) || id->valuedouble != static_cast<double>(song_id)) return false;
+    cJSON_DeleteItemFromObjectCaseSensitive(root.get(), "audio_quality");
+    if (quality && !cJSON_AddStringToObject(root.get(), "audio_quality", quality)) return false;
+    char *encoded = cJSON_PrintUnformatted(root.get());
+    if (!encoded) return false;
+    json = encoded;
+    cJSON_free(encoded);
+    return json.size() <= 32768;
+}
+
+void refresh_download_lyrics(const std::string &file_url, int64_t song_id, uint32_t sd_generation, std::string json)
+{
+    storage::SdAccess sd;
+    if (!sd || sd_generation != storage::sd_generation()) return;
+    std::lock_guard lock(s_metadata_mu);
+    std::string original;
+    if (!load_download_info_locked(file_url, original)) return;
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_Parse(original.c_str()), cJSON_Delete);
+    const auto *id = cJSON_GetObjectItemCaseSensitive(root.get(), "song_id");
+    if (!cJSON_IsNumber(id) || id->valuedouble != static_cast<double>(song_id)) return;
+    const auto *quality = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "audio_quality"));
+    if (!set_metadata_quality(json, song_id, quality)) return;
+    save_download_info_locked("/" + file_url.substr(7), json);
 }
 
 void save_cached_lyric(int64_t song_id, const std::string &json)
@@ -624,6 +724,7 @@ CacheStats stats()
 
 void clear_audio_cache()
 {
+    std::lock_guard lock(s_cache_file_mu);
     s_clear_generation.fetch_add(1, std::memory_order_relaxed);
     if (!storage::sd_ready()) return;
     storage::mount();
@@ -633,7 +734,9 @@ void clear_audio_cache()
     if (!dir) return;
     while (const auto *ent = readdir(dir)) {
         const std::string_view fn(ent->d_name);
-        if (fn.ends_with(".mp3") || fn.ends_with(".lrc") || fn.ends_with(".part") || fn.ends_with(".title")) {
+        if (fn.ends_with(".part")) {
+            remove_inactive_partial(std::string(kCacheDir) + "/" + std::string(fn));
+        } else if (fn.ends_with(".mp3") || fn.ends_with(".lrc") || fn.ends_with(".title")) {
             std::remove((std::string(kCacheDir) + "/" + std::string(fn)).c_str());
         }
     }
@@ -654,19 +757,23 @@ void recover_download(const std::string &path)
     recover_download_locked(path);
 }
 
-bool commit_audio(const std::string &part, const std::string &destination)
+bool commit_audio(const std::string &part, const std::string &destination, int64_t song_id)
 {
     const bool is_cache = destination.starts_with("/sdcard/music/.netease_cache/");
-    if (!is_cache) {
-        const auto playback = MusicSession::get_instance().snapshot(false);
-        const auto url = "file://" + destination.substr(1);
-        if ((playback.state == PlayStatus::Playing || playback.state == PlayStatus::Buffering ||
-             playback.state == PlayStatus::Paused) && (playback.play_url == url || playback.url == url)) return false;
-    }
-    std::lock_guard lock(s_quality_file_mu);
+    if (song_id <= 0 || (!is_cache && !destination.starts_with("/sdcard/music/netease/"))) return false;
+    const auto playback = MusicSession::get_instance().snapshot(false);
+    const auto url = "file://" + destination.substr(1);
+    if ((playback.state == PlayStatus::Playing || playback.state == PlayStatus::Buffering ||
+         playback.state == PlayStatus::Paused) && (playback.play_url == url || playback.url == url)) return false;
+    std::lock_guard lock(is_cache ? s_cache_file_mu : s_quality_file_mu);
+    std::unique_lock metadata_lock(s_metadata_mu, std::defer_lock);
+    std::string metadata;
     if (is_cache) {
-        if (!destination.ends_with(".high.mp3")) return false;
-        if (!is_complete_audio(destination.substr(0, destination.size() - 9) + ".mp3")) return false;
+        if (destination != audio_path(song_id, true) || !is_complete_audio(audio_path(song_id))) return false;
+    } else {
+        // Recheck the identity after the network transfer, keeping only one song's lyrics in RAM.
+        metadata_lock.lock();
+        if (!load_download_info_locked(url, metadata) || !set_metadata_quality(metadata, song_id, "high")) return false;
     }
     recover_download_locked(destination);
     const auto backup = destination + ".quality.bak";
@@ -676,6 +783,10 @@ bool commit_audio(const std::string &part, const std::string &destination)
     if (replacing && std::rename(destination.c_str(), backup.c_str()) != 0) return false;
     if (std::rename(part.c_str(), destination.c_str()) != 0) {
         if (replacing) std::rename(backup.c_str(), destination.c_str());
+        return false;
+    }
+    if (!is_cache && !save_download_info_locked(destination, metadata)) {
+        if (std::rename(destination.c_str(), part.c_str()) == 0) std::rename(backup.c_str(), destination.c_str());
         return false;
     }
     if (replacing) std::remove(backup.c_str());
@@ -688,6 +799,7 @@ std::vector<QualityUpgrade> quality_upgrades(const std::vector<std::string> &dow
     std::vector<QualityUpgrade> jobs;
     storage::SdAccess sd;
     if (!sd) return jobs;
+    const auto generation = storage::sd_generation();
     if (DIR *dir = opendir(kCacheDir)) {
         while (const auto *ent = readdir(dir)) {
             std::string_view name(ent->d_name);
@@ -700,7 +812,7 @@ std::vector<QualityUpgrade> quality_upgrades(const std::vector<std::string> &dow
             if (!is_complete_audio(audio_path(id)) || is_complete_audio(high)) continue;
             std::string title;
             load_cached_file((std::to_string(id) + ".title").c_str(), title);
-            jobs.push_back({id, std::move(title), high, {}});
+            jobs.push_back({id, std::move(title), high, generation});
         }
         closedir(dir);
     }
@@ -715,14 +827,9 @@ std::vector<QualityUpgrade> quality_upgrades(const std::vector<std::string> &dow
         if (standard && cJSON_IsNumber(song_id) &&
             song_id->valuedouble > 0 && song_id->valuedouble <= 9007199254740991.0) {
             const auto id = static_cast<int64_t>(song_id->valuedouble);
-            cJSON_DeleteItemFromObjectCaseSensitive(root, "audio_quality");
-            cJSON_AddStringToObject(root, "audio_quality", "high");
-            if (auto *updated = cJSON_PrintUnformatted(root)) {
-                auto title = url.substr(url.rfind('/') + 1);
-                if (title.ends_with(".mp3")) title.resize(title.size() - 4);
-                jobs.push_back({id, std::move(title), path, updated});
-                cJSON_free(updated);
-            }
+            auto title = url.substr(url.rfind('/') + 1);
+            if (title.ends_with(".mp3")) title.resize(title.size() - 4);
+            jobs.push_back({id, std::move(title), path, generation});
         }
         cJSON_Delete(root);
     }

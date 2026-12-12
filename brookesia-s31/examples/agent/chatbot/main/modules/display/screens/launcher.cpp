@@ -82,6 +82,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
 {
     /* Crisp solid vector icon badge (no alpha border blend overhead) */
     lv_obj_t *circle = lv_obj_create(parent);
+    if (!circle) return nullptr;
     lv_obj_remove_style_all(circle);
     lv_obj_set_size(circle, kIconDiameter, kIconDiameter);
     lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, 0);
@@ -93,6 +94,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
     if (std::strcmp(entry.action, "OpenWoodfish") == 0) {
         /* Crisp miniature wooden fish + mallet silhouette inside the 50x50 circular badge */
         lv_obj_t *m_head = lv_obj_create(circle);
+        if (!m_head) return circle;
         lv_obj_remove_style_all(m_head);
         lv_obj_set_size(m_head, 7, 7);
         lv_obj_set_pos(m_head, 23, 8);
@@ -103,6 +105,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         lv_obj_remove_flag(m_head, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *m_stick = lv_obj_create(circle);
+        if (!m_stick) return circle;
         lv_obj_remove_style_all(m_stick);
         lv_obj_set_size(m_stick, 13, 3);
         lv_obj_set_pos(m_stick, 28, 10);
@@ -113,6 +116,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         lv_obj_remove_flag(m_stick, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *wf_body = lv_obj_create(circle);
+        if (!wf_body) return circle;
         lv_obj_remove_style_all(wf_body);
         lv_obj_set_size(wf_body, 30, 21);
         lv_obj_set_pos(wf_body, 10, 19);
@@ -123,6 +127,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         lv_obj_remove_flag(wf_body, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *wf_slit = lv_obj_create(wf_body);
+        if (!wf_slit) return circle;
         lv_obj_remove_style_all(wf_slit);
         lv_obj_set_size(wf_slit, 18, 4);
         lv_obj_set_pos(wf_slit, 11, 10);
@@ -133,6 +138,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         lv_obj_remove_flag(wf_slit, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *wf_eye = lv_obj_create(wf_body);
+        if (!wf_eye) return circle;
         lv_obj_remove_style_all(wf_eye);
         lv_obj_set_size(wf_eye, 7, 7);
         lv_obj_set_pos(wf_eye, 8, 8);
@@ -144,6 +150,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
     } else if (std::strcmp(entry.action, "OpenMemo") == 0) {
         /* Crisp vector notepad card inside 50x50 amber circle (WI_PEN missing in font_icons_28) */
         lv_obj_t *binder = lv_obj_create(circle);
+        if (!binder) return circle;
         lv_obj_remove_style_all(binder);
         lv_obj_set_size(binder, 10, 3);
         lv_obj_set_pos(binder, 20, 9);
@@ -154,6 +161,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         lv_obj_remove_flag(binder, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *pad = lv_obj_create(circle);
+        if (!pad) return circle;
         lv_obj_remove_style_all(pad);
         lv_obj_set_size(pad, 22, 26);
         lv_obj_set_pos(pad, 14, 12);
@@ -166,6 +174,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         static constexpr int kLineW[3] = {12, 12, 8};
         for (int li = 0; li < 3; ++li) {
             lv_obj_t *ln = lv_obj_create(pad);
+            if (!ln) return circle;
             lv_obj_remove_style_all(ln);
             lv_obj_set_size(ln, kLineW[li], 2);
             lv_obj_set_pos(ln, 5, 7 + li * 6);
@@ -179,6 +188,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         /* Crisp white NetEase Cloud Music spiral-clef vector emblem inside 50x50 crimson disc */
         auto make_arc = [&](int sz, int16_t a1, int16_t a2) {
             lv_obj_t *arc = lv_arc_create(circle);
+            if (!arc) return;
             lv_obj_remove_style_all(arc);
             lv_obj_set_size(arc, sz, sz);
             lv_obj_center(arc);
@@ -196,6 +206,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         make_arc(19, 330, 235);
 
         lv_obj_t *stem = lv_obj_create(circle);
+        if (!stem) return circle;
         lv_obj_remove_style_all(stem);
         lv_obj_set_size(stem, 3, 17);
         lv_obj_set_pos(stem, 25, 10);
@@ -206,6 +217,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         lv_obj_remove_flag(stem, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *ndot = lv_obj_create(circle);
+        if (!ndot) return circle;
         lv_obj_remove_style_all(ndot);
         lv_obj_set_size(ndot, 6, 6);
         lv_obj_center(ndot);
@@ -217,6 +229,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
     } else if (std::strcmp(entry.action, "OpenFiles") == 0) {
         /* Crisp vector folder silhouette inside 50x50 blue circle */
         lv_obj_t *tab = lv_obj_create(circle);
+        if (!tab) return circle;
         lv_obj_remove_style_all(tab);
         lv_obj_set_size(tab, 12, 6);
         lv_obj_set_pos(tab, 10, 13);
@@ -227,6 +240,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         lv_obj_remove_flag(tab, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *body = lv_obj_create(circle);
+        if (!body) return circle;
         lv_obj_remove_style_all(body);
         lv_obj_set_size(body, 30, 20);
         lv_obj_set_pos(body, 10, 16);
@@ -237,6 +251,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *crease = lv_obj_create(body);
+        if (!crease) return circle;
         lv_obj_remove_style_all(crease);
         lv_obj_set_size(crease, 24, 2);
         lv_obj_set_pos(crease, 3, 5);
@@ -247,6 +262,7 @@ lv_obj_t *create_app_icon(lv_obj_t *parent, const Entry &entry)
         lv_obj_remove_flag(crease, LV_OBJ_FLAG_SCROLLABLE);
     } else {
         lv_obj_t *glyph = lv_label_create(circle);
+        if (!glyph) return circle;
         lv_label_set_text(glyph, entry.icon);
         lv_obj_set_style_text_font(glyph, std::strcmp(entry.action, "OpenAlarm") == 0
             ? &lv_font_montserrat_14 : &font_icons_28, 0);
@@ -597,6 +613,7 @@ void ScreenLauncher::build_ui()
 
         // The slot fixes the scroll extent. Only the capsule's drawn outline changes.
         lv_obj_t *slot = lv_obj_create(list);
+        if (!slot) break;
         lv_obj_remove_style_all(slot);
         lv_obj_set_size(slot, kItemW, kItemH);
         lv_obj_set_pos(slot, (round_ui::kScreenSize - kItemW) / 2, i * (kItemH + kItemGap));
@@ -605,6 +622,10 @@ void ScreenLauncher::build_ui()
         lv_obj_add_flag(slot, LV_OBJ_FLAG_SCROLL_CHAIN);
 
         lv_obj_t *item = lv_obj_create(slot);
+        if (!item) {
+            lv_obj_delete(slot);
+            break;
+        }
         watch_ui::style_card(item, watch_ui::C_SURFACE, kItemH / 2, 0);
         lv_obj_set_style_bg_color(item, lv_color_hex(watch_ui::C_SURFACE_PRESS), LV_STATE_PRESSED);
         lv_obj_set_size(item, kItemW, kItemH);
@@ -616,21 +637,37 @@ void ScreenLauncher::build_ui()
         lv_obj_remove_flag(item, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
 
         auto *circle = create_app_icon(item, entry);
+        if (!circle) {
+            lv_obj_delete(slot);
+            break;
+        }
         lv_obj_align(circle, LV_ALIGN_LEFT_MID, 14 + kMaxCapsuleInset, 0);
 
         lv_obj_t *title = lv_label_create(item);
+        if (!title) {
+            lv_obj_delete(slot);
+            break;
+        }
         lv_label_set_text(title, entry.title);
         lv_obj_set_style_text_font(title, &font_ui_20, 0);
         lv_obj_set_style_text_color(title, lv_color_hex(watch_ui::C_TEXT), 0);
         lv_obj_align(title, LV_ALIGN_LEFT_MID, 76 + kMaxCapsuleInset, -11);
 
         lv_obj_t *sub = lv_label_create(item);
+        if (!sub) {
+            lv_obj_delete(slot);
+            break;
+        }
         lv_label_set_text(sub, entry.subtitle);
         lv_obj_set_style_text_font(sub, &font_ui_14, 0);
         lv_obj_set_style_text_color(sub, lv_color_hex(watch_ui::C_SUB), 0);
         lv_obj_align(sub, LV_ALIGN_LEFT_MID, 76 + kMaxCapsuleInset, 12);
 
         lv_obj_t *chev = lv_label_create(item);
+        if (!chev) {
+            lv_obj_delete(slot);
+            break;
+        }
         lv_label_set_text(chev, WI_CHEV_R);
         lv_obj_set_style_text_font(chev, &font_icons, 0);
         lv_obj_set_style_text_color(chev, lv_color_hex(watch_ui::C_SUB), 0);
@@ -890,7 +927,8 @@ void ScreenLauncher::clear_app_motion()
 void ScreenLauncher::finish_app_motion()
 {
     auto &display = Display::get_instance();
-    if (opening_app_) {
+    if (opening_app_ && is_active_.load(std::memory_order_acquire) &&
+        !watch_intercom::foreground_call() && !watch_intercom::monitor_page_visible()) {
         netease_trace::mark(netease_trace::Step::Launcher, 3);
         ESP_LOGI("LauncherMotion", "Opening %s: animation complete", launch_action_.c_str());
         if (display.trigger_ui_action(launch_action_)) return;
@@ -902,6 +940,11 @@ void ScreenLauncher::start_app_motion(bool opening)
 {
     opening_app_ = opening;
     app_motion_ = lv_obj_create(root_);
+    if (!app_motion_) {
+        clear_app_motion();
+        finish_app_motion();
+        return;
+    }
     lv_obj_remove_style_all(app_motion_);
     lv_obj_set_size(app_motion_, round_ui::kScreenSize, round_ui::kScreenSize);
     lv_obj_set_style_bg_color(app_motion_, lv_color_black(), 0);
@@ -918,14 +961,26 @@ void ScreenLauncher::start_app_motion(bool opening)
         netease_trace::mark(netease_trace::Step::Launcher, 2, static_cast<int>(entry - std::begin(kEntries)));
         // Grow an opaque circle around the original vector glyph at its native resolution.
         motion_icon_ = lv_obj_create(app_motion_);
+        if (!motion_icon_) {
+            finish_app_motion();
+            return;
+        }
         lv_obj_remove_style_all(motion_icon_);
         lv_obj_remove_flag(motion_icon_, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_style_radius(motion_icon_, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(motion_icon_, lv_color_hex(entry->tint), 0);
         lv_obj_set_style_bg_opa(motion_icon_, LV_OPA_COVER, 0);
-        lv_obj_center(create_app_icon(motion_icon_, *entry));
+        if (auto *icon = create_app_icon(motion_icon_, *entry)) lv_obj_center(icon);
+        else {
+            finish_app_motion();
+            return;
+        }
     } else if (frozen_preview_ready_) {
         motion_page_ = lv_image_create(app_motion_);
+        if (!motion_page_) {
+            clear_app_motion();
+            return;
+        }
         lv_image_set_src(motion_page_, &exit_snapshot_);
         lv_image_set_pivot(motion_page_, kReturnPreviewSize / 2, kReturnPreviewSize / 2);
         lv_image_set_antialias(motion_page_, false);

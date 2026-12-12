@@ -495,6 +495,10 @@ std::vector<esp_mcp_tool_t *> ToolRegistry::generate_tools() const
             auto *prop = create_property_from_schema(param);
             BROOKESIA_CHECK_NULL_RETURN(prop, nullptr, "Failed to create property for parameter '%1%'", param.name);
             auto ret = esp_mcp_tool_add_property(mcp_tool, prop);
+            if (ret != ESP_OK) {
+                // The SDK only takes ownership once insertion succeeds.
+                esp_mcp_property_destroy(prop);
+            }
             BROOKESIA_CHECK_ESP_ERR_RETURN(
                 ret, nullptr, "Failed to add property '%1%' to MCP tool '%2%'", param.name, tool_name
             );

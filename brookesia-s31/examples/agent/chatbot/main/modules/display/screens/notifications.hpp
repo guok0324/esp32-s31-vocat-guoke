@@ -42,6 +42,7 @@ private:
     void apply_theme_styles();
     void show_frozen_emote(bool show);
     void refresh_content();
+    void schedule_rows_refresh();
     bool list_interaction_active() const;
     lv_obj_t *create_swipe_notice(uint32_t id);
     lv_obj_t *swipe_target_at(int x, int y) const;
@@ -96,7 +97,7 @@ private:
     std::atomic<bool> seek_dragging_{false};
     uint32_t music_duration_ms_ = 0;
     std::string duration_url_;
-    std::string drag_url_;
+    uint32_t duration_epoch_ = 0;
     std::string dismissed_music_key_;
     uint32_t dismissed_music_epoch_ = 0;
     struct AgeLabel { lv_obj_t *label; int64_t created_us; std::string prefix; };

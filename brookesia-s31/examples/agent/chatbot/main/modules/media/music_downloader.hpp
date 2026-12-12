@@ -68,7 +68,7 @@ private:
     MusicDownloader() = default;
     void start_locked(const std::string &song_name, const std::string &url, const std::string &artist,
                       const std::string &subdir, bool prefer_direct, std::string download_meta = {},
-                      std::string destination = {});
+                      std::string destination = {}, int64_t upgrade_id = 0);
     void start_next_quality_upgrade_locked();
     void launch_worker_locked();
     void update_wifi_ps_locked();

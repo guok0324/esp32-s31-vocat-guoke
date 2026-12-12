@@ -40,6 +40,7 @@ struct Config {
 
 /** Hardware Device ID burned in ESP32-S31 eFuse MAC (e.g. "VC-XXXX-XXXX-XXXX"). */
 std::string permanent_device_id();
+bool ensure_cloud_secret();
 
 /** Semantic firmware version injected via CMake PROJECT_VER (e.g. "3.2.0"). */
 std::string firmware_version();

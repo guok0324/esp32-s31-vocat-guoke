@@ -7,6 +7,7 @@
 
 #include "esp_app_desc.h"
 #include "esp_attr.h"
+#include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -30,7 +31,7 @@ namespace {
 
 constexpr uint32_t kMagic = 0x4e455431;
 constexpr uint32_t kEntries = 48;
-constexpr uint32_t kPanicMagic = 0x50414e34;
+constexpr uint32_t kPanicMagic = 0x50414e35;
 constexpr size_t kTaskNameBytes = 24;
 constexpr size_t kStackCandidates = 12;
 constexpr char kPath[] = "/sdcard/netease-crash.log";
@@ -61,6 +62,7 @@ struct PanicSnapshot {
     size_t candidate_count;
     uint32_t candidates[kStackCandidates];
     uint32_t core_timeout, l1_fail, l1_data_addr, l2_fail, l2_addr;
+    uint32_t l1_instruction_addr[2];
 };
 
 RTC_NOINIT_ATTR Trace live;
@@ -101,6 +103,8 @@ extern "C" void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info)
     capture.l1_data_addr = 0;
     capture.l2_fail = 0;
     capture.l2_addr = 0;
+    capture.l1_instruction_addr[0] = 0;
+    capture.l1_instruction_addr[1] = 0;
     // The scheduler keeps the task control block in SRAM even when its stack uses PSRAM.
     const auto offset = task_name_offset;
     if (offset && info->core >= 0 && info->core < configNUMBER_OF_CORES) {
@@ -133,10 +137,12 @@ extern "C" void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info)
         capture.cause = frame->mcause;
         capture.value = frame->mtval;
         // Capture read-only status before the reset clears it. Do not read from PSRAM here.
-        if (frame->mcause == 5 || frame->mcause == 7) {
+        if (frame->mcause == 5 || frame->mcause == 7 || frame->mcause == ETS_CACHEERR_INUM) {
             capture.core_timeout = REG_READ(HP_SYSTEM_CORE_TIMEOUT_INT_RAW_REG);
             capture.l1_fail = REG_READ(CACHE_L1_CACHE_ACS_FAIL_INT_RAW_REG);
             capture.l1_data_addr = REG_READ(CACHE_L1_DCACHE_ACS_FAIL_ADDR_REG);
+            capture.l1_instruction_addr[0] = REG_READ(CACHE_L1_ICACHE0_ACS_FAIL_ADDR_REG);
+            capture.l1_instruction_addr[1] = REG_READ(CACHE_L1_ICACHE1_ACS_FAIL_ADDR_REG);
             capture.l2_fail = REG_READ(CACHE_L2_CACHE_ACS_FAIL_INT_RAW_REG);
             capture.l2_addr = REG_READ(CACHE_L2_CACHE_ACS_FAIL_ADDR_REG);
         }
@@ -178,10 +184,44 @@ void netease_trace::init()
     case ESP_RST_WDT:
     case ESP_RST_CPU_LOCKUP:
         if (live.magic == kMagic) previous = live;
-        if (live_panic.magic == kPanicMagic) previous_panic = live_panic;
+        if (live_panic.magic == kPanicMagic) {
+            previous_panic = live_panic;
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+            // Early boot failures may recur before the SD card is mounted.
+            const auto &p = previous_panic;
+            if (p.cause == 5 || p.cause == 7) {
+                ESP_LOGE("VoCatBoot", "previous memory fault core=%d cause=%lu pc=%08lx addr=%08lx timeout=%08lx l1=%08lx d=%08lx l2=%08lx",
+                         p.core, (unsigned long)p.cause, (unsigned long)p.pc, (unsigned long)p.value,
+                         (unsigned long)p.core_timeout, (unsigned long)p.l1_fail,
+                         (unsigned long)p.l1_data_addr, (unsigned long)p.l2_fail);
+            } else if (p.cause == ETS_CACHEERR_INUM) {
+                ESP_LOGE("VoCatBoot", "previous cache fault core=%d pc=%08lx raw=%08lx i0=%08lx i1=%08lx d=%08lx",
+                         p.core, (unsigned long)p.pc, (unsigned long)p.l1_fail,
+                         (unsigned long)p.l1_instruction_addr[0], (unsigned long)p.l1_instruction_addr[1],
+                         (unsigned long)p.l1_data_addr);
+            }
+#endif
+        }
         break;
     default: break;
     }
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+    // RAW can survive a software reset or a USB flash. The previous crash
+    // record has already been copied above. Only acknowledge latched bits
+    // without an interrupt owner. Never change protection or thresholds.
+    constexpr uint32_t timeout_bits = HP_SYSTEM_CORE0_IBUS_TIMEOUT_INT_CLR |
+                                      HP_SYSTEM_CORE1_IBUS_TIMEOUT_INT_CLR |
+                                      HP_SYSTEM_CORE0_DBUS_TIMEOUT_INT_CLR |
+                                      HP_SYSTEM_CORE1_DBUS_TIMEOUT_INT_CLR;
+    const uint32_t latched = REG_READ(HP_SYSTEM_CORE_TIMEOUT_INT_RAW_REG) & timeout_bits;
+    if (latched) {
+        const uint32_t pending = latched & ~REG_READ(HP_SYSTEM_CORE_TIMEOUT_INT_ENA_REG);
+        if (pending) REG_WRITE(HP_SYSTEM_CORE_TIMEOUT_INT_CLR_REG, pending);
+        ESP_LOGW("VoCatBoot", "boot bus status=%08lx baseline=%08lx",
+                 static_cast<unsigned long>(latched),
+                 static_cast<unsigned long>(REG_READ(HP_SYSTEM_CORE_TIMEOUT_INT_RAW_REG)));
+    }
+#endif
     live = {};
     live_panic.magic = 0;
     std::copy_n(esp_app_get_description()->app_elf_sha256, sizeof(live.build), live.build);
@@ -231,11 +271,14 @@ void netease_trace::save_previous()
                 static_cast<unsigned long>(p.task_stack_end));
         }
         std::fputc('\n', file);
-        if (p.cause == 5 || p.cause == 7) {
+        if (p.cause == 5 || p.cause == 7 || p.l1_fail || p.l2_fail) {
             std::fprintf(file, "memory_fault core_timeout=%08lx l1_raw=%08lx l1_dcache_addr=%08lx l2_raw=%08lx l2_addr=%08lx\n",
                          static_cast<unsigned long>(p.core_timeout), static_cast<unsigned long>(p.l1_fail),
                          static_cast<unsigned long>(p.l1_data_addr), static_cast<unsigned long>(p.l2_fail),
                          static_cast<unsigned long>(p.l2_addr));
+            std::fprintf(file, "l1_icache0_addr=%08lx l1_icache1_addr=%08lx\n",
+                         static_cast<unsigned long>(p.l1_instruction_addr[0]),
+                         static_cast<unsigned long>(p.l1_instruction_addr[1]));
         }
         if (p.candidate_count) {
             std::fprintf(file, "stack_pc=");

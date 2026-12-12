@@ -48,8 +48,10 @@ bool s_cloud_transfer_boost = false;
 bool s_prefer_direct = false;
 std::string s_download_meta;
 std::vector<netease_cache::QualityUpgrade> s_quality_jobs;
-bool s_quality_upgrade = false;
+size_t s_quality_failures = 0;
+int64_t s_upgrade_id = 0;
 std::string s_resume_etag;
+uint32_t s_download_sd_generation = 0;
 
 bool is_generic_artist(std::string_view artist)
 {
@@ -346,7 +348,7 @@ void MusicDownloader::cancel()
     s_cancel_req.store(true, std::memory_order_release);
     if (!s_worker_running.load(std::memory_order_acquire)) {
         storage::SdAccess sd;
-        if (sd && !s_st.final_path.empty()) {
+        if (sd && storage::sd_generation() == s_download_sd_generation && !s_st.final_path.empty()) {
             remove((s_st.final_path + ".part").c_str());
         }
         s_st = DownloadStatus{};
@@ -393,7 +395,7 @@ DownloadStatus MusicDownloader::start_or_resume(const std::string &song_name, co
 
 void MusicDownloader::start_locked(const std::string &song_name, const std::string &url,
                                    const std::string &artist, const std::string &subdir, bool prefer_direct,
-                                   std::string download_meta, std::string destination)
+                                   std::string download_meta, std::string destination, int64_t upgrade_id)
 {
     storage::SdAccess sd;
     if (!sd || song_name.empty() || url.empty()) {
@@ -404,11 +406,14 @@ void MusicDownloader::start_locked(const std::string &song_name, const std::stri
         s_st.message = !sd ? "未检测到SD卡" : "歌曲下载地址无效";
         return;
     }
-    const bool same_song = (s_st.song_name == song_name && s_st.url == url);
+    const auto generation = storage::sd_generation();
+    const bool same_card = generation == s_download_sd_generation;
+    s_download_sd_generation = generation;
+    const bool same_song = same_card && s_st.song_name == song_name && s_st.url == url;
     if (!same_song || !download_meta.empty()) s_download_meta = std::move(download_meta);
-    s_quality_upgrade = !destination.empty();
-    const std::string final_path = s_quality_upgrade ? std::move(destination) : make_clean_final_path(song_name, artist, subdir);
-    if (const std::string existing = s_quality_upgrade ? std::string{} : find_downloaded_url(song_name, url, artist, subdir);
+    s_upgrade_id = upgrade_id;
+    const std::string final_path = upgrade_id ? std::move(destination) : make_clean_final_path(song_name, artist, subdir);
+    if (const std::string existing = upgrade_id ? std::string{} : find_downloaded_url(song_name, url, artist, subdir);
         !existing.empty()) {
         s_st = DownloadStatus{};
         s_st.state = DownloadState::Done;
@@ -428,7 +433,7 @@ void MusicDownloader::start_locked(const std::string &song_name, const std::stri
         s_st.message = "继续下载...";
     } else {
         /* Fresh download */
-        if (!s_st.final_path.empty() && s_st.final_path != final_path) {
+        if (same_card && !s_st.final_path.empty() && s_st.final_path != final_path) {
             remove((s_st.final_path + ".part").c_str());
         }
         remove((final_path + ".part").c_str());
@@ -453,6 +458,7 @@ bool MusicDownloader::upgrade_netease_quality(std::vector<netease_cache::Quality
     std::lock_guard<std::mutex> lock(s_mu);
     if (jobs.empty() || s_worker_running.load()) return false;
     std::reverse(jobs.begin(), jobs.end());
+    s_quality_failures = 0;
     s_quality_jobs = std::move(jobs);
     start_next_quality_upgrade_locked();
     return s_worker_running.load();
@@ -460,15 +466,22 @@ bool MusicDownloader::upgrade_netease_quality(std::vector<netease_cache::Quality
 
 void MusicDownloader::start_next_quality_upgrade_locked()
 {
-    while (!s_quality_jobs.empty()) {
-        auto job = std::move(s_quality_jobs.back());
-        s_quality_jobs.pop_back();
-        const auto url = netease_cache::signed_offline_audio_url(job.id, true);
-        if (url.empty()) break;
-        start_locked(job.title, url, {}, "netease", true, std::move(job.metadata), std::move(job.destination));
-        if (s_worker_running.load()) return;
+    if (s_quality_jobs.empty()) return;
+    storage::SdAccess sd;
+    auto job = std::move(s_quality_jobs.back());
+    s_quality_jobs.pop_back();
+    const bool same_card = sd && job.sd_generation == storage::sd_generation();
+    const auto url = same_card ? netease_cache::signed_offline_audio_url(job.id, true) : std::string{};
+    if (url.empty()) {
+        s_st = DownloadStatus{};
+        s_st.state = DownloadState::Error;
+        s_st.song_name = job.title;
+        s_st.message = same_card ? "歌曲下载地址无效" : "SD卡已移除";
+    } else {
+        start_locked(job.title, url, {}, "netease", true, {}, std::move(job.destination), job.id);
     }
-    s_quality_jobs.clear();
+    // Failed task allocation must not cause a tight loop over the entire queue.
+    if (!s_worker_running.load()) s_quality_jobs.clear();
 }
 
 void MusicDownloader::launch_worker_locked()
@@ -481,6 +494,7 @@ void MusicDownloader::launch_worker_locked()
         s_worker_running.store(false, std::memory_order_release);
         s_st.state = DownloadState::Error;
         s_st.message = "任务创建失败";
+        watch_alarm::AlarmManager::get_instance().finish_activity("music_dl");
         update_wifi_ps_locked();
         return;
     }
@@ -498,27 +512,30 @@ void MusicDownloader::worker_entry(void *arg)
 void MusicDownloader::worker_loop()
 {
     storage::SdAccess sd;
-    if (!sd) {
-        std::lock_guard<std::mutex> lock(s_mu);
+    const auto fail_start_locked = [this](const char *message) {
         s_st.state = DownloadState::Error;
-        s_st.message = "SD卡已移除";
+        s_st.message = message;
         s_quality_jobs.clear();
         s_worker_running.store(false, std::memory_order_release);
+        watch_alarm::AlarmManager::get_instance().finish_activity("music_dl");
         update_wifi_ps_locked();
-        return;
-    }
+    };
     std::string url, final_path, part_path, resume_etag, download_meta;
     int64_t resume_offset = 0;
     bool prefer_direct = false;
-    bool quality_upgrade = false;
+    int64_t upgrade_id = 0;
     {
         std::lock_guard<std::mutex> lock(s_mu);
+        if (!sd || s_download_sd_generation != storage::sd_generation()) {
+            fail_start_locked("SD卡已移除");
+            return;
+        }
         url = s_st.url;
         final_path = s_st.final_path;
         part_path = final_path + ".part";
         prefer_direct = s_prefer_direct;
         download_meta = s_download_meta;
-        quality_upgrade = s_quality_upgrade;
+        upgrade_id = s_upgrade_id;
         struct stat pst{};
         resume_etag = s_resume_etag;
         if (strong_etag(resume_etag) && stat(part_path.c_str(), &pst) == 0 && pst.st_size > 0) {
@@ -527,27 +544,25 @@ void MusicDownloader::worker_loop()
         s_st.downloaded_bytes = resume_offset;
     }
 
+    const bool quality_upgrade = upgrade_id > 0;
     mkdir("/sdcard/music", 0755);
     if (final_path.starts_with("/sdcard/music/netease/")) {
         mkdir("/sdcard/music/netease", 0755);
     }
 
     auto *net_buf = static_cast<uint8_t *>(heap_caps_malloc(kHttpReadBufSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    auto *wr_buf = static_cast<uint8_t *>(heap_caps_malloc(kSdWriteBufSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto *wr_buf = storage::allocate_sd_io_buffer(kSdWriteBufSize);
     if (net_buf == nullptr || wr_buf == nullptr) {
         if (net_buf) heap_caps_free(net_buf);
         if (wr_buf) heap_caps_free(wr_buf);
         std::lock_guard<std::mutex> lock(s_mu);
-        s_st.state = DownloadState::Error;
-        s_st.message = "内存不足";
-        s_quality_jobs.clear();
-        s_worker_running.store(false, std::memory_order_release);
-        update_wifi_ps_locked();
+        fail_start_locked("内存不足");
         return;
     }
 
     ResponseHeaders headers;
     bool finished = false;
+    bool metadata_failed = false;
     bool paused = false;
     bool canceled = false;
     std::string err_msg = "网络中断";
@@ -691,7 +706,7 @@ void MusicDownloader::worker_loop()
                             resume_offset = 0;
                         }
                         const int64_t total_bytes = server_resumed ? range_total : std::max<int64_t>(0, content_len);
-                        FILE *fp = fopen(part_path.c_str(), server_resumed ? "ab" : "wb");
+                        FILE *fp = netease_cache::open_partial(part_path, resume_offset);
                         if (fp != nullptr) {
                             int64_t written = resume_offset;
                             size_t wr_fill = 0;
@@ -808,15 +823,15 @@ void MusicDownloader::worker_loop()
                                 io_ok = false;
                                 err_msg = "SD写入失败";
                             }
-                            const bool closed_ok = (fclose(fp) == 0);
+                            const bool closed_ok = netease_cache::close_partial(fp, part_path);
                             if (!closed_ok) {
                                 io_ok = false;
                                 err_msg = "SD写入失败";
                             }
 
-                            if (canceled) {
-                                remove(part_path.c_str());
-                            } else if (paused && io_ok) {
+                            if (!canceled && paused && io_ok) {
+                                // Only the response whose bytes are on disk can identify this prefix.
+                                resume_etag = headers.etag;
                                 std::lock_guard<std::mutex> lock(s_mu);
                                 s_st.downloaded_bytes = written;
                                 s_st.speed_kbps = 0;
@@ -825,14 +840,18 @@ void MusicDownloader::worker_loop()
                                 } else {
                                     s_st.percent = -1;
                                 }
-                            } else if (!paused && io_ok && written > (via_proxy || signed_offline ? 4096 : 0) &&
+                            } else if (!canceled && !paused && io_ok && written > (via_proxy || signed_offline ? 4096 : 0) &&
                                        (total_bytes == 0 || written == total_bytes) &&
                                        esp_http_client_is_complete_data_received(client)) {
                                 const bool committed = quality_upgrade ?
-                                    netease_cache::commit_audio(part_path, final_path) :
-                                    rename(part_path.c_str(), final_path.c_str()) == 0;
+                                    netease_cache::commit_audio(part_path, final_path, upgrade_id) :
+                                    storage::publish_new_file(part_path, final_path, static_cast<size_t>(written)) ==
+                                        storage::PublishResult::Saved;
                                 if (committed) {
-                                    netease_cache::save_download_info(final_path, download_meta);
+                                    if (!quality_upgrade && final_path.starts_with("/sdcard/music/netease/")) {
+                                        metadata_failed = !netease_cache::save_download_info(final_path, download_meta);
+                                        if (metadata_failed) ESP_LOGW(TAG, "MP3 saved without metadata");
+                                    }
                                     finished = true;
                                     const int64_t elapsed_ms = std::max<int64_t>(1, (esp_timer_get_time() - dl_started_us) / 1000);
                                     const int avg_kbps = static_cast<int>((written * 1000LL) / (elapsed_ms * 1024LL));
@@ -842,7 +861,7 @@ void MusicDownloader::worker_loop()
                                 } else {
                                     err_msg = "保存失败";
                                 }
-                            } else {
+                            } else if (!canceled) {
                                 if (io_ok) {
                                     err_msg = "下载不完整";
                                 }
@@ -902,14 +921,17 @@ void MusicDownloader::worker_loop()
     {
         std::lock_guard<std::mutex> lock(s_mu);
         notify_song = s_st.song_name;
-        s_resume_etag = paused && strong_etag(headers.etag) ? headers.etag : std::string{};
+        if (!finished && s_cancel_req.load(std::memory_order_acquire)) canceled = true;
+        s_resume_etag = paused && !canceled && strong_etag(resume_etag) ? resume_etag : std::string{};
         if (canceled) {
+            if (storage::sd_generation() == s_download_sd_generation) remove(part_path.c_str());
             s_st = DownloadStatus{};
         } else if (finished) {
             s_st.state = DownloadState::Done;
             s_st.percent = 100;
             s_st.speed_kbps = 0;
-            s_st.message = quality_upgrade ? "已升级高音质" : "已下载";
+            s_st.message = quality_upgrade ? "已升级高音质" :
+                metadata_failed ? "已下载，歌曲信息保存失败" : "已下载";
         } else if (paused) {
             s_st.state = DownloadState::Paused;
             s_st.speed_kbps = 0;
@@ -922,10 +944,26 @@ void MusicDownloader::worker_loop()
         s_worker_running.store(false, std::memory_order_release);
         update_wifi_ps_locked();
         am.finish_activity("music_dl");
-        if (canceled || paused) s_quality_jobs.clear();
+        if (s_cancel_req.load() || s_pause_req.load() || canceled || paused ||
+            err_msg == "SD卡已移除" || err_msg == "SD写入失败" || err_msg == "无法创建文件") {
+            s_quality_jobs.clear();
+        }
+        if (quality_upgrade && !finished && !canceled && !paused) ++s_quality_failures;
         if (quality_upgrade && !s_quality_jobs.empty()) {
             start_next_quality_upgrade_locked();
             if (s_worker_running.load()) return;
+            // The next job failed to start. Report it instead of the previous song's success.
+            finished = false;
+            notify_song = s_st.song_name;
+            err_msg = s_st.message;
+            ++s_quality_failures;
+        }
+        if (quality_upgrade && !canceled && !paused && (s_quality_failures > 1 || (finished && s_quality_failures))) {
+            notify_song = "批量升级";
+            err_msg = std::to_string(s_quality_failures) + " 首失败";
+            s_st.message = err_msg;
+            s_st.state = DownloadState::Error;
+            finished = false;
         }
     }
     if (!canceled && !paused && !notify_song.empty()) {
@@ -933,7 +971,8 @@ void MusicDownloader::worker_loop()
             Display::get_instance().send_storage_task([]() {
                 MusicSession::get_instance().scan_local_tracks();
             });
-            am.push_notification(quality_upgrade ? "音质升级完成" : "音乐下载完成", notify_song, "音乐");
+            am.push_notification(quality_upgrade ? "音质升级完成" : "音乐下载完成",
+                                 metadata_failed ? notify_song + " · 歌曲信息保存失败" : notify_song, "音乐");
         } else {
             am.push_notification(quality_upgrade ? "音质升级失败" : "音乐下载失败", notify_song + " · " + err_msg, "音乐");
         }

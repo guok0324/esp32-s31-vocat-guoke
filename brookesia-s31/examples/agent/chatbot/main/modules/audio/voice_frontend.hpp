@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 #include "brookesia/hal_adaptor/audio/device.hpp"
 #include "esp_aec.h"
@@ -13,6 +14,10 @@
 #include "esp_ns.h"
 
 namespace watch_audio {
+
+// HAL arbitrates microphone reads, but not the interval between closing the
+// recorder and restoring XiaoZhi. Only the session owner may suspend/resume it.
+inline std::mutex voice_session_mutex;
 
 /*
  * Shared 16 kHz mono voice capture & enhancement pipeline for:

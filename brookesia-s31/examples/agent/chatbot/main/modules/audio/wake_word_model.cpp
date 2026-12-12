@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "psa/crypto.h"
@@ -91,15 +92,12 @@ struct FlashJob {
     bool ok = false;
 };
 
-void flash_task(void *arg)
+void write_model(FlashJob *job)
 {
-    auto *job = static_cast<FlashJob *>(arg);
     constexpr size_t kChunk = 4096;
     auto *bounce = static_cast<uint8_t *>(heap_caps_malloc(kChunk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     if (!bounce) {
         *job->err_out = "内部内存不足，无法写入 Flash";
-        xSemaphoreGive(job->done);
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -113,8 +111,6 @@ void flash_task(void *arg)
         *job->err_out = "擦除 model 分区失败";
         ESP_LOGE(TAG, "esp_partition_erase_range failed: %s", esp_err_to_name(err));
         free(bounce);
-        xSemaphoreGive(job->done);
-        vTaskDelete(nullptr);
         return;
     }
 
@@ -126,19 +122,14 @@ void flash_task(void *arg)
             *job->err_out = "写入 model 分区失败";
             ESP_LOGE(TAG, "esp_partition_write failed @ %u: %s", static_cast<unsigned>(off), esp_err_to_name(err));
             free(bounce);
-            xSemaphoreGive(job->done);
-            vTaskDelete(nullptr);
             return;
         }
     }
 
-    psa_crypto_init();
     psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
-    if (psa_hash_setup(&op, PSA_ALG_SHA_256) != PSA_SUCCESS) {
+    if (psa_crypto_init() != PSA_SUCCESS || psa_hash_setup(&op, PSA_ALG_SHA_256) != PSA_SUCCESS) {
         *job->err_out = "校验初始化失败";
         free(bounce);
-        xSemaphoreGive(job->done);
-        vTaskDelete(nullptr);
         return;
     }
     for (size_t off = 0; off < job->len; off += kChunk) {
@@ -148,11 +139,14 @@ void flash_task(void *arg)
             psa_hash_abort(&op);
             *job->err_out = "回读校验失败";
             free(bounce);
-            xSemaphoreGive(job->done);
-            vTaskDelete(nullptr);
             return;
         }
-        psa_hash_update(&op, bounce, n);
+        if (psa_hash_update(&op, bounce, n) != PSA_SUCCESS) {
+            psa_hash_abort(&op);
+            free(bounce);
+            *job->err_out = "回读摘要计算失败";
+            return;
+        }
     }
     uint8_t digest[32] = {};
     size_t dig_len = 0;
@@ -161,8 +155,6 @@ void flash_task(void *arg)
 
     if (hr != PSA_SUCCESS || dig_len != sizeof(digest)) {
         *job->err_out = "回读摘要计算失败";
-        xSemaphoreGive(job->done);
-        vTaskDelete(nullptr);
         return;
     }
     char hex[65] = {};
@@ -170,16 +162,20 @@ void flash_task(void *arg)
     if (*job->expected_sha != hex) {
         ESP_LOGE(TAG, "Read-back SHA256 mismatch! exp=%s act=%s", job->expected_sha->c_str(), hex);
         *job->err_out = "写入后校验不一致，请重试";
-        xSemaphoreGive(job->done);
-        vTaskDelete(nullptr);
         return;
     }
 
     ESP_LOGI(TAG, "Flashed and verified model partition (%u B, sha=%.12s)",
              static_cast<unsigned>(job->len), hex);
     job->ok = true;
+}
+
+void flash_task(void *arg)
+{
+    auto *job = static_cast<FlashJob *>(arg);
+    write_model(job);
     xSemaphoreGive(job->done);
-    vTaskDelete(nullptr);
+    vTaskSuspend(nullptr);
 }
 
 } // namespace
@@ -348,6 +344,9 @@ bool flash_partition_cache_safe(const uint8_t *psram_data, size_t len,
         return false;
     }
     xSemaphoreTake(job.done, portMAX_DELAY);
+    // Reap the WithCaps worker from its owner without allocating a cleanup task.
+    while (eTaskGetState(h) != eSuspended) vTaskDelay(1);
+    vTaskDeleteWithCaps(h);
     vSemaphoreDelete(job.done);
     return job.ok;
 }

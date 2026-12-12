@@ -43,10 +43,14 @@ constexpr int kScreenSize = 360;
 constexpr int kPhotoW = 360;
 constexpr int kPhotoH = 360;
 constexpr int kThumbSize = 112;    // 112x112 RGB565 = 25,088 B per thumbnail
-constexpr size_t kMaxThumbCache = 64; // ~1.56 MB PSRAM peak, viewport-prioritized LRU for >64
 constexpr size_t kMediaPageItems = 64;
 constexpr int kPagerHeight = 36;
 constexpr int kGridGap = 12;
+constexpr int kTileSize = 118;
+constexpr int kGridPitch = kTileSize + kGridGap;
+constexpr int kThumbRadius = 3 * kScreenSize / 2;
+// Two columns across three viewports plus a spare row for reversing a scroll.
+constexpr size_t kMaxThumbCache = 2 * ((2 * kThumbRadius + kGridPitch - 1) / kGridPitch + 1);
 
 bool has_ext_ci(const char *name, const char *ext)
 {
@@ -200,8 +204,8 @@ void ScreenAlbum::build_ui()
     lv_obj_set_size(grid_box_, 248, LV_SIZE_CONTENT);
     lv_obj_set_pos(grid_box_, (kScreenSize - 248) / 2, 100);
     lv_obj_set_flex_flow(grid_box_, LV_FLEX_FLOW_ROW_WRAP);
-    lv_obj_set_style_pad_column(grid_box_, 12, 0);
-    lv_obj_set_style_pad_row(grid_box_, 12, 0);
+    lv_obj_set_style_pad_column(grid_box_, kGridGap, 0);
+    lv_obj_set_style_pad_row(grid_box_, kGridGap, 0);
     lv_obj_remove_flag(grid_box_, LV_OBJ_FLAG_SCROLLABLE);
 
     grid_empty_lbl_ = lv_label_create(grid_view_);
@@ -381,7 +385,7 @@ void ScreenAlbum::build_ui()
     lv_obj_add_event_cb(back_btn_, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
-        if (self) self->show_grid_view(true);
+        if (self) self->handle_back();
     }, LV_EVENT_SHORT_CLICKED, this);
 
     action_btn_ = make_hud_btn(48, 156, 268, WI_SEARCH, &font_icons, &action_lbl_);
@@ -560,6 +564,11 @@ void ScreenAlbum::release_thumbnails()
 {
     ++*thumb_request_;
     thumb_worker_busy_ = false;
+    thumb_handoff_failed_.reset();
+    if (thumb_retry_timer_) {
+        lv_timer_delete(thumb_retry_timer_);
+        thumb_retry_timer_ = nullptr;
+    }
     for (auto &slot : thumb_slots_) {
         if (slot.img) {
             lv_image_set_src(slot.img, nullptr);
@@ -796,7 +805,10 @@ void ScreenAlbum::render_grid()
                 auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
                 auto *obj = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
                 const auto offset = reinterpret_cast<size_t>(lv_obj_get_user_data(obj));
-                display.send_display_task([self, offset] {
+                const auto gen = self->thumb_request_;
+                const auto req = gen->load();
+                display.send_display_task([self, gen, req, offset] {
+                    if (gen->load() != req) return;
                     if (!self->is_active_.load() || self->view_mode_ != ViewMode::Grid) return;
                     self->grid_offset_ = offset;
                     self->saved_grid_scroll_y_ = 0;
@@ -817,7 +829,7 @@ void ScreenAlbum::render_grid()
         lv_obj_remove_style_all(tile);
         watch_ui::apply_theme_card(tile, false, 16);
         watch_ui::apply_theme_press(tile);
-        lv_obj_set_size(tile, 118, 118);
+        lv_obj_set_size(tile, kTileSize, kTileSize);
         /* Zero clip_corner! Rounded corners are baked directly into decoded RGB565 thumbnails
          * for 60 FPS scroll without LVGL offscreen ARGB8888 layers. */
         lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
@@ -891,9 +903,8 @@ void ScreenAlbum::render_grid()
         lv_obj_scroll_to_y(grid_scroll_, saved_grid_scroll_y_, LV_ANIM_OFF);
     }
 
-    /* Decode thumbnails viewport-first on background worker so ALL older photos load too! */
-    ++*thumb_request_;
-    thumb_worker_busy_ = false;
+    // release_thumbnails() already invalidated the previous page. Scroll callbacks
+    // may have started decoding the new page during scroll_to_y above.
     resume_thumbnail_decoding();
 }
 
@@ -911,7 +922,7 @@ std::shared_ptr<uint16_t> ScreenAlbum::evict_farthest_thumb_if_needed()
     for (size_t i = 0; i < thumb_slots_.size(); ++i) {
         if (thumb_slots_[i].state != ThumbState::Ready) continue;
         const int pager = filtered_indices_.size() > kMediaPageItems ? kPagerHeight + kGridGap : 0;
-        const int tile_cy = 100 + pager + static_cast<int>(i / 2) * 130 + 59;
+        const int tile_cy = 100 + pager + static_cast<int>(i / 2) * kGridPitch + kTileSize / 2;
         const int d = std::abs(tile_cy - view_cy);
         if (d > max_dist) {
             max_dist = d;
@@ -926,6 +937,7 @@ std::shared_ptr<uint16_t> ScreenAlbum::evict_farthest_thumb_if_needed()
         }
         if (s.ph) lv_obj_remove_flag(s.ph, LV_OBJ_FLAG_HIDDEN);
         lv_image_cache_drop(&s.dsc);
+        s.dsc = {};
         s.state = ThumbState::Pending;
         return std::move(s.pixels);
     }
@@ -934,17 +946,24 @@ std::shared_ptr<uint16_t> ScreenAlbum::evict_farthest_thumb_if_needed()
 
 void ScreenAlbum::resume_thumbnail_decoding()
 {
+    if (thumb_handoff_failed_ && thumb_handoff_failed_->exchange(false)) {
+        // A full display queue dropped the result. Requeue on the LVGL thread only.
+        for (auto &slot : thumb_slots_) {
+            if (slot.state == ThumbState::Decoding) slot.state = ThumbState::Pending;
+        }
+        thumb_worker_busy_ = false;
+    }
     if (thumb_worker_busy_ || view_mode_ != ViewMode::Grid || !is_active_.load(std::memory_order_acquire)) {
         return;
     }
     const int view_cy = (grid_scroll_ ? static_cast<int>(lv_obj_get_scroll_y(grid_scroll_)) : 0) + 180;
     size_t best = thumb_slots_.size();
     // The viewport and its two neighbors keep the preview ready without cycling distant entries.
-    int best_dist = round_ui::kScreenSize + round_ui::kScreenSize / 2;
-    for (size_t i = 0; i < thumb_slots_.size() && i < filtered_indices_.size(); ++i) {
+    int best_dist = kThumbRadius;
+    for (size_t i = 0; i < thumb_slots_.size() && grid_offset_ + i < filtered_indices_.size(); ++i) {
         if (thumb_slots_[i].state != ThumbState::Pending) continue;
         const int pager = filtered_indices_.size() > kMediaPageItems ? kPagerHeight + kGridGap : 0;
-        const int tile_cy = 100 + pager + static_cast<int>(i / 2) * 130 + 59;
+        const int tile_cy = 100 + pager + static_cast<int>(i / 2) * kGridPitch + kTileSize / 2;
         const int d = std::abs(tile_cy - view_cy);
         if (d < best_dist) {
             best_dist = d;
@@ -953,12 +972,15 @@ void ScreenAlbum::resume_thumbnail_decoding()
     }
     if (best < thumb_slots_.size()) {
         decode_thumb_slot(thumb_request_->load(), best);
+    } else if (thumb_retry_timer_) {
+        lv_timer_pause(thumb_retry_timer_);
     }
 }
 
 void ScreenAlbum::decode_thumb_slot(uint32_t req_id, size_t slot_idx)
 {
-    if (slot_idx >= thumb_slots_.size() || slot_idx >= filtered_indices_.size()) return;
+    if (slot_idx >= thumb_slots_.size() || grid_offset_ >= filtered_indices_.size() ||
+            slot_idx >= filtered_indices_.size() - grid_offset_) return;
     if (thumb_request_->load() != req_id || view_mode_ != ViewMode::Grid) return;
 
     auto reusable_pixels = evict_farthest_thumb_if_needed();
@@ -970,9 +992,18 @@ void ScreenAlbum::decode_thumb_slot(uint32_t req_id, size_t slot_idx)
     const bool is_vid = (item.type == MediaType::Video);
     const uint32_t corner_bg = watch_ui::theme().surface;
     auto treq_ptr = thumb_request_;
+    if (!thumb_handoff_failed_) thumb_handoff_failed_ = std::make_shared<std::atomic<bool>>(false);
+    if (!thumb_retry_timer_) {
+        thumb_retry_timer_ = lv_timer_create([](lv_timer_t *timer) {
+            auto *self = static_cast<ScreenAlbum *>(lv_timer_get_user_data(timer));
+            self->resume_thumbnail_decoding();
+        }, 250, this);
+    }
+    if (thumb_retry_timer_) lv_timer_resume(thumb_retry_timer_);
 
     if (!Display::get_instance().send_camera_task([
-            this, path, is_vid, corner_bg, treq_ptr, req_id, slot_idx, pixels = std::move(reusable_pixels)]() mutable {
+            this, path, is_vid, corner_bg, treq_ptr, req_id, slot_idx, failure = thumb_handoff_failed_,
+            pixels = std::move(reusable_pixels)]() mutable {
         if (treq_ptr->load() != req_id) return;
         if (!pixels) {
             auto *buf = static_cast<uint16_t *>(heap_caps_aligned_alloc(
@@ -983,7 +1014,7 @@ void ScreenAlbum::decode_thumb_slot(uint32_t req_id, size_t slot_idx)
         const bool ok = pixels && media_decoder::decode_square_thumbnail_rgb565(
             path.c_str(), is_vid, pixels.get(), kThumbSize, &dur_sec, corner_bg);
 
-        Display::get_instance().send_display_task([this, treq_ptr, req_id, slot_idx, pixels, ok, dur_sec, is_vid]() {
+        if (!Display::get_instance().send_display_task([this, treq_ptr, req_id, slot_idx, pixels, ok, dur_sec, is_vid]() {
             if (treq_ptr->load() != req_id) return;
             thumb_worker_busy_ = false;
             if (!is_active_.load(std::memory_order_acquire)) return;
@@ -1014,7 +1045,7 @@ void ScreenAlbum::decode_thumb_slot(uint32_t req_id, size_t slot_idx)
                 }
             }
             resume_thumbnail_decoding();
-        });
+        })) failure->store(true);
     })) {
         thumb_worker_busy_ = false;
         thumb_slots_[slot_idx].state = ThumbState::Pending;
@@ -1215,7 +1246,7 @@ void ScreenAlbum::schedule_hud_autohide()
             self->set_hud_visible(false);
         }
     }, 3500, this);
-    lv_timer_set_repeat_count(hud_hide_timer_, 1);
+    if (hud_hide_timer_) lv_timer_set_repeat_count(hud_hide_timer_, 1);
 }
 
 bool ScreenAlbum::owns_video_seek_at(const lv_point_t &point) const
@@ -1287,6 +1318,9 @@ void ScreenAlbum::stop_video_playback()
 
 void ScreenAlbum::show_video_item(const MediaItem &item, uint32_t position, bool paused, bool keep_fit)
 {
+    // The worker can still own the player after the album or its viewer has closed.
+    const auto gen = decode_request_;
+    const auto req = ++*gen;
     stop_video_playback();
     video_paused_ = paused;
     if (!keep_fit) video_fullscreen_ = false;
@@ -1312,9 +1346,10 @@ void ScreenAlbum::show_video_item(const MediaItem &item, uint32_t position, bool
     auto player = std::make_shared<media_decoder::VideoPlayer>(item.path);
     video_player_ = player;
     const std::weak_ptr<media_decoder::VideoPlayer> weak = player;
-    auto on_frame = [this, weak](const media_decoder::VideoFrameInfo &info) {
+    auto on_frame = [this, weak, gen, req](const media_decoder::VideoFrameInfo &info) {
         if (watch_intercom::foreground_call()) return;
-        Display::get_instance().send_display_task([this, weak, info]() {
+        Display::get_instance().send_display_task([this, weak, gen, req, info]() {
+            if (gen->load() != req) return;
             auto owner = weak.lock();
             if (!owner || video_player_ != owner || view_mode_ != ViewMode::Video) return;
             const bool first = !video_pixels_;
@@ -1354,10 +1389,12 @@ void ScreenAlbum::show_video_item(const MediaItem &item, uint32_t position, bool
         });
     };
 
-    auto on_error = [this, weak](const std::string &err) {
-        Display::get_instance().send_display_task([this, weak, err]() {
+    auto on_error = [this, weak, gen, req](const std::string &err) {
+        Display::get_instance().send_display_task([this, weak, gen, req, err]() {
+            if (gen->load() != req) return;
             auto owner = weak.lock();
             if (!owner || video_player_ != owner || view_mode_ != ViewMode::Video) return;
+            video_player_.reset();
             video_ended_ = video_paused_ = true;
             cancel_hud_autohide();
             set_hud_visible(true);
@@ -1369,8 +1406,9 @@ void ScreenAlbum::show_video_item(const MediaItem &item, uint32_t position, bool
         });
     };
 
-    auto on_end = [this, weak]() {
-        Display::get_instance().send_display_task([this, weak]() {
+    auto on_end = [this, weak, gen, req]() {
+        Display::get_instance().send_display_task([this, weak, gen, req]() {
+            if (gen->load() != req) return;
             auto owner = weak.lock();
             if (!owner || video_player_ != owner || view_mode_ != ViewMode::Video) return;
             video_player_.reset();

@@ -93,8 +93,9 @@ struct RecordingFrame {
     int64_t convert_us = 0;
 };
 
-// The recorder owns both buffers (swapped zero-copy via wait_record_frame).
-// stop_record_frames() returns the buffer currently held as staging so the caller can free both.
+// After a successful start the recorder owns only its current frame. Staging
+// swaps with it in wait_record_frame(). stop_record_frames() returns staging
+// to the caller, or nullptr when capture retained it for a pending DMA.
 bool start_record_frames(uint8_t *staging, int width, int height, bool fullscreen);
 bool wait_record_frame(uint8_t *&dst, RecordingFrame &frame);
 uint8_t *stop_record_frames();

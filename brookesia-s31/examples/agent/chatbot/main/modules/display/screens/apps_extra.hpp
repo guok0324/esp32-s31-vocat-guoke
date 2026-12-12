@@ -227,6 +227,7 @@ private:
     bool hw_auto_commit_pending_ = false;
     std::string hw_candidates_[5];
     std::atomic<bool> hw_recognizing_{false};
+    uint32_t hw_revision_ = 0; // LVGL thread only
 
     /* Search result view widgets */
     lv_obj_t *res_title_label_ = nullptr;
@@ -307,6 +308,7 @@ private:
     OnlineResult online_playing_{};
     std::atomic<bool> searching_{false};
     std::atomic<uint32_t> search_request_id_{0};
+    std::atomic<uint32_t> search_post_failed_{0};
     std::atomic<int> active_search_tasks_{0};
     std::shared_ptr<std::atomic<uint32_t>> track_scan_request_ = std::make_shared<std::atomic<uint32_t>>(0);
     bool last_dl_done_seen_ = false;

@@ -52,7 +52,7 @@ bool PackedAnimation::set_source(std::span<const uint8_t> bytes)
     return true;
 }
 
-bool PackedAnimation::decode(unsigned frame, std::span<uint16_t> pixels)
+bool PackedAnimation::decode(unsigned frame, std::span<uint16_t> pixels, bool swap16)
 {
     if (bytes_.empty() || frame >= frames_ || pixels.size() != static_cast<size_t>(width_) * height_) return false;
     const size_t table_end = HeaderBytes + (frames_ + 1) * sizeof(uint32_t);
@@ -89,10 +89,18 @@ bool PackedAnimation::decode(unsigned frame, std::span<uint16_t> pixels)
                                         &output_size, TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
     if (result != TINFL_STATUS_DONE || output_size != expected || input_size != end - start) return false;
     if (expand_palette) {
-        const auto *palette = bytes_.data() + table_end;
-        for (size_t index = 0; index < pixels.size(); ++index) {
-            pixels[index] = read16(palette + dst[index] * sizeof(uint16_t));
+        // Convert each palette entry once, not every pixel of a PSRAM frame.
+        const auto *encoded = bytes_.data() + table_end;
+        uint16_t palette[256];
+        for (size_t i = 0; i < 256; ++i) {
+            const uint16_t color = read16(encoded + i * sizeof(uint16_t));
+            palette[i] = swap16 ? __builtin_bswap16(color) : color;
         }
+        for (size_t index = 0; index < pixels.size(); ++index) {
+            pixels[index] = palette[dst[index]];
+        }
+    } else if (swap16) {
+        for (auto &pixel : pixels) pixel = __builtin_bswap16(pixel);
     }
     return true;
 }

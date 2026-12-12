@@ -333,6 +333,7 @@ void XiaoZhi::on_deinit()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
+    release_chat();
     mcp_tool_registry_.remove_all_tools();
 
     esp_xiaozhi_nvs_ops_register(nullptr);
@@ -543,24 +544,30 @@ bool XiaoZhi::on_startup()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
+    // The chat SDK borrows the engine. Keep ownership here even when init
+    // fails after registration, so only one path ever destroys the tools.
+    BROOKESIA_CHECK_FALSE_RETURN(!mcp_engine_, false, "Previous chat still active");
     esp_mcp_t *mcp_engine = nullptr;
     auto ret_create = esp_mcp_create(&mcp_engine);
     BROOKESIA_CHECK_ESP_ERR_RETURN(ret_create, false, "Failed to create MCP engine");
-    lib_utils::FunctionGuard destroy_mcp_engine_guard([this, mcp_engine]() {
-        BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-        BROOKESIA_CHECK_ESP_ERR_EXECUTE(esp_mcp_destroy(mcp_engine), {}, {
-            BROOKESIA_LOGE("Failed to destroy MCP engine");
-        });
-    });
+    mcp_engine_ = mcp_engine;
+    lib_utils::FunctionGuard startup_guard([this]() { release_chat(); });
     BROOKESIA_CHECK_ESP_ERR_RETURN(
         esp_mcp_set_xiaozhi_compatibility(mcp_engine, true), false,
         "Failed to configure XiaoZhi MCP protocol");
 
     auto mcp_handles = mcp_tool_registry_.generate_tools();
-    for (auto handle : mcp_handles) {
+    lib_utils::FunctionGuard remaining_tools([&mcp_handles]() {
+        for (auto handle : mcp_handles) {
+            if (handle) esp_mcp_tool_destroy(reinterpret_cast<esp_mcp_tool_t *>(handle));
+        }
+    });
+    for (auto &handle : mcp_handles) {
         auto ret_add = esp_mcp_add_tool(mcp_engine, reinterpret_cast<esp_mcp_tool_t *>(handle));
         BROOKESIA_CHECK_ESP_ERR_RETURN(ret_add, false, "Failed to add MCP tool");
+        handle = nullptr; // Transferred to the engine on success.
     }
+    remaining_tools.release();
 
     // Register agent event handler
     auto agent_event_handler = +[](void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
@@ -596,6 +603,7 @@ bool XiaoZhi::on_startup()
     chat_config.has_mqtt_config = get_chat_info().has_mqtt_config;
     chat_config.has_websocket_config = get_chat_info().has_websocket_config;
     chat_config.mcp_engine = mcp_engine;
+    chat_config.owns_mcp_engine = false;
     auto ret_init = esp_xiaozhi_chat_init(&chat_config, &chat_handle_);
     BROOKESIA_CHECK_ESP_ERR_RETURN(ret_init, false, "Failed to init chat");
 
@@ -606,7 +614,7 @@ bool XiaoZhi::on_startup()
 
     is_xiaozhi_started_ = true;
 
-    destroy_mcp_engine_guard.release();
+    startup_guard.release();
 
     return true;
 }
@@ -630,6 +638,12 @@ void XiaoZhi::on_shutdown()
         open_audio_channel_task_ = 0;
     }
 
+    release_chat();
+    trigger_general_event(GeneralEvent::Stopped);
+}
+
+void XiaoZhi::release_chat()
+{
     if (agent_event_instance_) {
         esp_event_handler_instance_unregister(ESP_XIAOZHI_CHAT_EVENTS, ESP_EVENT_ANY_ID, agent_event_instance_);
         agent_event_instance_ = nullptr;
@@ -646,6 +660,12 @@ void XiaoZhi::on_shutdown()
         });
         is_xiaozhi_initialized_ = false;
     }
+    if (mcp_engine_) {
+        BROOKESIA_CHECK_ESP_ERR_EXECUTE(esp_mcp_destroy(mcp_engine_), {}, {
+            BROOKESIA_LOGE("Failed to destroy MCP engine");
+        });
+        mcp_engine_ = nullptr;
+    }
     if (image_explain_handle_) {
         BROOKESIA_CHECK_ESP_ERR_EXECUTE(esp_xiaozhi_camera_destroy(
                                             reinterpret_cast<esp_xiaozhi_camera_handle_t *>(image_explain_handle_)
@@ -656,8 +676,6 @@ void XiaoZhi::on_shutdown()
     }
     chat_handle_ = 0;
     is_xiaozhi_audio_channel_opened_ = false;
-
-    trigger_general_event(GeneralEvent::Stopped);
 }
 
 bool XiaoZhi::on_interrupt_speaking()

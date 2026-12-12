@@ -13,7 +13,7 @@ using AgentHelper = service::helper::AgentManager;
 using WifiHelper = service::helper::Wifi;
 using EmoteHelper = service::helper::ExpressionEmote;
 
-bool ai_agents_consume_pending_restart();
+bool ai_agents_should_resume();
 void ai_agents_refresh_bt_emote_banner();
 void ai_agents_set_conversation_enabled(bool enabled);
 
@@ -37,9 +37,10 @@ bool ScreenEmote::on_enter(const std::string &from_state, const std::string &act
 
     // Trigger initial agent start on boot (from_state is empty), or resume a deferred
     // auto-restart that fired while the user was away on another UI screen.
-    const bool need_start = from_state.empty() || ai_agents_consume_pending_restart();
+    const bool cold_boot = from_state.empty();
+    const bool need_start = cold_boot || ai_agents_should_resume();
     if (need_start && AgentHelper::is_running() && WifiHelper::is_running()) {
-        auto wifi_state_handler = [this](service::FunctionResult && result) {
+        auto wifi_state_handler = [this, cold_boot](service::FunctionResult && result) {
             BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
             BROOKESIA_CHECK_FALSE_EXIT(result.success, "Failed to get WiFi state: %1%", result.error_message);
@@ -54,6 +55,7 @@ bool ScreenEmote::on_enter(const std::string &from_state, const std::string &act
                 return;
             }
 
+            if (!cold_boot && !ai_agents_should_resume()) return;
             auto start_agent_result = AgentHelper::call_function_async(
                                           AgentHelper::FunctionId::TriggerGeneralAction,
                                           BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Start)

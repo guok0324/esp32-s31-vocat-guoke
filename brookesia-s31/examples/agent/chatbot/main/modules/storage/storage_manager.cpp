@@ -149,7 +149,7 @@ int delete_user_path(const std::string &raw, std::string &error)
     if (!sd) { error = "SD卡未就绪"; return 503; }
     std::string path;
     if (!normalize_user_sd_path(raw, path)) { error = "非法路径"; return 400; }
-    for (const char *dir : {"/sdcard", "/sdcard/music", "/sdcard/photos", "/sdcard/records"}) {
+    for (const char *dir : {"/sdcard", "/sdcard/music", "/sdcard/music/netease", "/sdcard/photos", "/sdcard/records"}) {
         if (!strcasecmp(path.c_str(), dir)) { error = "系统媒体目录禁止删除"; return 403; }
     }
     if (path.size() >= 5 && !strcasecmp(path.c_str() + path.size() - 5, ".part")) {
@@ -159,8 +159,8 @@ int delete_user_path(const std::string &raw, std::string &error)
     auto &music = media::MusicSession::get_instance();
     const auto track = music.snapshot(false);
     const auto url = "file://" + path.substr(1);
-    if (track.source == media::MusicSource::Local && track.state != media::PlayStatus::Idle &&
-        track.state != media::PlayStatus::Error && !strcasecmp(track.url.c_str(), url.c_str())) {
+    if (track.state != media::PlayStatus::Idle && track.state != media::PlayStatus::Error &&
+        (!strcasecmp(track.url.c_str(), url.c_str()) || !strcasecmp(track.play_url.c_str(), url.c_str()))) {
         error = "请先停止播放后再删除";
         return 409;
     }
@@ -203,10 +203,12 @@ int rename_user_path(const std::string &raw, const std::string &name, std::strin
     auto &music = media::MusicSession::get_instance();
     const auto player = music.snapshot(false);
     const auto url = "file://" + path.substr(1);
+    const auto uses_path = [&](const std::string &playing) {
+        return (playing.size() == url.size() || (playing.size() > url.size() && playing[url.size()] == '/')) &&
+               strncasecmp(playing.c_str(), url.c_str(), url.size()) == 0;
+    };
     if (player.state != media::PlayStatus::Idle && player.state != media::PlayStatus::Error &&
-        (strcasecmp(player.url.c_str(), url.c_str()) == 0 ||
-         (player.url.size() > url.size() && player.url[url.size()] == '/' &&
-          strncasecmp(player.url.c_str(), url.c_str(), url.size()) == 0))) {
+        (uses_path(player.url) || uses_path(player.play_url))) {
         error = "请先停止播放再重命名";
         return 409;
     }
@@ -368,8 +370,8 @@ void poll_card()
             just_removed = true;
             ESP_LOGW(TAG, "SD no longer responds, waiting for open files");
         }
-        if (s_card) {
-            if (s_sd_users) return;
+        // Existing users pin the mount, but must not suppress the removal event.
+        if (s_card && s_sd_users == 0) {
             const auto err = esp_vfs_fat_sdcard_unmount(kMountPoint, s_card);
             if (err != ESP_OK) ESP_LOGW(TAG, "SD unmount returned %s", esp_err_to_name(err));
             else ESP_LOGI(TAG, "SD removed and unmounted");
@@ -379,6 +381,7 @@ void poll_card()
     }
     if (just_removed) {
         watch_alarm::AlarmManager::get_instance().push_notification("SD 卡已移除", "外部存储已断开，请重新插卡", "存储");
+        return;
     }
     mount();
 }

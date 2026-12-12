@@ -42,7 +42,10 @@ constexpr const char *TAG = "CamCapture";
 constexpr int kBufferCount = 3; // 3 V4L2 DVP buffers (5.5 MB PSRAM) keep >20% PSRAM headroom
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
 constexpr int kFirstFrameWaitMs = 1000;
-constexpr int kFirstFrameProbeMs = 450;
+// The SC101IOT can stop after zero, one or two frames on a warm reopen.
+// Allow a bounded DVP restart before retrying the physical sensor.
+constexpr uint32_t kStartupFrames = 3;
+constexpr int kFirstFrameProbeMs = 750;
 // SC101IOT retains the pointer given to VIDIOC_S_SENSOR_FMT.
 esp_cam_sensor_format_t s_recovery_sensor_format{};
 
@@ -98,6 +101,7 @@ const esp_cam_sensor_format_t kSc101iot15fpsFormat = {
     .reserved = nullptr,
 };
 #else
+constexpr uint32_t kStartupFrames = 1;
 constexpr int kFirstFrameWaitMs = 2000;
 #endif
 
@@ -125,6 +129,7 @@ SemaphoreHandle_t s_mutex = nullptr;
 uint16_t *s_latest = nullptr;
 uint16_t *s_staging = nullptr;
 std::atomic<uint32_t> s_frames{0};
+std::atomic<bool> s_stream_ready{false};
 std::atomic<uint32_t> s_drops{0};
 std::atomic<uint32_t> s_tail_drops{0};
 std::atomic<uint32_t> s_phase_drops{0};
@@ -135,7 +140,9 @@ int s_clear_preview_bars = 4;
 ppa_client_handle_t s_ppa_srm = nullptr;
 SemaphoreHandle_t s_ppa_done_sem = nullptr;
 bool s_ppa_pending = false;
-uint16_t *s_ppa_pending_snapshot = nullptr;
+// One PPA operation at a time. Retain any caller-owned DMA buffer until the
+// completion ISR fires, even if the recorder exits before the preview does.
+void *s_ppa_pending_buffer = nullptr;
 std::atomic<bool> s_use_ppa{true};
 std::atomic<bool> s_ppa_logged_mode{false};
 
@@ -250,7 +257,7 @@ bool ensure_ppa_srm()
     return true;
 }
 
-bool wait_for_ppa(uint32_t timeout_ms, const char *operation)
+bool wait_for_ppa(uint32_t timeout_ms, const char *operation, void *transfer_on_timeout = nullptr)
 {
     if (xSemaphoreTake(s_ppa_done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
         return true;
@@ -258,6 +265,7 @@ bool wait_for_ppa(uint32_t timeout_ms, const char *operation)
 
     ESP_LOGE(TAG, "PPA %s timed out; stopping capture and retaining DMA buffers", operation);
     s_use_ppa.store(false);
+    s_ppa_pending_buffer = transfer_on_timeout;
     s_ppa_pending = true;
     s_running.store(false, std::memory_order_release);
     return false;
@@ -366,8 +374,8 @@ bool stop_capture()
         if (xSemaphoreTake(s_ppa_done_sem, pdMS_TO_TICKS(125)) != pdTRUE) {
             return false;
         }
-        heap_caps_free(s_ppa_pending_snapshot);
-        s_ppa_pending_snapshot = nullptr;
+        heap_caps_free(s_ppa_pending_buffer);
+        s_ppa_pending_buffer = nullptr;
         s_ppa_pending = false;
         close_camera();
     }
@@ -517,6 +525,10 @@ bool convert_frame_ppa(const MappedBuffer &buffer, int in_w, int in_h, bool full
         }
     }
 
+    // A negotiated mode other than VGA/720p may not fit the fixed 360px DMA target.
+    if (off_x < 0 || off_y < 0 || out_w != kOutWidth || out_h <= 0 || dst_off_y + out_h > kOutHeight) {
+        return false;
+    }
     clear_preview_bars_if_needed(dst, dst_off_y, dst_off_y + out_h);
 
     ppa_srm_rotation_angle_t rot = PPA_SRM_ROTATION_ANGLE_0;
@@ -646,8 +658,7 @@ void fulfill_hd_snapshot(const MappedBuffer &buffer, int in_w, int in_h, bool fu
         xSemaphoreTake(s_ppa_done_sem, 0);
         esp_err_t perr = ppa_do_scale_rotate_mirror(s_ppa_srm, &cfg);
         if (perr == ESP_OK) {
-            if (!wait_for_ppa(300, "snapshot")) {
-                s_ppa_pending_snapshot = out;
+            if (!wait_for_ppa(300, "snapshot", out)) {
                 finish_snapshot(request_id, nullptr, 0, 0);
                 return;
             }
@@ -878,7 +889,11 @@ bool publish_recording_frame(const MappedBuffer &buffer, int in_w, int in_h, int
             cfg.mode = PPA_TRANS_MODE_NON_BLOCKING;
 
             xSemaphoreTake(s_ppa_done_sem, 0);
-            if (ppa_do_scale_rotate_mirror(s_ppa_srm, &cfg) == ESP_OK && wait_for_ppa(150, "record")) {
+            if (ppa_do_scale_rotate_mirror(s_ppa_srm, &cfg) == ESP_OK) {
+                if (!wait_for_ppa(150, "record", s_record_staging)) {
+                    s_record_staging = nullptr;
+                    return false;
+                }
                 // Invalidate CPU cache so HW JPEG's subsequent C2M sync never flushes stale lines.
                 esp_cache_msync(s_record_staging, rec_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
                 done_hw = true;
@@ -978,7 +993,13 @@ bool publish_recording_frame(const MappedBuffer &buffer, int in_w, int in_h, int
             pcfg.mode = PPA_TRANS_MODE_NON_BLOCKING;
 
             xSemaphoreTake(s_ppa_done_sem, 0);
-            if (ppa_do_scale_rotate_mirror(s_ppa_srm, &pcfg) == ESP_OK && wait_for_ppa(150, "rec_preview")) {
+            if (ppa_do_scale_rotate_mirror(s_ppa_srm, &pcfg) == ESP_OK) {
+                // Here staging is the DMA *input*. Do not publish it to the
+                // recorder or allow a queued notification to swap it out.
+                if (!wait_for_ppa(150, "rec_preview", s_record_staging)) {
+                    s_record_staging = nullptr;
+                    return false;
+                }
                 esp_cache_msync(preview_copy, kFrameBytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
                 if (preview_y_begin) *preview_y_begin = p_dst_y;
                 if (preview_y_end) *preview_y_end = p_dst_y + p_out_h;
@@ -1145,6 +1166,10 @@ void convert_frame(const MappedBuffer &buffer, int64_t &next_preview_us)
         return;
     }
     const auto stride = s_frame_stride;
+    if ((in_w & 1) || stride < static_cast<size_t>(in_w) * 2) {
+        ++s_drops;
+        return;
+    }
     const size_t need = static_cast<size_t>(stride) * in_h;
     if (need > buffer.length) {
         in_h = static_cast<int>(buffer.length / stride);
@@ -1234,9 +1259,25 @@ void convert_frame(const MappedBuffer &buffer, int64_t &next_preview_us)
     }
 }
 
-bool recover_stream()
+bool recover_stream(bool &buffers_queued)
 {
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    // After a failed STREAMON the device is already off. A second
+    // STREAMOFF would return INVALID_STATE and block all later retries.
+    if (buffers_queued) {
+        if (!s_running.load() || ioctl(s_fd, VIDIOC_STREAMON, &type) != 0) return false;
+        buffers_queued = false;
+        configure_dvp_hw_stability();
+        return true;
+    }
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && VOCAT_HAS_CAM_LL
+    if (auto *hw = CAM_LL_GET_HW(0)) {
+        ESP_LOGW(TAG, "DVP stall frames=%u start=%u vsync=%u overflow=%u", s_frames.load(),
+                 static_cast<unsigned>(hw->cam_ctrl1.cam_start),
+                 static_cast<unsigned>(hw->lc_dma_int_raw.cam_vsync_int_raw),
+                 static_cast<unsigned>(hw->lc_dma_int_raw.cam_overflow_int_raw));
+    }
+#endif
     ESP_LOGW(TAG, "DVP stall detected, restarting the V4L2 stream");
     if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0) {
         ESP_LOGW(TAG, "VIDIOC_STREAMOFF failed during recovery: errno=%d", errno);
@@ -1257,6 +1298,7 @@ bool recover_stream()
         }
     }
     if (ioctl(s_fd, VIDIOC_STREAMON, &type) != 0) {
+        buffers_queued = true;
         ESP_LOGE(TAG, "VIDIOC_STREAMON failed during recovery: errno=%d", errno);
         return false;
     }
@@ -1274,6 +1316,11 @@ void capture_task(void *arg)
     uint32_t conv_cnt = 0;
     int64_t last_stats_us = esp_timer_get_time();
     int64_t last_frame_us = last_stats_us;
+    uint32_t first_frame = 0;
+    bool buffers_queued = false;
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+    unsigned fast_restarts = 0;
+#endif
 
     while (s_running.load(std::memory_order_acquire)) {
         if (s_fd < 0) {
@@ -1283,22 +1330,39 @@ void capture_task(void *arg)
         struct v4l2_buffer buf = {};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
-        if (ioctl(s_fd, VIDIOC_DQBUF, &buf) != 0) {
+        if (buffers_queued || ioctl(s_fd, VIDIOC_DQBUF, &buf) != 0) {
             if (!s_running.load(std::memory_order_acquire)) {
                 break;
             }
             const int64_t now_us = esp_timer_get_time();
-            // Startup retries belong to start_locked(), after this worker has released the stream.
-            if (s_frames.load(std::memory_order_relaxed) != 0 && now_us - last_frame_us >= kStreamingStallUs) {
+            // Only the owner of the fd can requeue the DVP buffers. Full
+            // power recovery stays in start_locked() after this task exits.
+            const uint32_t frames = s_frames.load(std::memory_order_relaxed);
+            bool stalled = frames != 0 && now_us - last_frame_us >= kStreamingStallUs;
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+            // 15 fps. Two timed-out dequeues with no input span three frame
+            // periods. Bound the fast retries even if the sensor is absent.
+            const bool primed = s_stream_ready.load(std::memory_order_acquire);
+            if (fast_restarts < 2 && now_us - last_frame_us >= (primed ? 450000 : 200000)) {
+                ++fast_restarts;
+                stalled = true;
+            }
+#endif
+            if (stalled) {
                 ESP_LOGW(TAG, "no frame for %lld ms, recovering",
                          static_cast<long long>((now_us - last_frame_us) / 1000));
-                const bool recovered = recover_stream();
+                const bool recovered = recover_stream(buffers_queued);
+                first_frame = frames;
                 last_frame_us = esp_timer_get_time();
                 if (!recovered && s_running.load(std::memory_order_acquire)) {
+                    if (!s_stream_ready.load()) {
+                        s_running.store(false, std::memory_order_release);
+                        break;
+                    }
                     vTaskDelay(pdMS_TO_TICKS(100));
                 }
             } else {
-                vTaskDelay(1);
+                vTaskDelay(buffers_queued ? pdMS_TO_TICKS(20) : 1);
             }
             continue;
         }
@@ -1313,6 +1377,11 @@ void capture_task(void *arg)
         } else if (buf.index < s_buffers.size()) {
             int64_t t0 = esp_timer_get_time();
             convert_frame(s_buffers[buf.index], next_preview_us);
+            const uint32_t delivered = s_frames.load(std::memory_order_relaxed) - first_frame;
+            if (delivered == kStartupFrames) s_stream_ready.store(true, std::memory_order_release);
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+            if (delivered >= 15) fast_restarts = 0;
+#endif
             conv_us_acc += (esp_timer_get_time() - t0);
             conv_cnt++;
         }
@@ -1592,7 +1661,7 @@ static bool start_locked()
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
-    bool no_first_frame = false;
+    bool startup_stalled = false;
     bool power_cycle_attempted = false;
 #endif
     for (int attempt = 0; attempt < 3; attempt++) {
@@ -1620,7 +1689,7 @@ static bool start_locked()
         s_board_cam_inited = true;
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
         if (initialized_now) vTaskDelay(pdMS_TO_TICKS(100));
-        if (no_first_frame && !power_cycle_attempted) {
+        if (startup_stalled && !power_cycle_attempted) {
             power_cycle_attempted = true;
             // The previous capture has stopped. Keep the registered VFS device and reset only the sensor rail.
             const auto off = esp_board_device_power_ctrl("camera", false);
@@ -1653,7 +1722,7 @@ static bool start_locked()
                 const bool is_720p_uyvy = (current.width == 1280 && current.height == 720 &&
                                            current.format == ESP_CAM_SENSOR_PIXFORMAT_YUV422_UYVY);
                 const bool need_15fps = is_720p_uyvy && (current.fps != 15);
-                if (need_15fps || no_first_frame) {
+                if (need_15fps || startup_stalled) {
                     const esp_cam_sensor_format_t *target = nullptr;
                     if (is_720p_uyvy) {
                         target = &kSc101iot15fpsFormat;
@@ -1663,7 +1732,7 @@ static bool start_locked()
                     }
                     if (ioctl(s_fd, VIDIOC_S_SENSOR_FMT, const_cast<esp_cam_sensor_format_t *>(target)) != 0) {
                         ESP_LOGW(TAG, "SC101IOT sensor format load failed: errno=%d", errno);
-                        if (no_first_frame) {
+                        if (startup_stalled) {
                             close(s_fd);
                             s_fd = -1;
                             continue;
@@ -1677,7 +1746,7 @@ static bool start_locked()
                     ESP_LOGI(TAG, "Sensor mode %ux%u at %u fps", static_cast<unsigned>(current.width),
                              static_cast<unsigned>(current.height), static_cast<unsigned>(current.fps));
                 }
-            } else if (no_first_frame) {
+            } else if (startup_stalled) {
                 ESP_LOGW(TAG, "SC101IOT query format failed: errno=%d", errno);
                 close(s_fd);
                 s_fd = -1;
@@ -1699,6 +1768,7 @@ static bool start_locked()
 
         s_frame_dirty = false;
         s_frames = 0;
+        s_stream_ready.store(false, std::memory_order_relaxed);
         s_drops = 0;
         s_tail_drops = 0;
         s_phase_drops = 0;
@@ -1724,10 +1794,11 @@ static bool start_locked()
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
         if (attempt == 0) first_frame_wait = kFirstFrameProbeMs;
 #endif
-        for (int elapsed_ms = 0; elapsed_ms < first_frame_wait && s_frames.load() == 0; elapsed_ms += 25) {
+        const int64_t deadline = esp_timer_get_time() + first_frame_wait * 1000LL;
+        while (!s_stream_ready.load() && s_running.load() && esp_timer_get_time() < deadline) {
             vTaskDelay(pdMS_TO_TICKS(25));
         }
-        if (s_frames.load() > 0) {
+        if (s_stream_ready.load() && s_running.load()) {
             s_board_cam_inited = true;
             ESP_LOGI(TAG, "camera started: %ux%u -> %dx%d %s path=%s (attempt %d)",
                      s_frame_width, s_frame_height, kOutWidth, kOutHeight,
@@ -1736,9 +1807,9 @@ static bool start_locked()
             return true;
         }
 
-        ESP_LOGW(TAG, "no frame after start, retrying (attempt %d)", attempt + 1);
+        ESP_LOGW(TAG, "camera startup stalled (frames=%u attempt=%d)", s_frames.load(), attempt + 1);
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
-        no_first_frame = true;
+        startup_stalled = true;
 #endif
         if (!stop_capture()) {
             return false;
@@ -1755,6 +1826,17 @@ static bool start_locked()
     return false;
 }
 
+// Called under s_lifecycle_mutex. A failed stop may still have a live task or DMA.
+static void free_stopped_preview_frames()
+{
+    if (s_capture_task || s_ppa_pending || !s_mutex || xSemaphoreTake(s_mutex, portMAX_DELAY) != pdTRUE) return;
+    heap_caps_free(s_latest);
+    heap_caps_free(s_staging);
+    s_latest = s_staging = nullptr;
+    s_frame_dirty = false;
+    xSemaphoreGive(s_mutex);
+}
+
 bool acquire(Lease lease)
 {
     camera_preview::end();
@@ -1765,6 +1847,7 @@ bool acquire(Lease lease)
         return true;
     }
     if (!start_locked()) {
+        if (prev == 0) free_stopped_preview_frames();
         return false;
     }
     const uint32_t next = s_leases.fetch_or(bit, std::memory_order_acq_rel) | bit;
@@ -1780,13 +1863,7 @@ void release(Lease lease)
     if (!(previous & bit)) return;
     const uint32_t next = previous & ~bit;
     ESP_LOGI(TAG, "lease released: bit=0x%x active=0x%x", (unsigned)bit, (unsigned)next);
-    if (next == 0 && stop_capture() && s_mutex && xSemaphoreTake(s_mutex, portMAX_DELAY) == pdTRUE) {
-        heap_caps_free(s_latest);
-        heap_caps_free(s_staging);
-        s_latest = s_staging = nullptr;
-        s_frame_dirty = false;
-        xSemaphoreGive(s_mutex);
-    }
+    if (next == 0 && stop_capture()) free_stopped_preview_frames();
 }
 
 uint32_t active_leases()
@@ -1812,14 +1889,15 @@ void stop()
 bool release_stopped_session()
 {
     std::lock_guard lock(s_lifecycle_mutex);
-    return s_leases.load(std::memory_order_acquire) == 0 &&
-           !s_running.load(std::memory_order_acquire) &&
-           stop_capture();
+    if (s_leases.load(std::memory_order_acquire) != 0 ||
+            s_running.load(std::memory_order_acquire) || !stop_capture()) return false;
+    free_stopped_preview_frames();
+    return true;
 }
 
 bool get_frame(uint16_t *dst, int dst_stride)
 {
-    if (dst == nullptr || s_mutex == nullptr) {
+    if (dst == nullptr || dst_stride < kOutWidth || s_mutex == nullptr) {
         return false;
     }
     bool copied = false;

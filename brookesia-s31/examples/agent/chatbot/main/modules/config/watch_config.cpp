@@ -142,7 +142,8 @@ bool write_to_nvs_on_internal_stack(const Config &snapshot)
     check_set("wf_cnt", nvs_set_u32(h, "wf_cnt", snapshot.woodfish_count));
     check_set("wf_mute", nvs_set_u8(h, "wf_mute", snapshot.woodfish_muted ? 1 : 0));
     check_set("ui_thm", nvs_set_i32(h, "ui_thm", snapshot.ui_theme));
-    check_set("cld_sec", nvs_set_str(h, "cld_sec", snapshot.cloud_secret.c_str()));
+    // The device credential is provisioned separately. Saving settings after
+    // a failed NVS read must never overwrite the original identity.
     check_set("ota_ch", nvs_set_str(h, "ota_ch", snapshot.ota_channel.c_str()));
     check_set("ota_ignore", nvs_set_str(h, "ota_ignore", snapshot.ignored_ota_release.c_str()));
     check_set("unbind_gen", nvs_set_i32(h, "unbind_gen", snapshot.pending_unbind_generation));
@@ -232,43 +233,29 @@ bool run_on_internal_stack_impl(const std::function<bool()> &fn)
         return job.ok;
     }
 
-    struct HeapJob {
-        std::function<bool()> fn;
-        SemaphoreHandle_t done = nullptr;
-        bool ok = false;
-        ~HeapJob()
-        {
-            if (done != nullptr) vSemaphoreDelete(done);
-        }
-    };
-    auto job = std::make_shared<HeapJob>();
-    job->fn = fn;
-    job->done = xSemaphoreCreateBinary();
-    if (job->done == nullptr) return false;
-    auto *arg_holder = new (std::nothrow) std::shared_ptr<HeapJob>(job);
-    if (arg_holder == nullptr) return false;
-
+    // Under SRAM pressure, do not allocate a second task just to delete
+    // the fallback worker. Its caller already waits for the operation.
+    NvsJob job{&fn, xSemaphoreCreateBinary()};
+    if (!job.done) return false;
+    TaskHandle_t worker = nullptr;
     auto task_fn = [](void *arg) {
-        auto *holder = static_cast<std::shared_ptr<HeapJob> *>(arg);
-        auto j = *holder;
-        delete holder;
-        j->ok = j->fn();
+        auto *j = static_cast<NvsJob *>(arg);
+        j->ok = (*j->fn)();
         xSemaphoreGive(j->done);
-        j.reset();
-        vTaskDeleteWithCaps(nullptr);
+        vTaskSuspend(nullptr);
     };
     const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
-        task_fn, "nvs_io_tmp", 2816, arg_holder, 5, nullptr, 0,
+        task_fn, "nvs_io_tmp", 2816, &job, 5, &worker, 0,
         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    bool ok = false;
     if (created == pdPASS) {
-        xSemaphoreTake(job->done, portMAX_DELAY);
-        ok = job->ok;
+        xSemaphoreTake(job.done, portMAX_DELAY);
+        while (eTaskGetState(worker) != eSuspended) vTaskDelay(1);
+        vTaskDeleteWithCaps(worker);
     } else {
-        delete arg_holder;
         ESP_LOGE(TAG, "Failed to allocate internal-SRAM stack for nvs_io");
     }
-    return ok;
+    vSemaphoreDelete(job.done);
+    return job.ok;
 }
 
 } // namespace
@@ -302,7 +289,6 @@ void init()
             if (nvs_get_u8(h, "ne_hq", &high_quality) == ESP_OK) loaded.netease_high_quality = high_quality != 0;
             loaded.last_music_url = read_nvs_str(h, "m_last", "");
             loaded.caiyun_api_token = read_nvs_str(h, "cy_tok", loaded.caiyun_api_token);
-            loaded.cloud_secret = read_nvs_str(h, "cld_sec", loaded.cloud_secret);
             loaded.ota_channel = read_nvs_str(h, "ota_ch", loaded.ota_channel);
             loaded.ignored_ota_release = read_nvs_str(h, "ota_ignore", "");
             int32_t iv = 0;
@@ -329,27 +315,12 @@ void init()
     });
 
     sanitize(loaded);
-    bool need_persist_secret = false;
-    if (loaded.cloud_secret.size() < 16) {
-        uint8_t rnd[16] = {};
-        esp_fill_random(rnd, sizeof(rnd));
-        char hex[33] = {};
-        for (size_t i = 0; i < sizeof(rnd); ++i) {
-            snprintf(hex + i * 2, 3, "%02x", rnd[i]);
-        }
-        loaded.cloud_secret = hex;
-        need_persist_secret = true;
-    }
     {
         std::lock_guard<std::mutex> lock(s_mu);
         s_cfg = loaded;
         s_loaded = true;
     }
-    if (need_persist_secret) {
-        run_on_internal_stack([&loaded]() -> bool {
-            return write_to_nvs_on_internal_stack(loaded);
-        });
-    }
+    if (!ensure_cloud_secret()) ESP_LOGE(TAG, "Cloud credential unavailable, will retry");
     apply_live_settings(loaded);
     ESP_LOGI(TAG, "loaded: dev_id=%s fw=v%s ota_ch=%s api_url=%s plat=%s custom_key=%s",
              permanent_device_id().c_str(), firmware_version().c_str(), loaded.ota_channel.c_str(),
@@ -357,12 +328,43 @@ void init()
              loaded.music_api_key.empty() ? "no" : "yes");
 }
 
+bool ensure_cloud_secret()
+{
+    std::lock_guard<std::mutex> writer(s_write_mu);
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        if (s_cfg.cloud_secret.size() >= 16) return true;
+    }
+    char secret[65] = {};
+    if (!run_on_internal_stack([&secret]() {
+        nvs_handle_t h;
+        if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return false;
+        size_t size = sizeof(secret);
+        esp_err_t err = nvs_get_str(h, "cld_sec", secret, &size);
+        if (err == ESP_ERR_NVS_NOT_FOUND || (err == ESP_OK && size <= 16)) {
+            uint8_t rnd[16];
+            esp_fill_random(rnd, sizeof(rnd));
+            for (size_t i = 0; i < sizeof(rnd); ++i) {
+                snprintf(secret + i * 2, 3, "%02x", rnd[i]);
+            }
+            err = nvs_set_str(h, "cld_sec", secret);
+        }
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+        return err == ESP_OK;
+    })) return false;
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_cfg.cloud_secret = secret;
+    return true;
+}
+
 std::string permanent_device_id()
 {
-    uint8_t mac[8] = {};
-    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
-        esp_efuse_mac_get_default(mac);
-    }
+    // The S31 STA address is the six-byte factory base in this project.
+    // Use the factory value even if a runtime STA override is introduced.
+    uint8_t mac[6] = {};
+    if (esp_read_mac(mac, ESP_MAC_EFUSE_FACTORY) != ESP_OK || (mac[0] & 1) ||
+        std::all_of(mac, mac + 6, [](uint8_t b) { return b == 0; })) return {};
     char buf[24] = {};
     snprintf(buf, sizeof(buf), "VC-%02X%02X-%02X%02X-%02X%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);

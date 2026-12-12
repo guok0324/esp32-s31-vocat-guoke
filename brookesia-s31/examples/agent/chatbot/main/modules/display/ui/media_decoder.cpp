@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: CC0-1.0
  */
 #include "media_decoder.hpp"
+#include "private/detached_task.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -387,16 +388,20 @@ bool run_on_core1(Fn &&fn, uint32_t stack_bytes = 24576)
         bool ok = false;
     } state{&fn, xSemaphoreCreateBinary(), false};
     if (!state.done) return false;
+    TaskHandle_t worker = nullptr;
     BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
         [](void *arg) {
             auto *st = static_cast<Trampoline *>(arg);
             st->ok = (*(st->func))();
             xSemaphoreGive(st->done);
-            vTaskDeleteWithCaps(nullptr);
+            vTaskSuspend(nullptr);
         },
-        "h264_c1", stack_bytes, &state, 5, nullptr, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        "h264_c1", stack_bytes, &state, 5, &worker, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created == pdPASS) {
         xSemaphoreTake(state.done, portMAX_DELAY);
+        // The semaphore can wake Core 0 while Core 1 is still returning from give().
+        while (eTaskGetState(worker) != eSuspended) vTaskDelay(1);
+        vTaskDeleteWithCaps(worker);
     }
     vSemaphoreDelete(state.done);
     return state.ok;
@@ -466,7 +471,7 @@ bool normalize_h264_sample_to_annexb(const uint8_t *src, size_t len, std::vector
                               (static_cast<uint32_t>(src[pos + 2]) << 8) |
                               static_cast<uint32_t>(src[pos + 3]);
         pos += 4;
-        if (nlen == 0 || pos + nlen > len) {
+        if (nlen == 0 || nlen > len - pos) {
             out.clear();
             return false;
         }
@@ -481,7 +486,6 @@ bool normalize_h264_sample_to_annexb(const uint8_t *src, size_t len, std::vector
 bool feed_h264_decoder(esp_h264_dec_handle_t dec, uint8_t *buf, uint32_t len,
                        uint32_t pts, esp_h264_dec_out_frame_t &last_pic)
 {
-    bool got_pic = false;
     last_pic = {};
     esp_h264_dec_in_frame_t in{};
     in.raw_data.buffer = buf;
@@ -497,8 +501,9 @@ bool feed_h264_decoder(esp_h264_dec_handle_t dec, uint8_t *buf, uint32_t len,
             break;
         }
         if (out.outbuf != nullptr && out.out_size > 0) {
+            // The next process() invalidates outbuf, even for a trailing non-picture NAL.
             last_pic = out;
-            got_pic = true;
+            return true;
         }
         if (in.consume == 0 || in.consume > in.raw_data.len) {
             break;
@@ -506,7 +511,13 @@ bool feed_h264_decoder(esp_h264_dec_handle_t dec, uint8_t *buf, uint32_t len,
         in.raw_data.buffer += in.consume;
         in.raw_data.len -= in.consume;
     }
-    return got_pic;
+    return false;
+}
+
+bool complete_i420_picture(const esp_h264_dec_out_frame_t &pic, const esp_h264_resolution_t &res)
+{
+    return res.width && res.height && !((res.width | res.height) & 1) &&
+           static_cast<uint64_t>(res.width) * res.height * 3 / 2 <= pic.out_size;
 }
 
 /* Extract Annex-B SPS + PPS NALUs from an OpenH264 IDR frame for esp_muxer MP4 stsd/avcC. */
@@ -739,7 +750,7 @@ bool decode_mp4_first_frame_on_core1(const char *path, uint16_t *dst_rgb565,
                                         esp_h264_resolution_t res{};
                                         if (esp_h264_dec_sw_get_param_hd(dec, &param) == ESP_H264_ERR_OK &&
                                                 esp_h264_dec_get_resolution(param, &res) == ESP_H264_ERR_OK &&
-                                                res.width > 0 && res.height > 0) {
+                                                complete_i420_picture(pic, res)) {
                                             const float sx = static_cast<float>(max_w) / res.width;
                                             const float sy = static_cast<float>(max_h) / res.height;
                                             const float sc = std::min(1.0f, std::min(sx, sy));
@@ -977,10 +988,6 @@ MjpgStream::~MjpgStream()
     }
     heap_caps_free(jpeg);
     jpeg = nullptr;
-    for (auto *&pixels : frames) {
-        heap_caps_free(pixels);
-        pixels = nullptr;
-    }
 }
 
 bool MjpgStream::open()
@@ -996,12 +1003,7 @@ bool MjpgStream::open()
     file = fopen(path.c_str(), "rb");
     if (!file) return false;
     jpeg = static_cast<uint8_t *>(heap_caps_malloc(kMaxJpegFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    frames[0] = static_cast<uint16_t *>(heap_caps_aligned_alloc(16, 360 * 360 * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
-    frames[1] = static_cast<uint16_t *>(heap_caps_aligned_alloc(16, 360 * 360 * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
-    if (!jpeg || !frames[0] || !frames[1]) {
-        return false;
-    }
-    return true;
+    return jpeg != nullptr;
 }
 
 bool MjpgStream::rewind()
@@ -1122,8 +1124,7 @@ bool VideoPlayer::start(FitMode mode, FrameCallback on_frame, ErrorCallback on_e
     // Pin strictly to Core 1 so ESP32-S31 PIE SIMD H.264 assembly executes safely.
     // Give full-screen playback priority 8 (below LVGL 10 / swdraw 9) for smooth 25 FPS pacing.
     const UBaseType_t priority = on_end_ ? 8 : 7;
-    if (xTaskCreatePinnedToCoreWithCaps(worker_entry, "mp4_play", 32 * 1024, holder, priority, nullptr, 1,
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+    if (watch_tasks::start_detached(worker_entry, "mp4_play", 32 * 1024, holder, priority, 1) != pdPASS) {
         delete holder;
         running_.store(false, std::memory_order_release);
         return false;
@@ -1168,8 +1169,6 @@ void VideoPlayer::worker_entry(void *arg)
     std::unique_ptr<std::shared_ptr<VideoPlayer>> holder(static_cast<std::shared_ptr<VideoPlayer> *>(arg));
     (*holder)->run_worker();
     (*holder)->running_.store(false, std::memory_order_release);
-    holder.reset();
-    vTaskDeleteWithCaps(nullptr);
 }
 
 void VideoPlayer::run_worker()
@@ -1251,8 +1250,9 @@ void write_pcm16_to_dac_48k(esp_brookesia::hal::audio::CodecPlayerIface *player,
                 l1 = pcm[idx1 * src_ch];
                 r1 = pcm[idx1 * src_ch + 1];
             }
-            const int32_t sl = l0 + (((l1 - l0) * frac) >> 16);
-            const int32_t sr = r0 + (((r1 - r0) * frac) >> 16);
+            // Weights sum to 65536, so even opposite full-scale samples fit int32_t.
+            const int32_t sl = (l0 * (65536 - frac) + l1 * frac) >> 16;
+            const int32_t sr = (r0 * (65536 - frac) + r1 * frac) >> 16;
             // Smooth headroom scale to 32-bit I2S slot (matches intercom.cpp)
             out_buf[oidx++] = sl * 49152;
             out_buf[oidx++] = sr * 49152;
@@ -1351,7 +1351,7 @@ void video_audio_worker(void *arg)
     heap_caps_free(pcm_buf);
     heap_caps_free(dac_buf);
     ctx->done.store(true, std::memory_order_release);
-    vTaskDeleteWithCaps(nullptr);
+    vTaskSuspend(nullptr);
 }
 
 } // namespace
@@ -1430,7 +1430,7 @@ void VideoPlayer::run_mp4_loop()
 
     /* Optional built-in synchronized audio playback (AAC-LC / PCM) on Core 0 */
     std::unique_ptr<VideoAudioContext> audio_ctx;
-    bool audio_worker_started = false;
+    TaskHandle_t audio_worker = nullptr;
     if (anum > 0) {
         esp_extractor_stream_info_t ainfo{};
         if (esp_extractor_get_stream_info(ext, ESP_EXTRACTOR_STREAM_TYPE_AUDIO, 0, &ainfo) == ESP_EXTRACTOR_ERR_OK &&
@@ -1455,8 +1455,7 @@ void VideoPlayer::run_mp4_loop()
                 audio_ctx->queue = xQueueCreate(24, sizeof(VideoAudioPkt));
                 if (audio_ctx->queue &&
                         xTaskCreatePinnedToCoreWithCaps(video_audio_worker, "vid_aud", 24 * 1024, audio_ctx.get(),
-                                                        7, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
-                    audio_worker_started = true;
+                                                        7, &audio_worker, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
                     has_audio_.store(true, std::memory_order_release);
                     ESP_LOGI(TAG, "MP4 audio ready: fmt=0x%08lx sr=%lu ch=%u",
                              static_cast<unsigned long>(audio_ctx->format),
@@ -1473,12 +1472,14 @@ void VideoPlayer::run_mp4_loop()
     auto shutdown_audio = [&]() {
         if (!audio_ctx) return;
         audio_ctx->stop.store(true, std::memory_order_release);
-        if (audio_worker_started) {
-            for (int i = 0; !audio_ctx->done.load(std::memory_order_acquire); ++i) {
+        if (audio_worker) {
+            for (int i = 0; !audio_ctx->done.load(std::memory_order_acquire) ||
+                            eTaskGetState(audio_worker) != eSuspended; ++i) {
                 if (i == 40) ESP_LOGW(TAG, "Waiting for MP4 audio task to close");
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
-            audio_worker_started = false;
+            vTaskDeleteWithCaps(audio_worker);
+            audio_worker = nullptr;
         }
         drain_video_audio_queue(audio_ctx->queue);
         if (audio_ctx->queue) {
@@ -1502,7 +1503,7 @@ void VideoPlayer::run_mp4_loop()
     ESP_LOGI(TAG, "MP4 opened: %s (%ux%u, fmt=0x%08lx, dur=%lu ms, fps=%u, audio=%u/%d)",
              path_.c_str(), vinfo.video_info.width, vinfo.video_info.height,
              static_cast<unsigned long>(vfmt), static_cast<unsigned long>(dur_ms),
-             vinfo.video_info.fps, anum, audio_worker_started ? 1 : 0);
+             vinfo.video_info.fps, anum, audio_worker ? 1 : 0);
 
     esp_h264_dec_handle_t h264_dec = nullptr;
     uint16_t *jpeg_tmp = nullptr;
@@ -1631,6 +1632,7 @@ void VideoPlayer::run_mp4_loop()
             const uint32_t target_ms = std::min(requested, last);
             if (esp_extractor_seek(ext, target_ms) != ESP_EXTRACTOR_ERR_OK) {
                 ESP_LOGW(TAG, "MP4 seek rejected: %lu", static_cast<unsigned long>(requested));
+                if (frame_index == 0 && paused_.load()) seek_target = 0;
             } else {
                 if (vfmt == ESP_EXTRACTOR_VIDEO_FORMAT_H264 && !init_h264_decoder()) {
                     if (on_error_) on_error_("无法定位视频");
@@ -1651,7 +1653,7 @@ void VideoPlayer::run_mp4_loop()
         if (seek_target == kNoSeek && paused_.load(std::memory_order_acquire)) {
             const int64_t pause_t0 = esp_timer_get_time();
             while (paused_.load(std::memory_order_acquire) && !stop_req_.load(std::memory_order_acquire) &&
-                    seek_request_.load(std::memory_order_acquire) == kNoSeek) {
+                    seek_request_.load(std::memory_order_acquire) == kNoSeek && (!on_sd || storage::sd_ready())) {
                 if (fit_changed_.exchange(false, std::memory_order_acq_rel)) {
                     emit_cached_fit();
                 }
@@ -1683,7 +1685,7 @@ void VideoPlayer::run_mp4_loop()
                             rst.reset = true;
                             (void)xQueueSend(audio_ctx->queue, &rst, 0);
                         }
-                        seek_target = retry_ms > 0 ? retry_ms : kNoSeek;
+                        seek_target = retry_ms;  // Render even the first frame before pausing.
                         have_first_pts = false;
                         prev_pts = 0;
                         continue;
@@ -1721,7 +1723,7 @@ void VideoPlayer::run_mp4_loop()
             if (rr == ESP_EXTRACTOR_ERR_SKIPPED) {
                 continue;
             }
-            if (frame_index == 0 && on_error_) on_error_("无法读取 MP4 帧");
+            if (!stop_req_.load() && on_error_) on_error_("无法读取 MP4 帧");
             break;
         }
         if (frame.stream_type == ESP_EXTRACTOR_STREAM_TYPE_AUDIO) {
@@ -1765,7 +1767,7 @@ void VideoPlayer::run_mp4_loop()
                 esp_h264_resolution_t res{};
                 if (esp_h264_dec_sw_get_param_hd(h264_dec, &param) == ESP_H264_ERR_OK &&
                         esp_h264_dec_get_resolution(param, &res) == ESP_H264_ERR_OK &&
-                        res.width > 0 && res.height > 0) {
+                        complete_i420_picture(pic, res)) {
                     sw = res.width;
                     sh = res.height;
                     src_w_.store(sw, std::memory_order_release);
@@ -1937,7 +1939,7 @@ void VideoPlayer::run_mjpg_loop()
         const uint32_t prev_idx = stream.frame_index;
         const size_t jlen = stream.read_frame(!on_end_);
         if (jlen == 0) {
-            if (stream.frame_index == 0 && on_error_) on_error_("无法播放录像");
+            if ((stream.frame_index == 0 || std::ferror(stream.file)) && on_error_) on_error_("无法播放录像");
             else reached_end = static_cast<bool>(on_end_) && std::feof(stream.file);
             break;
         }

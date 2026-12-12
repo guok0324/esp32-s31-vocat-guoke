@@ -633,52 +633,32 @@ bool StateMachine::trigger_general_action(GeneralAction action, bool use_dispatc
 
     BROOKESIA_CHECK_FALSE_RETURN(is_running(), false, "Not running");
 
-    /* Handle special cases */
-    GeneralAction pre_action;
-    bool need_pre_action = false;
-    switch (action) {
-    case GeneralAction::Start:
-        if (!agent_->is_general_event_ready(GeneralEvent::Activated)) {
-            pre_action = GeneralAction::Activate;
-            need_pre_action = true;
-        }
-        break;
-    default:
-        break;
-    }
-    if (need_pre_action) {
-        BROOKESIA_LOGD("Recursive trigger pre action: %1%", BROOKESIA_DESCRIBE_TO_STR(pre_action));
-        BROOKESIA_CHECK_FALSE_RETURN(
-            trigger_general_action(pre_action, use_dispatch), false, "Failed to trigger pre action: %1%",
-            BROOKESIA_DESCRIBE_TO_STR(pre_action)
-        );
-    }
-
-    // If any action is running or the general action queue task is running, add the action to the queue
-    if (is_action_running() || is_general_action_queue_task_running() || !general_action_queue_.empty()) {
-        auto front_action = general_action_queue_.front();
-        if ((action == front_action) || (action == agent_->get_running_general_action())) {
-            BROOKESIA_LOGD("Action %1% is already in the queue front or running, skip", action_str);
+    // Only adjacent actions are duplicates. In particular Start, Stop, Start
+    // must restart, and while Activate runs the queue may still be empty.
+    const bool busy = is_action_running() || is_general_action_queue_task_running() || !general_action_queue_.empty();
+    if (busy) {
+        const auto last = general_action_queue_.empty() ? agent_->get_running_general_action() : general_action_queue_.back();
+        if (action == last) {
+            BROOKESIA_LOGD("Action %1% already pending, skip", action_str);
             return true;
         }
-
-        BROOKESIA_LOGD("Added action %1% to the queue", action_str);
-        general_action_queue_.push(action);
-
-        // If the general action queue task is not running, post it
-        BROOKESIA_CHECK_FALSE_RETURN(
-            start_general_action_queue_task(), false, "Failed to start general action queue task"
-        );
+    } else if (action == GeneralAction::Start && get_current_state() == GeneralState::Ready) {
+        BROOKESIA_CHECK_FALSE_RETURN(state_machine_->trigger_action(
+            BROOKESIA_DESCRIBE_TO_STR(GeneralAction::Activate), use_dispatch), false, "Failed to activate before Start");
     } else {
+        if (action == GeneralAction::Sleep &&
+                (get_current_state() == GeneralState::Ready || get_current_state() == GeneralState::Activated)) return true;
         BROOKESIA_LOGD("Trigger action directly");
         // Otherwise, trigger the action directly
         BROOKESIA_CHECK_FALSE_RETURN(
             state_machine_->trigger_action(action_str, use_dispatch), false, "Failed to trigger general action: %1%",
             action_str
         );
+        return true;
     }
 
-    return true;
+    general_action_queue_.push(action);
+    return start_general_action_queue_task();
 }
 
 bool StateMachine::trigger_extra_action(ExtraAction action)
@@ -738,7 +718,8 @@ GeneralAction StateMachine::pop_general_action_queue_front()
 bool StateMachine::is_transient_state()
 {
     auto current_state = get_current_state();
-    return (((current_state == GeneralState::TimeSyncing) || (current_state == GeneralState::Starting) ||
+    return (((current_state == GeneralState::TimeSyncing) || (current_state == GeneralState::Activating) ||
+             (current_state == GeneralState::Starting) ||
              (current_state == GeneralState::Sleeping) || (current_state == GeneralState::WakingUp) ||
              (current_state == GeneralState::Stopping)));
 }
@@ -842,7 +823,7 @@ bool StateMachine::start_general_action_queue_task()
 
     auto scheduler = Manager::get_instance().get_task_scheduler();
     BROOKESIA_CHECK_NULL_RETURN(scheduler, false, "Scheduler is not set");
-    auto task = [this]() {
+    auto task = [this, tried_activate = false]() mutable {
         // BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
         if (is_action_running()) {
@@ -850,12 +831,30 @@ bool StateMachine::start_general_action_queue_task()
             return true;
         }
 
-        auto front_action = pop_general_action_queue_front();
-        if (front_action == GeneralAction::Max) {
+        if (general_action_queue_.empty()) {
             BROOKESIA_LOGD("No action in the queue, stop task");
+            general_action_queue_task_ = 0;
             return false;
         }
 
+        // Stop may have completed since Start was queued. Re-evaluate the
+        // prerequisite here, keeping Start ahead of later navigation events.
+        const auto state = get_current_state();
+        if (general_action_queue_.front() == GeneralAction::Start && state == GeneralState::Ready) {
+            if (!tried_activate) {
+                tried_activate = true;
+                if (state_machine_->trigger_action(BROOKESIA_DESCRIBE_TO_STR(GeneralAction::Activate), false))
+                    return true;
+            }
+            BROOKESIA_LOGW("Activation did not complete, dropping queued Start");
+            general_action_queue_.pop();
+            tried_activate = false;
+            return true;
+        }
+        tried_activate = false;
+        const auto front_action = pop_general_action_queue_front();
+        if (front_action == GeneralAction::Sleep &&
+                (state == GeneralState::Ready || state == GeneralState::Activated)) return true;
         auto front_action_str = BROOKESIA_DESCRIBE_TO_STR(front_action);
         BROOKESIA_CHECK_FALSE_RETURN(
             state_machine_->trigger_action(front_action_str, false), true,

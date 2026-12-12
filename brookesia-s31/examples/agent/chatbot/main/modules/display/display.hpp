@@ -303,7 +303,7 @@ private:
     int64_t follow_settling_since_us_ = 0;
     void heal_stale_follow_settling();
     bool handle_follow_pressing(const GestureInfo &info);
-    void handle_follow_release(const GestureInfo &info);
+    void handle_follow_release(const GestureInfo &info, bool interrupted = false);
     void apply_follow_offset(int offset);
 
     /* Settings owns sub pages (sound / display / about ...): a back gesture has

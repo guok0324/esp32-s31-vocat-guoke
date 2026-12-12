@@ -7,6 +7,7 @@
  * - Persistent background SD download via media::MusicDownloader (Pause/Resume + survives page exit)
  */
 #include "apps_extra.hpp"
+#include "private/detached_task.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
 #include "modules/general_services.hpp"
 
@@ -1403,6 +1404,7 @@ void ScreenMusic::build_handwriting_view()
                 if (self->hw_recog_timer_) {
                     lv_timer_pause(self->hw_recog_timer_);
                 }
+                ++self->hw_revision_;
                 self->hw_pen_down_ = true;
                 self->hw_last_x_ = static_cast<int16_t>(x);
                 self->hw_last_y_ = static_cast<int16_t>(y);
@@ -1859,9 +1861,10 @@ void ScreenMusic::ensure_hw_canvas()
 
 void ScreenMusic::clear_hw_pad()
 {
+    ++hw_revision_;
     hw_strokes_.clear();
     hw_pen_down_ = false;
-    hw_auto_commit_pending_ = false;
+    apply_hw_candidates({});
     if (hw_recog_timer_) {
         lv_timer_pause(hw_recog_timer_);
     }
@@ -1924,11 +1927,15 @@ void ScreenMusic::schedule_hw_recognize()
         hw_recog_timer_ = lv_timer_create([](lv_timer_t *t) {
             auto *self = static_cast<ScreenMusic *>(lv_timer_get_user_data(t));
             lv_timer_pause(t);
-            if (self && self->is_active_.load(std::memory_order_acquire) &&
+            if (self && self->is_active_.load(std::memory_order_acquire) && self->view_ == View::HandwritingSearch &&
                 !self->hw_pen_down_ && !self->hw_strokes_.empty()) {
                 self->run_hw_recognize();
             }
         }, 550, this);
+        if (!hw_recog_timer_) {
+            apply_hw_candidates(offline_stroke_fallback(hw_strokes_));
+            return;
+        }
     }
     lv_timer_reset(hw_recog_timer_);
     lv_timer_resume(hw_recog_timer_);
@@ -1936,7 +1943,10 @@ void ScreenMusic::schedule_hw_recognize()
 
 void ScreenMusic::run_hw_recognize()
 {
-    if (hw_strokes_.empty() || hw_recognizing_.exchange(true, std::memory_order_acq_rel)) {
+    if (hw_strokes_.empty()) return;
+    if (hw_recognizing_.exchange(true, std::memory_order_acq_rel)) {
+        // A new stroke finished while the previous network request was running.
+        schedule_hw_recognize();
         return;
     }
     if (hw_hint_label_) {
@@ -1950,8 +1960,9 @@ void ScreenMusic::run_hw_recognize()
     struct HwArgs {
         ScreenMusic *self;
         std::vector<Stroke> strokes;
+        uint32_t revision;
     };
-    auto *args = new HwArgs{this, hw_strokes_};
+    auto *args = new (std::nothrow) HwArgs{this, hw_strokes_, hw_revision_};
     static const auto recognize = [](void *param) {
         std::unique_ptr<HwArgs> a(static_cast<HwArgs *>(param));
         /* Build Google Input Tools HWR JSON payload */
@@ -2024,17 +2035,14 @@ void ScreenMusic::run_hw_recognize()
 
         ScreenMusic *self = a->self;
         self->hw_recognizing_.store(false, std::memory_order_release);
-        Display::get_instance().send_display_task([self, cands]() {
-            self->apply_hw_candidates(cands);
+        Display::get_instance().send_display_task([self, revision = a->revision, cands = std::move(cands)]() {
+            if (self->hw_revision_ == revision && self->is_active_.load() &&
+                self->view_ == View::HandwritingSearch && !self->hw_pen_down_) {
+                self->apply_hw_candidates(cands);
+            }
         });
     };
-    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
-        [](void *param) {
-            recognize(param);
-            vTaskDeleteWithCaps(nullptr);
-        },
-        "hw_recog", 6144, args, 4, nullptr, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (ok != pdPASS) {
+    if (!args || watch_tasks::start_detached(recognize, "hw_recog", 6144, args, 4, 1) != pdPASS) {
         delete args;
         hw_recognizing_.store(false, std::memory_order_release);
         apply_hw_candidates(offline_stroke_fallback(hw_strokes_));
@@ -2127,6 +2135,11 @@ void ScreenMusic::set_mode(Mode m, bool user_initiated)
 void ScreenMusic::set_view(View v)
 {
     const auto previous = view_;
+    if (previous == View::HandwritingSearch && previous != v) {
+        ++hw_revision_;
+        hw_pen_down_ = false;
+        if (hw_recog_timer_) lv_timer_pause(hw_recog_timer_);
+    }
     if (v == View::LocalList) {
         v = View::Extension;
         ext_tab_ = ExtTab::Playlist;
@@ -2155,6 +2168,7 @@ void ScreenMusic::set_view(View v)
     }
     if (v == View::HandwritingSearch) {
         ensure_hw_canvas();
+        if (previous != v && !hw_strokes_.empty() && !hw_auto_commit_pending_) schedule_hw_recognize();
         update_search_ui();
     } else if (v == View::SearchResult) {
         update_result_ui();
@@ -2590,7 +2604,7 @@ void ScreenMusic::start_online_search(const std::string &keyword)
         }
 
         self->active_search_tasks_.fetch_sub(1, std::memory_order_acq_rel);
-        Display::get_instance().send_display_task([self, id = a->request_id, res = std::move(res), msg = std::move(msg)]() mutable {
+        const bool queued = Display::get_instance().send_display_task([self, id = a->request_id, res = std::move(res), msg = std::move(msg)]() mutable {
             if (self->search_request_id_.load(std::memory_order_acquire) != id) {
                 return;
             }
@@ -2605,13 +2619,11 @@ void ScreenMusic::start_online_search(const std::string &keyword)
                 self->update_ui();
             }
         });
+        if (!queued && self->search_request_id_.load() == a->request_id) {
+            self->search_post_failed_.store(a->request_id);
+        }
     };
-    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
-        [](void *param) {
-            search(param);
-            vTaskDeleteWithCaps(nullptr);
-        },
-        "online_search", 6144, args, 4, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    BaseType_t ok = watch_tasks::start_detached(search, "online_search", 6144, args, 4, 0);
     if (ok != pdPASS) {
         active_search_tasks_.fetch_sub(1, std::memory_order_acq_rel);
         delete args;
@@ -2935,6 +2947,10 @@ void ScreenMusic::sync_emote_music_banner()
 
 void ScreenMusic::update_result_ui()
 {
+    if (const auto failed = search_post_failed_.exchange(0); failed && failed == search_request_id_.load()) {
+        searching_.store(false);
+        search_status_ = "搜索失败，请重试";
+    }
     if (!res_title_label_ || !res_artist_label_ || !res_status_label_) return;
     const bool can_select = !searching_.load() && search_result_.valid;
     lv_obj_set_flag(res_play_btn_, LV_OBJ_FLAG_HIDDEN, !can_select);
@@ -3308,6 +3324,7 @@ bool ScreenMusic::on_enter(const std::string &from_state, const std::string &)
 bool ScreenMusic::on_exit(const std::string &, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
+    ++hw_revision_;
     reset_voice_ui(true);
     clear_pinyin_buffer();
     tracks_scanned_ = false;

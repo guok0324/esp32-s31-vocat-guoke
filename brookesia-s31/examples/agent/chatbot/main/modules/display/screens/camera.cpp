@@ -13,6 +13,7 @@
 #include "esp_log.h"
 
 #include "private/utils.hpp"
+#include "private/detached_task.hpp"
 #include "brookesia/hal_adaptor/audio/device.hpp"
 #include "brookesia/service_helper.hpp"
 #include "modules/alarm/alarm_manager.hpp"
@@ -221,12 +222,7 @@ void on_capture_clicked(lv_event_t *event)
 
     auto *args = new (std::nothrow) AsyncCaptureArgs{self, fb_copy, kPhotoW, kPhotoH, s_preview_generation.load()};
     /* Run on Core 0 (prio 5) with PSRAM stack so internal SRAM stays completely free. */
-    if (!args || xTaskCreatePinnedToCoreWithCaps(
-            [](void *arg) {
-                async_capture_task(arg);
-                vTaskDeleteWithCaps(nullptr);
-            }, "cam_save", 8192, args, 5, nullptr, 0,
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+    if (!args || watch_tasks::start_detached(async_capture_task, "cam_save", 8192, args, 5, 0) != pdPASS) {
         delete args;
         if (fb_copy != nullptr) {
             heap_caps_free(fb_copy);
@@ -277,7 +273,7 @@ void record_mic_worker(void *arg)
         (void)ctx->recorder->write_audio_pcm_16k(pcm.data(), pcm.size(), pts_ms);
     }
     ctx->done.store(true, std::memory_order_release);
-    vTaskDeleteWithCaps(nullptr);
+    vTaskSuspend(nullptr);
 }
 
 void async_record_task(void *arg)
@@ -313,8 +309,9 @@ void async_record_task(void *arg)
     /* Suspend XiaoZhi agent cleanly to capture enhanced 16 kHz mono microphone audio into the MP4. */
     bool agent_restore_pending = false;
     bool mic_opened = false;
+    std::unique_lock voice_session(watch_audio::voice_session_mutex, std::defer_lock);
     watch_audio::VoiceFrontEnd voice_fe;
-    if (camera_owned && !watch_intercom::busy()) {
+    if (camera_owned && voice_session.try_lock() && !watch_intercom::busy()) {
         if (voice_fe.open()) {
             bool agent_ok = true;
             if (Agent::is_running()) {
@@ -344,6 +341,7 @@ void async_record_task(void *arg)
         }
     }
 
+    if (!mic_opened && voice_session.owns_lock()) voice_session.unlock();
     media_decoder::Mp4Recorder recorder;
     bool write_ok = camera_owned && recorder.begin(partial_path, rec_w, rec_h, kRecFps, mic_opened,
                                                    media_decoder::Mp4Recorder::VideoCodec::Mjpeg);
@@ -354,16 +352,15 @@ void async_record_task(void *arg)
     write_ok = subscribed;
 
     RecordMicContext mic_ctx{};
-    bool mic_worker_started = false;
+    TaskHandle_t mic_worker = nullptr;
     if (write_ok && mic_opened && recorder.audio_enabled()) {
         mic_ctx.recorder = &recorder;
         mic_ctx.frontend = &voice_fe;
         mic_ctx.start_us = t_start_us;
         // esp_audio_codec requires ~40 KB stack for AAC encoder; place cleanly in PSRAM.
         if (xTaskCreatePinnedToCoreWithCaps(record_mic_worker, "cam_mic", 40 * 1024, &mic_ctx,
-                                            7, nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
-            mic_worker_started = true;
-        } else {
+                                            7, &mic_worker, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            mic_worker = nullptr;
             ESP_LOGW(TAG, "Could not start the recording microphone worker; continuing video-only");
         }
     }
@@ -404,18 +401,20 @@ void async_record_task(void *arg)
 
     const auto capture_ms = std::max<int64_t>(1, (esp_timer_get_time() - t_start_us) / 1000);
     if (subscribed) {
-        uint8_t *returned_staging = camera_capture::stop_record_frames();
-        if (returned_staging) staging = returned_staging;
+        // The original address may now be frame_buf. Only free what capture returns.
+        staging = camera_capture::stop_record_frames();
     }
     if (camera_owned) camera_capture::release(camera_capture::Lease::Recording);
     heap_caps_free(staging);
 
-    if (mic_worker_started) {
+    if (mic_worker) {
         mic_ctx.stop.store(true, std::memory_order_release);
-        for (int i = 0; !mic_ctx.done.load(std::memory_order_acquire); ++i) {
+        for (int i = 0; !mic_ctx.done.load(std::memory_order_acquire) ||
+                        eTaskGetState(mic_worker) != eSuspended; ++i) {
             if (i == 60) ESP_LOGW(TAG, "Waiting for recording microphone to release the codec");
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+        vTaskDeleteWithCaps(mic_worker);
     }
     if (mic_opened) {
         voice_fe.close();
@@ -467,6 +466,7 @@ void async_record_task(void *arg)
         }
     }
 
+    if (voice_session.owns_lock()) voice_session.unlock();
     watch_alarm::AlarmManager::get_instance().finish_activity("cam_rec");
 
     char done_msg[64] = "录像保存失败";
@@ -537,12 +537,7 @@ void on_video_clicked(lv_event_t *event)
     s_recording.store(true, std::memory_order_release);
     update_video_btn_ui(true);
     // Pin to Core 1 (prio 9) with 48 KB PSRAM stack so OpenH264 SW encoder gets real-time slices.
-    if (xTaskCreatePinnedToCoreWithCaps(
-            [](void *arg) {
-                async_record_task(arg);
-                vTaskDeleteWithCaps(nullptr);
-            }, "cam_rec", 48 * 1024, self, 9, nullptr, 1,
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+    if (watch_tasks::start_detached(async_record_task, "cam_rec", 48 * 1024, self, 9, 1) != pdPASS) {
         s_recording.store(false, std::memory_order_release);
         s_record_worker_active.store(false, std::memory_order_release);
         update_video_btn_ui(false);
@@ -594,13 +589,18 @@ void ScreenCamera::show_status(const char *text, uint32_t auto_hide_ms)
                 lv_obj_add_flag(self->status_, LV_OBJ_FLAG_HIDDEN);
             }
         }, auto_hide_ms, this);
-        lv_timer_set_repeat_count(s_status_hide_timer, 1);
+        if (s_status_hide_timer) lv_timer_set_repeat_count(s_status_hide_timer, 1);
     }
 }
 
 void ScreenCamera::release_preview()
 {
     s_is_active = false;
+    s_photo_review = false;
+    if (s_photo_review_timer) {
+        lv_timer_delete(s_photo_review_timer);
+        s_photo_review_timer = nullptr;
+    }
     s_preview_generation.fetch_add(1, std::memory_order_relaxed);
     stop_recording_if_active();
     if (s_frame_timer != nullptr) {
@@ -615,6 +615,8 @@ void ScreenCamera::release_preview()
     if (image_ != nullptr) {
         lv_image_set_src(image_, nullptr);
     }
+    lv_image_cache_drop(&s_frame_dsc);
+    s_frame_dsc.data = nullptr;
     std::lock_guard lock(s_view_buffer_mutex);
     if (s_view_buffer != nullptr) {
         heap_caps_free(s_view_buffer);
@@ -911,6 +913,12 @@ bool ScreenCamera::on_enter(const std::string &from_state, const std::string &ac
                     show_status("摄像头不可用", 0);
                 } else if (s_frame_timer == nullptr) {
                     s_frame_timer = lv_timer_create(on_frame_timer, kFramePollMs, this);
+                    if (!s_frame_timer) {
+                        show_status("摄像头不可用", 0);
+                        if (!Display::get_instance().send_camera_task([generation] {
+                                if (generation == s_preview_generation.load()) camera_capture::stop();
+                            })) camera_capture::stop();
+                    }
                 }
             });
         })) {

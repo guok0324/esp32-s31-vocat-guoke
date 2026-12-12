@@ -453,10 +453,13 @@ private:
     std::string current_stream_direct_url_;
     bool current_use_proxy_ = false;
     std::string player_note_;
+    uint32_t interruption_epoch_ = 0;
+    bool interruption_seen_ = false;
     bool player_resolving_ = false;
     bool buffering_ = false;
     int buffer_percent_ = 0;
     std::atomic<uint32_t> play_request_{0};
+    uint32_t auto_next_request_ = 0;
     uint32_t playback_poll_ = 0;
     int64_t poll_deadline_us_ = 0;
     int play_state_ = 0; /* 0=Idle, 1=Playing, 2=Paused */

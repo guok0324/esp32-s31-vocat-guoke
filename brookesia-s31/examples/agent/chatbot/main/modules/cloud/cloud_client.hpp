@@ -34,6 +34,7 @@ struct CloudSnapshot {
     std::string owner;
     std::string ota_channel = "stable";
     std::string last_error;
+    std::string reclaim_code;  // transient, only shown locally in Cloud settings
 
     OtaStage ota_stage = OtaStage::Idle;
     std::string latest_version;

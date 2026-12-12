@@ -176,6 +176,7 @@ struct Call {
     Mode mode;
     DeclineCallback decline;
     AnswerCallback answer;
+    uint32_t monitor_epoch = 0;
     std::shared_ptr<VideoSurface> video{};
     QueueHandle_t incoming = nullptr;
     hal::audio::CodecPlayerIface *player = nullptr;
@@ -545,7 +546,8 @@ void websocket_event(void *arg, esp_event_base_t, int32_t event, void *opaque)
 
 bool send_text(esp_websocket_client_handle_t socket, const char *text)
 {
-    return esp_websocket_client_send_text(socket, text, std::strlen(text), pdMS_TO_TICKS(120)) >= 0;
+    const auto len = static_cast<int>(std::strlen(text));
+    return esp_websocket_client_send_text(socket, text, len, pdMS_TO_TICKS(120)) == len;
 }
 
 // Keep JPEG decoding and PCM output off the network callback and microphone capture task.
@@ -715,6 +717,9 @@ const char *run_media(Call &call, bool &agent_restore_pending)
     const bool was_playing = initial_music.state == media::PlayStatus::Playing ||
                              initial_music.state == media::PlayStatus::Buffering;
     const bool monitor = call.mode == Mode::Monitor;
+    const auto session_current = [&call]() {
+        return !call.monitor_epoch || watch_cloud::CloudClient::get_instance().viewing_epoch() == call.monitor_epoch;
+    };
     const auto pause = was_playing && !monitor ? music.control("pause") : media::PlayCommandResult{};
     bool paused = pause.ok;
     auto restore_monitor_music = [&]() {
@@ -729,8 +734,10 @@ const char *run_media(Call &call, bool &agent_restore_pending)
         paused = false;
     };
     bool audio_ready = monitor || !was_playing || paused;
+    std::unique_lock voice_session(watch_audio::voice_session_mutex, std::defer_lock);
     VoiceCapture capture;
     auto prepare_capture = [&]() {
+        if (!voice_session.owns_lock() && !voice_session.try_lock()) return false;
         if (!capture.open()) return false;
         if (!Agent::is_running()) return true;
         const auto result = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
@@ -749,13 +756,19 @@ const char *run_media(Call &call, bool &agent_restore_pending)
     };
     bool recorder_ready = false;
     if (audio_ready && phase.load() != Phase::Ending && (!monitor || !ai_agents_conversation_active())) {
-        recorder_ready = prepare_capture();
+        // A foreground call ends an ongoing recording. Let the recording
+        // worker return its microphone before attempting audio takeover.
+        const auto until = esp_timer_get_time() + 1500000;
+        while (!monitor && phase.load() == Phase::Connecting && !voice_session.try_lock() &&
+               esp_timer_get_time() < until) vTaskDelay(pdMS_TO_TICKS(20));
+        if (phase.load() != Phase::Ending && session_current()) recorder_ready = prepare_capture();
     }
     ESP_LOGI(kTag, "Audio takeover: recorder=%d, largest internal=%u, free PSRAM=%u", recorder_ready,
              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
     if (!monitor) audio_ready = audio_ready && recorder_ready;
-    const bool player_open = audio_ready && player->open({32, 2, 48000});
+    const bool player_open = audio_ready && phase.load() != Phase::Ending && session_current() &&
+                             player->open({32, 2, 48000});
     call.player = player.operator->();
     const char *failure = player_open ? "watch_media_connect" : "watch_audio_unavailable";
     bool speaking_before = false;
@@ -797,7 +810,7 @@ const char *run_media(Call &call, bool &agent_restore_pending)
                 while (!call.link_open && phase.load() == Phase::Connecting && esp_timer_get_time() < deadline) {
                     vTaskDelay(pdMS_TO_TICKS(20));
                 }
-                if (call.link_open && phase.load() == Phase::Connecting && send_text(socket, call.token.c_str())) {
+                if (call.link_open && phase.load() == Phase::Connecting && session_current() && send_text(socket, call.token.c_str())) {
                     call.last_pong.store(esp_timer_get_time());
                     int64_t last_ping = 0;
                     MicState last_mic = MicState::Opening;
@@ -810,6 +823,10 @@ const char *run_media(Call &call, bool &agent_restore_pending)
                     Frame frame{};
 
                     while (phase.load() == Phase::Connecting || phase.load() == Phase::Active) {
+                        if (!session_current()) {
+                            end_call(CallEnd::Local);
+                            break;
+                        }
                         const auto now = esp_timer_get_time();
                         const bool live = connected();
                         if ((!live && now > deadline) || now - call.last_pong.load() > kHeartbeatUs) break;
@@ -847,7 +864,7 @@ const char *run_media(Call &call, bool &agent_restore_pending)
                         if (!selected) {
                             read_failures = 0;
                             next_capture_retry = 0;
-                            if (monitor && live && !speaking && (capture.opened || agent_restore_pending) &&
+                            if (monitor && live && !speaking && voice_session.owns_lock() && (capture.opened || agent_restore_pending) &&
                                     now >= next_agent_restore) {
                                 recorder_ready = false;
                                 capture.close();
@@ -892,7 +909,7 @@ const char *run_media(Call &call, bool &agent_restore_pending)
                             last_mic_change = selection_change;
                         }
                         if (captured && next_mic == MicState::Ready && mic_selected.load() && mic_permitted.load() &&
-                            (duplex.load() || speaker.load() == Speaker::Watch) && connected()) {
+                            (duplex.load() || speaker.load() == Speaker::Watch) && connected() && session_current()) {
                             if (esp_websocket_client_send_bin(socket, reinterpret_cast<const char *>(frame.data()),
                                 sizeof(frame), pdMS_TO_TICKS(80)) != sizeof(frame)) break;
                             if (++sent_frames == 1 || sent_frames % 250 == 0) ESP_LOGI(kTag, "Uplink frames=%u", sent_frames);
@@ -912,9 +929,12 @@ const char *run_media(Call &call, bool &agent_restore_pending)
             esp_websocket_client_destroy(socket);
         }
         call.worker_stop.store(true);
-        while ((playback_started && !call.playback_done.load()) || (video_started && !call.video_done.load())) vTaskDelay(1);
-        if (playback_task) vTaskDeleteWithCaps(playback_task);
-        if (video_task) vTaskDeleteWithCaps(video_task);
+        auto reap = [](TaskHandle_t task, const std::atomic_bool &done) {
+            while (!done.load() || eTaskGetState(task) != eSuspended) vTaskDelay(1);
+            vTaskDeleteWithCaps(task);
+        };
+        if (playback_started) reap(playback_task, call.playback_done);
+        if (video_started) reap(video_task, call.video_done);
         if (call.incoming) vQueueDelete(call.incoming);
     }
 
@@ -926,7 +946,10 @@ const char *run_media(Call &call, bool &agent_restore_pending)
         player->close();
     }
     capture.close();
-    restore_agent(agent_restore_pending);
+    if (voice_session.owns_lock()) {
+        restore_agent(agent_restore_pending);
+        voice_session.unlock();
+    }
     if (monitor) restore_monitor_music();
     const std::string intended_url = initial_music.play_url.empty() ? initial_music.url : initial_music.play_url;
     const std::string current_url = after.play_url.empty() ? after.url : after.play_url;
@@ -947,7 +970,8 @@ void call_task(void *)
     bool agent_restore_pending = false;
     for (;;) {
         if (!ulTaskNotifyTake(pdTRUE, agent_restore_pending ? pdMS_TO_TICKS(1000) : portMAX_DELAY)) {
-            restore_agent(agent_restore_pending);
+            std::unique_lock voice_session(watch_audio::voice_session_mutex, std::try_to_lock);
+            if (voice_session.owns_lock()) restore_agent(agent_restore_pending);
             continue;
         }
         std::unique_ptr<Call> call;
@@ -965,11 +989,12 @@ void call_task(void *)
         if (call->mode == Mode::Monitor) {
             auto &client = watch_cloud::CloudClient::get_instance();
             const auto notice_deadline = esp_timer_get_time() + 2000000;
-            while (phase.load() == Phase::Connecting && client.viewing() &&
-                   !monitor_notice_shown(client.viewing_epoch()) && esp_timer_get_time() < notice_deadline) {
+            while (phase.load() == Phase::Connecting && client.viewing_epoch() == call->monitor_epoch &&
+                   !monitor_notice_shown(call->monitor_epoch) && esp_timer_get_time() < notice_deadline) {
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
-            if (!client.monitoring_allowed() || !monitor_notice_shown(client.viewing_epoch())) phase.store(Phase::Ending);
+            if (!client.monitoring_allowed() || client.viewing_epoch() != call->monitor_epoch ||
+                !monitor_notice_shown(call->monitor_epoch)) end_call(CallEnd::Rejected);
         }
         if (phase.load() == Phase::Connecting) {
             if (call->mode != Mode::Monitor && call->answer) call->answer(call->token);
@@ -1001,7 +1026,7 @@ void call_task(void *)
 
 } // namespace
 
-void invite(const std::string &token, bool video, bool monitor, const DeclineCallback &decline,
+void invite(const std::string &token, bool video, uint32_t monitor_epoch, const DeclineCallback &decline,
             const AnswerCallback &answer)
 {
     if (token.size() != 48 || token.find_first_not_of("0123456789abcdef") != std::string::npos) return;
@@ -1010,8 +1035,13 @@ void invite(const std::string &token, bool video, bool monitor, const DeclineCal
         decline(token, "watch_busy");
         return;
     }
+    const bool monitor = monitor_epoch != 0;
+    if (monitor && (video || watch_cloud::CloudClient::get_instance().viewing_epoch() != monitor_epoch)) {
+        decline(token, "watch_monitor_disabled");
+        return;
+    }
     const Mode presentation = monitor ? Mode::Monitor : video ? Mode::Video : Mode::Voice;
-    auto *call = new (std::nothrow) Call{token, presentation, decline, answer};
+    auto *call = new (std::nothrow) Call{token, presentation, decline, answer, monitor_epoch};
     if (!call) {
         decline(token, "watch_media_memory");
         return;

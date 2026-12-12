@@ -19,7 +19,7 @@ if(CMAKE_HOST_WIN32)
     set(CONFIGDEP_ENABLE 0 CACHE BOOL "Disable esp-idf-configdep for Windows AUX path compatibility" FORCE)
 endif()
 
-set(PROJECT_VER "4.3.2")
+set(PROJECT_VER "4.3.3")
 project(example_agent_chatbot)
 
 # LVGL's QR encoder exports the same symbols used by the Emote QR wrapper.
@@ -57,6 +57,7 @@ endif()
 brookesia_compile_tuning_apply_current_project()
 
 if(CONFIG_ESP_BOARD_ESP32_S31_VOCAT)
+    include(cmake/vocat_audio_render.cmake)
     if(CONFIG_SPIRAM_USE_MALLOC)
         idf_component_get_property(pthread_lib pthread COMPONENT_LIB)
         idf_component_get_property(pthread_dir pthread COMPONENT_DIR)

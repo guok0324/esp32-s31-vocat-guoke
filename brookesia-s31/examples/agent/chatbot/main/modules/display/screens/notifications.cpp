@@ -568,11 +568,18 @@ void ScreenNotifications::build_ui()
         auto *self = static_cast<ScreenNotifications *>(lv_event_get_user_data(e));
         if (!self || !self->music_seek_) return;
         const lv_event_code_t code = lv_event_get_code(e);
+        if (code == LV_EVENT_INDEV_RESET || code == LV_EVENT_PRESS_LOST) {
+            self->seek_dragging_.store(false, std::memory_order_release);
+            return;
+        }
         if (code == LV_EVENT_PRESSED) {
             const auto track = media::MusicSession::get_instance().snapshot(false);
-            if (track.source == media::MusicSource::Bluetooth || track.source == media::MusicSource::None) return;
-            self->drag_url_ = track.play_url.empty() ? track.url : track.play_url;
-            self->seek_dragging_.store(!self->drag_url_.empty(), std::memory_order_release);
+            const auto &url = track.play_url.empty() ? track.url : track.play_url;
+            // The card can still describe the previous song until its next refresh.
+            const bool current = track.source != media::MusicSource::Bluetooth && track.source != media::MusicSource::None &&
+                !track.buffering && url.starts_with("file://") && url == self->duration_url_ &&
+                track.session_epoch == self->duration_epoch_ && self->music_duration_ms_ > 0;
+            self->seek_dragging_.store(current, std::memory_order_release);
             return;
         }
         if (!self->seek_dragging_.load()) return;
@@ -584,12 +591,13 @@ void ScreenNotifications::build_ui()
             fmt_mmss(tbuf, sizeof(tbuf), target_ms);
             lv_label_set_text(self->music_cur_lbl_, tbuf);
         }
-        if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (code == LV_EVENT_RELEASED) {
             self->seek_dragging_.store(false, std::memory_order_release);
             const auto track = media::MusicSession::get_instance().snapshot(false);
             const auto &url = track.play_url.empty() ? track.url : track.play_url;
-            if (code == LV_EVENT_RELEASED && dur > 0 && track.source != media::MusicSource::Bluetooth &&
-                track.source != media::MusicSource::None && url == self->drag_url_ && !watch_intercom::busy()) {
+            if (dur > 0 && !track.buffering && track.source != media::MusicSource::Bluetooth &&
+                track.source != media::MusicSource::None && url == self->duration_url_ &&
+                track.session_epoch == self->duration_epoch_ && !watch_intercom::busy()) {
                 GeneralServices::get_instance().seek_playback(target_ms, dur, [self](bool) {
                     if (self && self->is_active_.load(std::memory_order_acquire)) {
                         self->refresh_content();
@@ -602,6 +610,7 @@ void ScreenNotifications::build_ui()
     lv_obj_add_event_cb(music_seek_, seek_cb, LV_EVENT_VALUE_CHANGED, this);
     lv_obj_add_event_cb(music_seek_, seek_cb, LV_EVENT_RELEASED, this);
     lv_obj_add_event_cb(music_seek_, seek_cb, LV_EVENT_PRESS_LOST, this);
+    lv_obj_add_event_cb(music_seek_, seek_cb, LV_EVENT_INDEV_RESET, this);
 
     music_cur_lbl_ = lv_label_create(music_card_);
     lv_obj_set_style_text_font(music_cur_lbl_, &font_ui_14, 0);
@@ -989,18 +998,25 @@ void ScreenNotifications::dismiss_swipe_notice(lv_obj_t *row)
     // The music card is reused when a different track starts.
     const auto finish = [](lv_anim_t *done) {
         auto *self = static_cast<ScreenNotifications *>(lv_anim_get_user_data(done));
+        if (self->notice_dismissing_ != done->var) return;
         if (done->var == self->music_card_) {
             lv_obj_add_flag(self->music_card_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_translate_x(self->music_card_, 0, 0);
             lv_obj_set_style_opa(self->music_card_, LV_OPA_COVER, 0);
         }
         self->notice_dismissing_ = nullptr;
-        self->notice_swiping_ = nullptr;
-        self->last_dynamic_hash_ = 0;
-        self->refresh_content();
+        if (self->notice_swiping_ == done->var) self->notice_swiping_ = nullptr;
+        self->schedule_rows_refresh();
     };
     lv_anim_set_completed_cb(&anim, finish);
     if (!lv_anim_start(&anim)) finish(&anim);
+}
+
+void ScreenNotifications::schedule_rows_refresh()
+{
+    // Rebuilding dynamic_box_ deletes the button/row whose callback is on the stack.
+    last_dynamic_hash_ = 0;
+    if (refresh_timer_) lv_timer_ready(refresh_timer_);
 }
 
 void ScreenNotifications::refresh_content()
@@ -1045,9 +1061,13 @@ void ScreenNotifications::refresh_content()
             const bool can_seek = active_url.starts_with("file://") && !msnap.buffering;
             lv_obj_set_flag(music_seek_, LV_OBJ_FLAG_CLICKABLE, can_seek);
             lv_obj_set_style_bg_opa(music_seek_, can_seek ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_KNOB);
-            if (!can_seek || active_url != drag_url_) seek_dragging_.store(false);
-            if (active_url != duration_url_) {
+            const bool changed = active_url != duration_url_ || msnap.session_epoch != duration_epoch_;
+            if (!can_seek || changed) seek_dragging_.store(false);
+            if (changed) {
                 duration_url_ = active_url;
+                duration_epoch_ = msnap.session_epoch;
+                ++music_status_request_;
+                music_status_deadline_us_ = 0;
                 music_duration_ms_ = msnap.duration_ms;
                 duration_req_pending_ = false;
             }
@@ -1055,10 +1075,10 @@ void ScreenNotifications::refresh_content()
                 music_duration_ms_ = msnap.duration_ms;
             } else if (!music_duration_ms_ && !duration_req_pending_ && active_url.starts_with("file://")) {
                 duration_req_pending_ = true;
-                if (!GeneralServices::get_instance().read_track_duration(active_url, [this, url = active_url](uint32_t dur) {
-                    if (url != duration_url_) return;
+                if (!GeneralServices::get_instance().read_track_duration(active_url, [this, epoch = duration_epoch_, url = active_url](uint32_t dur) {
+                    if (epoch != duration_epoch_ || url != duration_url_) return;
                     duration_req_pending_ = false;
-                    if (url == duration_url_ && dur > 0) {
+                    if (dur > 0) {
                         music_duration_ms_ = dur;
                     }
                 })) duration_req_pending_ = false;
@@ -1095,7 +1115,17 @@ void ScreenNotifications::refresh_content()
 
     /* 2. Live Ongoing Activities (USB/LAN/Cloud transfer progress, music/OTA download, recording) */
     auto &am = watch_alarm::AlarmManager::get_instance();
-    const auto activities = am.list_activities();
+    const auto &client = watch_cloud::CloudClient::get_instance();
+    const auto cloud = client.snapshot();
+    auto activities = am.list_activities();
+    // A TLS handshake or two percent of a large package may exceed the
+    // generic activity timeout. OTA has an explicit end state of its own.
+    if (cloud.ota_stage == watch_cloud::OtaStage::Downloading ||
+        cloud.ota_stage == watch_cloud::OtaStage::Verifying ||
+        cloud.ota_stage == watch_cloud::OtaStage::Installing) {
+        activities.insert(activities.begin(), watch_alarm::ActivityProgress{
+            "ota_dl", "系统固件升级", cloud.ota_status, cloud.ota_progress});
+    }
     if (activity_box_) {
         const uint32_t cur_theme = static_cast<uint32_t>(watch_ui::current_theme_id());
         bool keys_changed = (activities.size() != activity_rows_.size()) || (last_activity_theme_ != cur_theme);
@@ -1235,8 +1265,6 @@ void ScreenNotifications::refresh_content()
         h = fnv_mix(h, a.id);
     }
 
-    const auto &client = watch_cloud::CloudClient::get_instance();
-    const auto cloud = client.snapshot();
     const bool wifi_no_internet = !web::WebConsole::current_ip().empty() &&
                                   (cloud.internet_offline || cloud.internet_checking);
     const bool xiaozhi_pending = cloud.xiaozhi_state.starts_with("pending");
@@ -1407,14 +1435,16 @@ void ScreenNotifications::refresh_content()
             const auto message = "更新 v" + cloud.latest_version;
             auto *open = watch_ui::create_solid_pill(dynamic_box_, message.c_str(), theme.accent, theme.accent_fg, 210, 48);
             lv_obj_add_event_cb(open, [](lv_event_t *event) {
+                if (!Display::get_instance().is_click_allowed()) return;
                 Display::get_instance().reveal_from(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), [] {
                     Display::get_instance().open_binding_or_update(false);
                 });
             }, LV_EVENT_SHORT_CLICKED, nullptr);
             auto *ignore = watch_ui::create_solid_pill(dynamic_box_, "忽略此版本", theme.surface_hi, theme.text, 210, 48);
             lv_obj_add_event_cb(ignore, [](lv_event_t *event) {
+                if (!Display::get_instance().is_click_allowed()) return;
                 watch_cloud::CloudClient::get_instance().ignore_ota_notice();
-                static_cast<ScreenNotifications *>(lv_event_get_user_data(event))->refresh_content();
+                static_cast<ScreenNotifications *>(lv_event_get_user_data(event))->schedule_rows_refresh();
             }, LV_EVENT_SHORT_CLICKED, this);
         }
         /* 1. Pushed Cloud Alerts FIRST — newest alert renders as a flagship spotlight card! */
@@ -1537,8 +1567,7 @@ void ScreenNotifications::refresh_content()
                     if (!self || !b) return;
                     const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(b)));
                     watch_alarm::AlarmManager::get_instance().dismiss_notification(id);
-                    self->last_dynamic_hash_ = 0;
-                    self->refresh_content();
+                    self->schedule_rows_refresh();
                 }, LV_EVENT_CLICKED, this);
 
                 lv_obj_t *home_btn = watch_ui::create_solid_pill(act, "返回", t.surface, t.text, 80, 34);
@@ -1596,8 +1625,7 @@ void ScreenNotifications::refresh_content()
                     if (!self || !b) return;
                     const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(b)));
                     watch_alarm::AlarmManager::get_instance().dismiss_notification(id);
-                    self->last_dynamic_hash_ = 0;
-                    self->refresh_content();
+                    self->schedule_rows_refresh();
                 }, LV_EVENT_CLICKED, this);
                 lv_obj_t *xl = lv_label_create(xbtn);
                 lv_obj_set_style_text_font(xl, &font_icons, 0);
@@ -1719,10 +1747,7 @@ void ScreenNotifications::refresh_content()
                 if (!Display::get_instance().is_click_allowed()) return;
                 auto *self = static_cast<ScreenNotifications *>(lv_event_get_user_data(e));
                 watch_alarm::AlarmManager::get_instance().clear_notifications();
-                if (self) {
-                    self->last_dynamic_hash_ = 0;
-                    self->refresh_content();
-                }
+                if (self) self->schedule_rows_refresh();
             }, LV_EVENT_CLICKED, this);
         }
     }

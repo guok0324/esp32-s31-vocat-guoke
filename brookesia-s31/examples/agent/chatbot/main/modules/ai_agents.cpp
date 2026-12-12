@@ -75,6 +75,8 @@ static std::atomic<bool> s_conversation_enabled{true};
 static std::atomic<bool> s_agent_activated_once{false};
 static std::atomic<bool> s_hold_emoji_after_navigation{false};
 static std::atomic<bool> s_pending_agent_restart{false};
+// Binding/activation is not a live session. Sleep is only legal after Start.
+static std::atomic<bool> s_agent_started{false};
 static std::atomic<bool> s_agent_awake{false};
 static std::atomic<bool> s_agent_speaking{false};
 static std::atomic<bool> s_has_agent_speech_text{false};
@@ -89,9 +91,19 @@ void ai_agents_set_conversation_enabled(bool enabled)
     s_conversation_enabled.store(enabled);
 }
 
-bool ai_agents_consume_pending_restart()
+bool ai_agents_should_resume()
 {
-    return s_pending_agent_restart.exchange(false);
+    return s_pending_agent_restart.load() && !s_agent_started.load() &&
+           s_conversation_enabled.load() &&
+           !esp_brookesia::hal::AudioDevice::get_instance().is_voice_capture_active();
+}
+
+void ai_agents_sleep_after_navigation()
+{
+    if (s_agent_started.load() && !s_conversation_enabled.load()) {
+        AgentHelper::call_function_async(AgentHelper::FunctionId::TriggerGeneralAction,
+            BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Sleep));
+    }
 }
 
 namespace {
@@ -527,12 +539,14 @@ void AI_Agents::process_agent_general_unexpected_events()
 
             BROOKESIA_LOGW("Try to restart agent in %1% seconds...", agent_restart_delay_s_);
 
-            auto task_func = []() {
+            auto task_func = [this]() {
                 BROOKESIA_LOG_TRACE_GUARD();
-                if (!s_conversation_enabled.load() ||
-                    esp_brookesia::hal::AudioDevice::get_instance().is_voice_capture_active()) {
+                if (!is_wifi_connected() || s_agent_started.load()) return;
+                // Retain the request across a failed Wi-Fi query or a fast
+                // return to another page. Only Started acknowledges recovery.
+                s_pending_agent_restart.store(true);
+                if (!ai_agents_should_resume()) {
                     BROOKESIA_LOGW("Conversation disabled or mic capture active, deferring agent restart");
-                    s_pending_agent_restart.store(true);
                     return;
                 }
                 BROOKESIA_LOGW("Restarting agent...");
@@ -543,12 +557,6 @@ void AI_Agents::process_agent_general_unexpected_events()
                 if (!result) {
                     BROOKESIA_LOGW("Failed to restart agent: %1%", result.error());
                     return;
-                }
-                if (!s_conversation_enabled.load()) {
-                    AgentHelper::call_function_async(
-                        AgentHelper::FunctionId::TriggerGeneralAction,
-                        BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Sleep)
-                    );
                 }
             };
             auto result = task_scheduler_->post_delayed(std::move(task_func), agent_restart_delay_s_ * 1000);
@@ -576,7 +584,7 @@ void AI_Agents::process_agent_general_suspend_status_changed()
 
         BROOKESIA_LOGD("Params: event_name(%1%), is_suspended(%2%)", event_name, is_suspended);
 
-        if (is_suspended) {
+        if (is_suspended && s_agent_started.load()) {
             // Trigger sleep action
             AgentHelper::call_function_async(
                 AgentHelper::FunctionId::TriggerGeneralAction,
@@ -798,9 +806,11 @@ void finish_voice_search_internal(uint32_t expected_session, const std::string &
     if (interrupt_tts) {
         (void)AgentHelper::call_function_async(AgentHelper::FunctionId::InterruptSpeaking);
     }
-    (void)AgentHelper::call_function_async(
-        AgentHelper::FunctionId::TriggerGeneralAction,
-        BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Sleep));
+    if (s_agent_started.load()) {
+        (void)AgentHelper::call_function_async(
+            AgentHelper::FunctionId::TriggerGeneralAction,
+            BROOKESIA_DESCRIBE_TO_STR(AgentHelper::GeneralAction::Sleep));
+    }
 
     if (!query.empty()) {
         if (on_query) {
@@ -1216,7 +1226,7 @@ bool start_voice_capture_internal(
         if (on_status) on_status("请先绑定小智后使用", true);
         return false;
     }
-    if (!AI_Agents::get_instance().is_ready_for_voice_search()) {
+    if (!s_agent_started.load() || !AI_Agents::get_instance().is_ready_for_voice_search()) {
         if (on_status) on_status("小智未就绪，请稍候重试", true);
         return false;
     }
@@ -1699,6 +1709,8 @@ void AI_Agents::process_emote_when_general_action_triggered()
             );
             break;
         case AgentHelper::GeneralAction::Stop:
+            s_agent_started.store(false);
+            s_pending_agent_restart.store(false);
             is_stopped_ = true;
             is_listening_ = false;
             is_speaking_ = false;
@@ -1766,6 +1778,10 @@ void AI_Agents::process_emote_when_general_event_happened()
             break;
         }
         case AgentHelper::GeneralEvent::Started: {
+            s_agent_started.store(true);
+            const bool recovered = s_pending_agent_restart.exchange(false);
+            ESP_LOGI("VoCatVoice", "Agent ready, recovered=%d emote=%d",
+                     (int)recovered, (int)s_conversation_enabled.load());
             s_agent_activated_once.store(true, std::memory_order_release);
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji,
                 Display::get_instance().booting() ? "idle" : "neutral");
@@ -1773,6 +1789,7 @@ void AI_Agents::process_emote_when_general_event_happened()
                 EmoteHelper::FunctionId::SetEventMessage,
                 BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::System), "小智已就绪"
             );
+            ai_agents_sleep_after_navigation();
             break;
         }
         case AgentHelper::GeneralEvent::Awake: {
@@ -1835,6 +1852,7 @@ void AI_Agents::process_emote_when_general_event_happened()
             break;
         }
         case AgentHelper::GeneralEvent::Stopped: {
+            s_agent_started.store(false);
             is_stopped_ = true;
             is_listening_ = false;
             is_speaking_ = false;

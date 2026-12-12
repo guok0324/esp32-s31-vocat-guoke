@@ -76,7 +76,6 @@ struct MjpgStream {
     FILE *file = nullptr;
     storage::SdAccess sd{false};
     uint8_t *jpeg = nullptr;
-    std::array<uint16_t *, 2> frames{};
     std::array<uint8_t, 8192> block{};
     size_t read_pos = 0;
     size_t read_size = 0;
@@ -85,9 +84,6 @@ struct MjpgStream {
     uint32_t frame_index = 0;
     uint32_t estimated_frames = 0;
     bool have_frame = false;
-    unsigned display_index = 1;
-    std::atomic<bool> pending{false};
-    std::atomic<bool> canceled{false};
 
 private:
     int read_byte();

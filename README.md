@@ -4,6 +4,8 @@
 
 **基于 ESP32-S31 的 1.85 寸 360×360 圆屏 AI 桌面萌宠伙伴开源固件与云端协同平台**
 
+[4.3.3 Stable 更新说明](docs/RELEASE_4.3.3.md) · 旧分区设备请先安装 4.3.1 扩容版。
+
 [![Chip](https://img.shields.io/badge/Chip-ESP32--S31-E7352C?style=flat-square&logo=espressif&logoColor=white)](https://www.espressif.com/)
 [![Firmware](https://img.shields.io/badge/VoCat-固件中心-0071E3?style=flat-square)](https://vocat.yqreal.top/console?tab=firmware)
 [![Display](https://img.shields.io/badge/Display-360%C3%97360%20Round%20Touch-21C65A?style=flat-square)](#-硬件规格与分区布局)
@@ -154,11 +156,13 @@ USB 工具会校验完整文件，目标存在时保留原文件。局域网控�
 进入手表「设置 → LAN」，在同一局域网的浏览器打开屏幕显示的地址，并输入六位一次性配对码。局域网入口使用 HTTP，请在可信网络内使用。上传遇到同名文件时，请先为新文件改名。
 
 ### 📹 云端远程实时视频监控（仅设备主人可用）
+- 先在喵伴本机设置中确认允许远程监控。监控开始时设备会提醒，通知中心可以查看监控状态、暂停监控或进入设置关闭权限。
 - 在云端控制台选中你已绑定的手表，切换到「**实时监控**」标签页，选择流畅度（省流 5 FPS / 均衡 10 FPS / 流畅 15 FPS / 极速 18 FPS），支持 **`1× / 1.5× / 2×`** 画面缩放、全屏放大看护与一键抓拍保存。
 - 远程查看支持现场声音与全双工对讲。查看时可听到手表周围的声音，点「开启对讲」授权电脑麦克风即可讲话。右滑查看页可回到原应用，下滑可从通知中心结束查看。独立电话需要在手表上接听。
 - **隐私与安全保证**：服务端严格校验设备归属，**仅当前绑定的设备主人本人**可拉取画面（其他账号与站点管理员均无权查看或修改他人设备设置）；切换标签页或关闭浏览器后，手表会自动释放摄像头，防止发热与耗电。
 
 ### 📲 手机级无线 OTA 升级（两段式防变砖）
+- 旧分区的设备先安装 **4.3.1 扩容版**。扩容期间请用 USB 数据线连接电脑，等设备重启并联网后再检查更新。请勿将 4.3.3 的主程序直接写入旧分区。
 - 在手表端进入 **设置 → 系统更新**（或在 **关于本机** 点击「前往系统更新」），即可查看最新版本号、安装包大小（MB）及更新内容。
 - 点击「**下载并更新**」后，可直接退出该页面继续使用手表，下载会在后台静默进行；校验 SHA-256 完成后，屏幕顶层会自动弹出「**系统更新就绪**」提示框，点击「**立即重启**」即自动进入熄屏 Recovery Loader 完成刷写并清理 `/sdcard/.ota` 安装源文件。
 
@@ -183,7 +187,7 @@ USB 工具会校验完整文件，目标存在时保留原文件。局域网控�
    - `full.bin` 打包了引导程序（bootloader）、16 MB 两段式 OTA 分区表、WakeNet9 离线唤醒词模型、Recovery OTA 升级器、内置提示音、360×360 动态表情资产与主程序。
    - **切勿**对空白主板只刷 `app.bin`（`0x70000`），否则缺少分区表与表情资产无法正常启动。
 2. **无线 OTA 必须插入 MicroSD 卡**：
-   - 因为 16 MB Flash 采用 `ota_0 (11 MB) + factory Recovery (1.25 MB)` 架构以最大化主程序空间，OTA 下载包暂存于 MicroSD 卡 `/sdcard/.ota/update.bin`。未插卡时手表与云端都会拦截提示，请插卡重试或登录控制台通过 USB 刷写 `app.bin`。
+   - 扩容后的 16 MB Flash 使用 11.75 MiB 主程序区和 512 KiB 恢复区。OTA 包暂存于 MicroSD 卡的 `/sdcard/.ota/update.bin`。无卡时，已扩容设备可通过 USB 更新 `app.bin`。
 3. **升级期间请保持供电**：
    - Recovery 刷写期间屏幕保持熄灭。若意外断电，保持 SD 卡插入并重新上电，Recovery 会重新校验暂存包。如果 SD 卡或 Flash 持续报错，排除故障后再重启。
 4. **天气显示“未配置 Key”或无法在线搜歌**：
@@ -207,15 +211,15 @@ USB 工具会校验完整文件，目标存在时保留原文件。局域网控�
 | **摄像头** | SC101IOT DVP 摄像头（XCLK 52 / PCLK 51 / VSYNC 8 / DE 53 / D0–D7 57,49,50,48,56,55,54,47 / PWR 10） |
 | **外部存储** | MicroSD 卡槽（SDMMC 1-bit，最高 40 MHz：CLK 24 / CMD 25 / DAT0 20，挂载 `/sdcard`） |
 
-### 16 MB Flash 分区表（`partitions_16m.csv`）
+### 16 MB Flash 分区表（`partitions_16m_expanded.csv`）
 | 分区名 | 类型 | 偏移 | 大小 | 用途说明 |
 | :--- | :--- | :--- | ---: | :--- |
 | `nvs` | `data/nvs` | `0x9000` | `24 KB` | **独立配置分区**：保存 Wi-Fi、API Key、主题、城市与闹钟，**OTA/单独刷 app 永不丢失** |
 | `phy_init` | `data/phy` | `0xf000` | `4 KB` | RF 校准参数 |
 | `otadata` | `data/ota` | `0x10000` | `8 KB` | OTA 启动槽位切换数据 |
 | `model` | `data/littlefs` | `0x12000` | `376 KB` | WakeNet9 离线语音唤醒模型 |
-| `ota_0` | `app/ota_0` | `0x70000` | `11 MB` | 主程序固件区（Watch OS） |
-| `factory` | `app/factory` | `0xB70000` | `1.25 MB` | 极简 Recovery OTA 升级器（287 KB，熄屏静默恢复防变砖） |
+| `ota_0` | `app/ota_0` | `0x70000` | `11.75 MiB` | 主程序固件区（Watch OS） |
+| `factory` | `app/factory` | `0xC30000` | `512 KiB` | Recovery OTA 升级器 |
 | `littlefs_data` | `data/littlefs` | `0xCB0000` | `500 KB` | 内置提示音资源 |
 | `anim_icon` | `data/littlefs` | `0xD2D000` | `2880 KB` | 自动打包的 360×360 动态表情资产 |
 
@@ -273,13 +277,13 @@ cd esp32-s31-vocat-guoke
     done
     (cd "$project" && idf.py --preview build)
     (cd brookesia-s31/examples/agent/ota_loader && idf.py --preview build)
-    python tools/build_release_bins.py 4.0.5
+    python tools/build_release_bins.py
 )
 
 # 首次刷机使用全量包，换成实际的串口号。
-esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash --compress 0x0 release/vocat-s31-v4.0.5-full.bin
-# 仅更新主程序：
-# esptool --chip esp32s31 -p COM20 -b 460800 --no-stub write-flash 0x70000 release/vocat-s31-v4.0.5-app.bin
+esptool --chip esp32s31 -p COM20 -b 460800 write-flash 0x0 release/vocat-s31-v4.3.3-full.bin
+# 已扩容设备仅更新主程序时使用下面这条命令，跳过上面的全量刷写。
+# esptool --chip esp32s31 -p COM20 -b 460800 write-flash 0x70000 release/vocat-s31-v4.3.3-app.bin
 ```
 
 ---

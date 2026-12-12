@@ -53,6 +53,7 @@
 #include "modules/audio/wake_word_model.hpp"
 #include "modules/camera_capture.hpp"
 #include "modules/cloud/monitor_history.hpp"
+#include "modules/cloud/ota_transfer.hpp"
 #include "modules/cloud/intercom.hpp"
 
 void ai_agents_set_conversation_enabled(bool enabled);
@@ -91,6 +92,8 @@ CloudSnapshot s_snap;
 std::string s_ota_url;
 std::string s_ota_sha256;
 size_t s_ota_size = 0;
+uint32_t s_verified_sd_generation = 0; // guarded by s_mu, only valid when ready to install
+std::string s_verified_ota_flag;
 struct OtaJobArgs {
     std::string version;
     std::string url;
@@ -115,6 +118,10 @@ int64_t s_requested_ww_expires_us = 0;
 std::atomic<bool> s_ww_busy{false};
 
 std::deque<std::string> s_tx_queue;
+// A binding reply belongs to this connection only. Never enqueue it for
+// delivery after reconnect or send unrelated queued traffic during pairing.
+std::string s_bind_pending_id;
+std::string s_bind_reply;
 std::atomic<bool> s_running{false};
 std::atomic<bool> s_force_reconnect{false};
 std::atomic<bool> s_probe_requested{false};
@@ -404,7 +411,7 @@ std::string sanitize_watch_text(std::string s)
 void cleanup_stale_ota_files()
 {
     std::lock_guard lock(s_ota_worker_mu);
-    if (s_ota_busy.load() || s_ota_installing.load()) return;
+    if (s_ota_busy.load() || s_ota_installing.load() || s_ww_busy.load()) return;
     storage::SdAccess sd;
     if (!sd) return;
     FILE *applied = fopen(kOtaAppliedPath, "rb");
@@ -441,7 +448,7 @@ void cleanup_stale_ota_files()
     }
     struct stat st{};
     /* Only remove leftover update.bin when no valid pending.flag exists */
-    if (stat(kOtaFlagPath, &st) != 0) {
+    if (stat(kOtaFlagPath, &st) != 0 && errno == ENOENT) {
         if (stat(kOtaBinPath, &st) == 0) {
             ESP_LOGI(TAG, "Removing stale OTA package %s", kOtaBinPath);
             remove(kOtaBinPath);
@@ -972,13 +979,19 @@ void send_bind_reply(const std::string &req_id, bool approved)
     cJSON_AddStringToObject(msg, "type", "bind_reply");
     cJSON_AddStringToObject(msg, "req_id", req_id.c_str());
     cJSON_AddBoolToObject(msg, "approved", approved);
-    enqueue_tx(json_to_string_free(msg));
+    auto reply = json_to_string_free(msg);
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (req_id == s_bind_pending_id) s_bind_reply = std::move(reply);
 }
 
 void show_bind_confirm_overlay(const std::string &req_id, const std::string &username,
-                               const std::string &code, int expires_in)
+                               const std::string &code, int expires_in, bool reclaim)
 {
-    Display::get_instance().send_display_task([req_id, username, code, expires_in]() {
+    Display::get_instance().send_display_task([req_id, username, code, expires_in, reclaim]() {
+        {
+            std::lock_guard<std::mutex> lock(s_mu);
+            if (s_bind_pending_id != req_id) return;
+        }
         hide_guide_overlay_on_ui();
         hide_bind_overlay_on_ui();
 
@@ -1014,7 +1027,7 @@ void show_bind_confirm_overlay(const std::string &req_id, const std::string &use
         lv_obj_t *pt = lv_label_create(pill);
         lv_obj_set_style_text_font(pt, &font_ui_14, 0);
         lv_obj_set_style_text_color(pt, lv_color_hex(t.accent), 0);
-        lv_label_set_text(pt, "云端绑定请求");
+        lv_label_set_text(pt, reclaim ? "重新认领设备" : "云端绑定请求");
         lv_obj_center(pt);
 
         /* Requesting username */
@@ -1082,16 +1095,11 @@ void show_bind_confirm_overlay(const std::string &req_id, const std::string &use
                 if (!rid.empty()) {
                     send_bind_reply(rid, ok);
                 }
-                if (ok) {
-                    watch_config::update_and_save([](watch_config::Config &c) {
-                        c.cloud_guide_seen = true;
-                    });
-                }
             }, LV_EVENT_CLICKED, approve ? reinterpret_cast<void *>(1) : nullptr);
         };
 
         make_btn(58, "拒绝", t.surface, t.text, false);
-        make_btn(188, "确认绑定", t.accent, t.accent_fg, true);
+        make_btn(188, reclaim ? "确认认领" : "确认绑定", t.accent, t.accent_fg, true);
 
         s_bind_timer = lv_timer_create([](lv_timer_t *) {
             if (!s_bind_overlay) return;
@@ -1436,6 +1444,10 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
     }
 
     if (cmd == "ota_start") {
+        if (s_ota_installing.load() || s_ota_busy.load() || s_ww_busy.load()) {
+            send_rpc_reply(req_id, false, nullptr, "系统更新正在处理，请稍后重试", "ota_busy");
+            return;
+        }
         if (!ensure_sd_ready_for_ota()) {
             const std::string message = "请插入 SD 卡，或使用网页 USB 刷机";
             report_ota_progress("error", 0, message, OtaStage::Error);
@@ -1449,8 +1461,9 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "version"); cJSON_IsString(j) && j->valuestring) ver = j->valuestring;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "url"); cJSON_IsString(j) && j->valuestring) url = j->valuestring;
         if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "sha256"); cJSON_IsString(j) && j->valuestring) sha = j->valuestring;
-        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "size"); cJSON_IsNumber(j) && j->valuedouble > 0) sz = static_cast<size_t>(j->valuedouble);
-        if (ver.empty() || !url.starts_with("https://") || sha.size() != 64 || !sz) {
+        if (cJSON *j = cJSON_GetObjectItemCaseSensitive(params, "size"); cJSON_IsNumber(j) && j->valueint > 0 &&
+            j->valueint == j->valuedouble) sz = static_cast<size_t>(j->valueint);
+        if (!url.starts_with("https://") || !watch_ota::valid_release(ver, sha, sz)) {
             send_rpc_reply(req_id, false, nullptr, "升级包信息无效", "ota_failed");
             return;
         }
@@ -1459,14 +1472,22 @@ void handle_rpc_command(const std::string &req_id, const std::string &cmd, cJSON
             return;
         }
         bool already_requested = false;
+        bool ready = false;
         {
             std::lock_guard<std::mutex> lock(s_mu);
-            already_requested = esp_timer_get_time() < s_requested_ota_expires_us &&
-                                s_requested_ota.version == ver && s_requested_ota.sha256 == sha;
-            s_requested_ota = {ver, url, sha, sz, false};
-            const cJSON *ttl = cJSON_GetObjectItemCaseSensitive(params, "download_ttl");
-            const int seconds = cJSON_IsNumber(ttl) ? std::clamp(ttl->valueint, 1, 3600) : 3600;
-            s_requested_ota_expires_us = esp_timer_get_time() + seconds * 1000000LL;
+            ready = s_snap.ota_ready_to_install;
+            if (!ready) {
+                already_requested = esp_timer_get_time() < s_requested_ota_expires_us &&
+                                    s_requested_ota.version == ver && s_requested_ota.sha256 == sha;
+                s_requested_ota = {ver, url, sha, sz, false};
+                const cJSON *ttl = cJSON_GetObjectItemCaseSensitive(params, "download_ttl");
+                const int seconds = cJSON_IsNumber(ttl) ? std::clamp(ttl->valueint, 1, 3600) : 3600;
+                s_requested_ota_expires_us = esp_timer_get_time() + seconds * 1000000LL;
+            }
+        }
+        if (ready) {
+            send_rpc_reply(req_id, false, nullptr, "已有升级包等待安装", "ota_busy");
+            return;
         }
         cJSON *ack = cJSON_CreateObject();
         cJSON_AddStringToObject(ack, "state", "awaiting_confirmation");
@@ -2106,14 +2127,8 @@ void report_ota_progress(const char *stage, int pct, const std::string &msg, Ota
         s_snap.ota_progress = pct;
         s_snap.ota_status = msg;
     }
-    auto &am = watch_alarm::AlarmManager::get_instance();
-    if (st_enum == OtaStage::Downloading || st_enum == OtaStage::Verifying || st_enum == OtaStage::Installing) {
-        am.update_activity("ota_dl", "系统固件升级", msg, pct, 0);
-    } else {
-        am.finish_activity("ota_dl");
-        if (st_enum == OtaStage::Error) {
-            am.push_notification("系统更新失败", msg, "系统更新");
-        }
+    if (st_enum == OtaStage::Error) {
+        watch_alarm::AlarmManager::get_instance().push_notification("系统更新失败", msg, "系统更新");
     }
     emit_ota_progress(stage, pct, msg);
 }
@@ -2187,7 +2202,8 @@ bool query_ota()
         cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root.get(), "has_update"));
     s_ota_url = app_url ? app_url : "";
     s_ota_sha256 = app_sha ? app_sha : "";
-    s_ota_size = cJSON_IsNumber(size) && size->valuedouble > 0 ? static_cast<size_t>(size->valuedouble) : 0;
+    s_ota_size = cJSON_IsNumber(size) && size->valueint > 0 && size->valueint == size->valuedouble ?
+                 static_cast<size_t>(size->valueint) : 0;
     s_snap.ota_total_bytes = s_ota_size;
     s_next_ota_check_us.store(esp_timer_get_time() + 6 * 60 * 60 * 1000000LL);
     if (s_snap.ota_has_update) {
@@ -2205,7 +2221,7 @@ bool query_ota()
 bool reserve_ota_operation(std::atomic<bool> &operation)
 {
     std::lock_guard lock(s_ota_worker_mu);
-    if (s_ota_busy.load() || s_ota_installing.load()) return false;
+    if (s_ota_busy.load() || s_ota_installing.load() || s_ww_busy.load()) return false;
     operation.store(true);
     return true;
 }
@@ -2273,7 +2289,7 @@ struct OtaRangeHeader {
 
 esp_err_t check_ota_range_header(esp_http_client_event_t *event)
 {
-    if (event->event_id == HTTP_EVENT_ON_HEADER &&
+    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
         strcasecmp(event->header_key, "Content-Range") == 0) {
         auto &range = *static_cast<OtaRangeHeader *>(event->user_data);
         range.matches = strcmp(event->header_value, range.expected) == 0;
@@ -2306,6 +2322,10 @@ void download_ota(void *arg)
 
     constexpr size_t kChunk = 4096;
     constexpr int kAttempts = 4;
+    const auto download_generation = storage::sd_generation();
+    const auto same_card = [download_generation] {
+        return storage::sd_ready() && storage::sd_generation() == download_generation;
+    };
     OtaRangeHeader range;
     esp_http_client_config_t hc{};
     hc.url = url.c_str();
@@ -2316,13 +2336,19 @@ void download_ota(void *arg)
     hc.event_handler = check_ota_range_header;
     hc.user_data = &range;
 
-    remove(kOtaAppliedPath);
-    remove(kOtaFlagPath);
-    FILE *fp = fopen(kOtaBinPath, "wb");
-    auto *buf = static_cast<uint8_t *>(heap_caps_malloc_prefer(
-        kChunk, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+    // Never truncate a package while an old recovery marker may still be live.
+    if ((remove(kOtaAppliedPath) != 0 && errno != ENOENT) ||
+        (remove(kOtaFlagPath) != 0 && errno != ENOENT)) {
+        report_ota_progress("error", 0, "无法清理旧升级标记，请检查 SD 卡", OtaStage::Error);
+        s_ota_busy.store(false);
+        return;
+    }
+    const int fd = open(kOtaBinPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    // Feed whole, cache-aligned SDMMC blocks directly instead of bouncing
+    // through the small libc stream buffer on every network read.
+    auto *buf = storage::allocate_sd_io_buffer(kChunk);
     psa_hash_operation_t sha_op = PSA_HASH_OPERATION_INIT;
-    const char *failure = !fp ? "无法在 SD 卡创建固件文件" :
+    const char *failure = fd < 0 ? "无法在 SD 卡创建固件文件" :
         (!buf || psa_crypto_init() != PSA_SUCCESS || psa_hash_setup(&sha_op, PSA_ALG_SHA_256) != PSA_SUCCESS)
             ? "初始化下载或校验失败" : nullptr;
 
@@ -2330,7 +2356,26 @@ void download_ota(void *arg)
     int last_pct = 0;
     int last_log_pct = 0;
     bool request_full = false;
-    for (int attempt = 0; attempt < kAttempts && !failure && total_written < expected_sz; ++attempt) {
+    watch_ota::AudioPriority audio_priority{};
+    bool yielded = false;
+    for (int attempt = 0; attempt < kAttempts && !failure && total_written < expected_sz;) {
+        // Give a newly started/rebuffering stream a short head start before
+        // the TLS handshake. Never sleep on an open OTA receive window.
+        bool network_music = false;
+        const int wait_limit = yielded ? 40 : 16;
+        for (int poll = 0; poll <= wait_limit; ++poll) {
+            const auto music = media::MusicSession::get_instance().snapshot(false);
+            network_music = music.can_pause && (music.play_url.starts_with("https://") ||
+                                                music.play_url.starts_with("http://"));
+            const bool recovering = yielded && (poll < 8 || music.buffer_bytes < 64 * 1024);
+            if (!network_music || (!music.buffering && !recovering) || poll == wait_limit || !same_card()) break;
+            vTaskDelay(pdMS_TO_TICKS(250));
+        }
+        yielded = false;
+        if (!same_card()) {
+            failure = "SD 卡已更换或断开，请重新下载";
+            break;
+        }
         const size_t offset = request_full ? 0 : total_written;
         range.matches = false;
         auto client = esp_http_client_init(&hc);
@@ -2339,6 +2384,14 @@ void download_ota(void *arg)
             break;
         }
         esp_err_t err = ESP_OK;
+        // Only negotiate the faster profile on the first, otherwise idle
+        // transfer. Legacy servers ignore it. Reconnects always use 48 KiB/s.
+        const bool music_busy = network_music || ai_agents_is_any_music_playing() ||
+            media::MusicDownloader::get_instance().status().state == media::DownloadState::Downloading;
+        const bool try_faster = !offset && !audio_priority.yields &&
+            watch_ota::request_ramp(attempt, watch_ota::has_expanded_layout(),
+                                                      music_busy, s_cam_streaming.load());
+        if (try_faster) err = esp_http_client_set_header(client, "X-VoCat-OTA-Profile", "ramp-64-v1");
         if (offset) {
             char header[32];
             snprintf(header, sizeof(header), "bytes=%u-", static_cast<unsigned>(offset));
@@ -2353,12 +2406,14 @@ void download_ota(void *arg)
         if (err == ESP_OK) {
             const int64_t length = esp_http_client_fetch_headers(client);
             status = esp_http_client_get_status_code(client);
-            const bool full = status == 200 && (length <= 0 || length == static_cast<int64_t>(expected_sz));
-            const bool partial = offset && status == 206 && range.matches &&
-                length == static_cast<int64_t>(expected_sz - offset);
+            const auto response = watch_ota::response(status, length, esp_http_client_is_chunked_response(client),
+                                                      range.matches, offset, expected_sz);
+            const bool full = response == watch_ota::Response::Replace;
+            const bool partial = response == watch_ota::Response::Append;
+            if (offset && !partial) audio_priority.range_supported = false;
             if (full && total_written) {
                 psa_hash_abort(&sha_op);
-                if (fseek(fp, 0, SEEK_SET) != 0 || psa_hash_setup(&sha_op, PSA_ALG_SHA_256) != PSA_SUCCESS) {
+                if (lseek(fd, 0, SEEK_SET) != 0 || psa_hash_setup(&sha_op, PSA_ALG_SHA_256) != PSA_SUCCESS) {
                     failure = "无法重新写入固件文件";
                 }
                 total_written = 0;
@@ -2371,20 +2426,62 @@ void download_ota(void *arg)
                 report_ota_progress("downloading", 0, "服务器需要从头下载…", OtaStage::Downloading);
             }
             request_full = !full && (request_full || (offset && (status == 206 || status == 416) && !partial));
+            // A trickle of data can keep a per-read timeout alive indefinitely.
+            // Detect it independently of SD write time and reconnect by Range.
+            constexpr int kReadTimeoutMs = 8000;
+            esp_http_client_set_timeout_ms(client, kReadTimeoutMs);
+            int64_t read_us = 0;
+            int64_t write_us = 0;
+            size_t window_bytes = 0;
+            unsigned stalled_windows = 0;
+            int64_t next_audio_check = 0;
             while ((full || partial) && !failure && total_written < expected_sz) {
                 const size_t want = std::min(kChunk, expected_sz - total_written);
+                const int64_t started = esp_timer_get_time();
                 received = esp_http_client_read(client, reinterpret_cast<char *>(buf), static_cast<int>(want));
+                const int64_t read_done = esp_timer_get_time();
+                read_us += read_done - started;
                 if (received <= 0) break;
                 const size_t count = static_cast<size_t>(received);
-                if (fwrite(buf, 1, count, fp) != count) {
+                if (!same_card() || write(fd, buf, count) != received) {
                     failure = "写入 SD 卡失败";
                     break;
                 }
+                write_us += esp_timer_get_time() - read_done;
                 if (psa_hash_update(&sha_op, buf, count) != PSA_SUCCESS) {
                     failure = "计算固件校验值失败";
                     break;
                 }
                 total_written += count;
+                window_bytes += count;
+                if (read_done >= next_audio_check) {
+                    next_audio_check = read_done + 500000;
+                    const auto music = media::MusicSession::get_instance().snapshot(false);
+                    const bool streaming = music.can_pause && music.buffer_capacity &&
+                        (music.play_url.starts_with("https://") || music.play_url.starts_with("http://")) &&
+                        (!music.duration_ms || music.elapsed_ms + 8000ULL < music.duration_ms);
+                    if (audio_priority.sample(music.session_epoch, streaming, music.buffer_bytes,
+                                              music.buffer_speed_kbps, expected_sz - total_written)) {
+                        ESP_LOGW(TAG, "OTA yielding at %u, audio buffer=%u speed=%u kbps",
+                                 static_cast<unsigned>(total_written), static_cast<unsigned>(music.buffer_bytes),
+                                 static_cast<unsigned>(music.buffer_speed_kbps));
+                        yielded = true;
+                        break;
+                    }
+                }
+                if (read_us >= kReadTimeoutMs * 1000LL) {
+                    const unsigned bps = static_cast<unsigned>(window_bytes * 1000000ULL / read_us);
+                    ESP_LOGI(TAG, "OTA read=%u B/s sd=%lu ms bytes=%u attempt=%d ramp=%d",
+                             bps, static_cast<unsigned long>(write_us / 1000), static_cast<unsigned>(total_written),
+                             attempt + 1, try_faster);
+                    // On a resumed connection tolerate short dips. Only renew
+                    // a sustained trickle, keeping the last attempt for slow Wi-Fi.
+                    stalled_windows = watch_ota::trickling(window_bytes, read_us) ? stalled_windows + 1 : 0;
+                    if (watch_ota::retry_slow_link(attempt, window_bytes, read_us,
+                                                   expected_sz - total_written, stalled_windows)) break;
+                    window_bytes = 0;
+                    read_us = write_us = 0;
+                }
                 const int pct = static_cast<int>(total_written * 100ULL / expected_sz);
                 if (pct >= last_log_pct + 10 || pct == 100) {
                     last_log_pct = pct;
@@ -2407,10 +2504,16 @@ void download_ota(void *arg)
         }
         esp_http_client_cleanup(client);
         if (!failure && total_written < expected_sz) {
+            if (yielded) {
+                report_ota_progress("downloading", last_pct, "优先缓冲音乐 · 稍后续传", OtaStage::Downloading);
+                continue;
+            }
             ESP_LOGW(TAG, "OTA attempt %d HTTP=%d err=%d read=%d written=%u/%u",
                      attempt + 1, status, static_cast<int>(err), received,
                      static_cast<unsigned>(total_written), static_cast<unsigned>(expected_sz));
-            if (status == 401 || status == 403 || status == 404 || status == 410) {
+            if (!same_card()) {
+                failure = "SD 卡已断开，请重新下载";
+            } else if (status == 401 || status == 403 || status == 404 || status == 410) {
                 std::lock_guard<std::mutex> lock(s_mu);
                 if (s_requested_ota.url == url && s_requested_ota.version == ver) {
                     s_requested_ota = {};
@@ -2422,12 +2525,12 @@ void download_ota(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(500 * (attempt + 1)));
             }
         }
+        ++attempt;
     }
     free(buf);
-    if (fp) {
-        const bool synced = !failure && total_written == expected_sz &&
-            fflush(fp) == 0 && fsync(fileno(fp)) == 0;
-        if (fclose(fp) != 0 || (!synced && total_written == expected_sz)) {
+    if (fd >= 0) {
+        const bool synced = !failure && total_written == expected_sz && fsync(fd) == 0;
+        if (close(fd) != 0 || (!synced && total_written == expected_sz)) {
             if (!failure) failure = "保存固件到 SD 卡失败";
         }
     }
@@ -2438,8 +2541,9 @@ void download_ota(void *arg)
         failure = "计算固件校验值失败";
     }
     psa_hash_abort(&sha_op);
+    if (!same_card()) failure = "SD 卡已更换或断开，请重新下载";
     if (failure || total_written != expected_sz) {
-        remove(kOtaBinPath);
+        if (same_card()) remove(kOtaBinPath);
         report_ota_progress("error", 0, failure ? failure : "多次重连后仍未下载完成 · 请重试", OtaStage::Error);
         s_ota_busy.store(false);
         return;
@@ -2455,22 +2559,23 @@ void download_ota(void *arg)
     std::transform(exp_lower.begin(), exp_lower.end(), exp_lower.begin(), [](unsigned char c) { return std::tolower(c); });
     if (actual_sha_hex != exp_lower) {
         ESP_LOGE(TAG, "OTA SHA256 mismatch! expected=%s actual=%s", exp_lower.c_str(), actual_sha_hex);
-        remove(kOtaBinPath);
+        if (same_card()) remove(kOtaBinPath);
         report_ota_progress("error", 0, "固件校验失败 · 已丢弃", OtaStage::Error);
         s_ota_busy.store(false);
         return;
     }
 
+    const std::string flag = "version=" + ver + "\nsha256=" + actual_sha_hex + "\nsize=" +
+                             std::to_string(total_written) + "\n";
     bool flag_ok = false;
-    FILE *ff = fopen(kOtaFlagPath, "wb");
+    FILE *ff = same_card() ? fopen(kOtaFlagPath, "wb") : nullptr;
     if (ff) {
-        flag_ok = fprintf(ff, "version=%s\nsha256=%s\nsize=%u\n", ver.c_str(), actual_sha_hex,
-                          static_cast<unsigned>(total_written)) > 0 &&
+        flag_ok = fwrite(flag.data(), 1, flag.size(), ff) == flag.size() &&
                   fflush(ff) == 0 && fsync(fileno(ff)) == 0;
         if (fclose(ff) != 0) flag_ok = false;
     }
-    if (!flag_ok) {
-        remove(kOtaFlagPath);
+    if (!flag_ok || !same_card()) {
+        if (same_card()) remove(kOtaFlagPath);
         report_ota_progress("error", 0, "写入 SD 升级标记失败", OtaStage::Error);
         s_ota_busy.store(false);
         return;
@@ -2487,6 +2592,8 @@ void download_ota(void *arg)
             s_snap.ota_downloaded_bytes = total_written;
             s_snap.ota_total_bytes = total_written;
             s_snap.ota_ready_to_install = true;
+            s_verified_sd_generation = download_generation;
+            s_verified_ota_flag = flag;
             if (s_requested_ota.url == url && s_requested_ota.version == ver) {
                 s_requested_ota = {};
                 s_requested_ota_expires_us = 0;
@@ -2550,18 +2657,20 @@ void download_and_flash_wake_word(void *arg)
         const int64_t content_len = esp_http_client_fetch_headers(client);
         const int status = esp_http_client_get_status_code(client);
         const size_t target_len = (content_len > 0) ? static_cast<size_t>(content_len) : job->size;
-        if (status == 200 && target_len == job->size) {
-            psa_crypto_init();
+        if (status == 200 && content_len >= 0 && target_len == job->size) {
             psa_hash_operation_t sha_op = PSA_HASH_OPERATION_INIT;
-            psa_hash_setup(&sha_op, PSA_ALG_SHA_256);
             int last_pct = 5;
-            bool io_err = false;
-            while (received < job->size) {
+            bool io_err = psa_crypto_init() != PSA_SUCCESS ||
+                          psa_hash_setup(&sha_op, PSA_ALG_SHA_256) != PSA_SUCCESS;
+            while (!io_err && received < job->size) {
                 const size_t want = std::min<size_t>(8192, job->size - received);
                 const int n = esp_http_client_read(client, reinterpret_cast<char *>(psram_buf + received), static_cast<int>(want));
                 if (n < 0) { io_err = true; break; }
                 if (n == 0) break;
-                psa_hash_update(&sha_op, psram_buf + received, static_cast<size_t>(n));
+                if (psa_hash_update(&sha_op, psram_buf + received, static_cast<size_t>(n)) != PSA_SUCCESS) {
+                    io_err = true;
+                    break;
+                }
                 received += static_cast<size_t>(n);
                 const int pct = std::min(75, 5 + static_cast<int>((received * 70ULL) / job->size));
                 if (pct >= last_pct + 10 || received == job->size) {
@@ -2575,7 +2684,8 @@ void download_and_flash_wake_word(void *arg)
             }
             uint8_t digest[32] = {};
             size_t dig_len = 0;
-            const auto hr = psa_hash_finish(&sha_op, digest, sizeof(digest), &dig_len);
+            const auto hr = io_err ? PSA_ERROR_BAD_STATE : psa_hash_finish(&sha_op, digest, sizeof(digest), &dig_len);
+            psa_hash_abort(&sha_op);
             if (!io_err && received == job->size && hr == PSA_SUCCESS && dig_len == sizeof(digest)) {
                 char hex[65] = {};
                 for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
@@ -2648,15 +2758,7 @@ void confirm_requested_wake_word()
         emit_wake_word_progress("error", 0, "更换请求已过期，请在网页重新下发");
         return;
     }
-    bool claimed = false;
-    {
-        std::lock_guard<std::mutex> lock(s_ota_worker_mu);
-        if (!watch_intercom::busy() && !s_ota_busy.load() && !s_ota_installing.load() && !s_ww_busy.load()) {
-            s_ww_busy.store(true);
-            claimed = true;
-        }
-    }
-    if (!claimed) {
+    if (watch_intercom::busy() || !reserve_ota_operation(s_ww_busy)) {
         hide_ww_overlay_on_ui();
         emit_wake_word_progress("error", 0, "手表正在通话或执行其他更新，请稍后再试", req.from_label, req.to_label);
         return;
@@ -2667,7 +2769,13 @@ void confirm_requested_wake_word()
         s_requested_ww_expires_us = 0;
     }
     show_wake_word_progress_ui(req.to_label, "准备下载唤醒词模型...", 2);
-    auto *heap_job = new WakeWordJobArgs(std::move(req));
+    auto *heap_job = new (std::nothrow) WakeWordJobArgs(std::move(req));
+    if (!heap_job) {
+        hide_ww_overlay_on_ui();
+        emit_wake_word_progress("error", 0, "内存不足，请稍后重试", req.from_label, req.to_label);
+        s_ww_busy.store(false);
+        return;
+    }
     if (!queue_ota_operation(download_and_flash_wake_word, heap_job)) {
         emit_wake_word_progress("error", 0, "更新队列忙碌，请稍后重试", heap_job->from_label, heap_job->to_label);
         delete heap_job;
@@ -2781,7 +2889,11 @@ void reset_cloud_cam_locked(monitor_history::State reason)
     ++s_cam_generation;
     s_cam_frame_sent_us.store(0);
     s_cam_pending_jpeg.clear();
-    if (s_remote_view.exchange(false)) monitor_history::finish(reason);
+    if (s_remote_view.exchange(false)) {
+        // Also covers a lost keepalive, a failed camera and a replacement viewer.
+        watch_intercom::cancel_monitor();
+        monitor_history::finish(reason);
+    }
 }
 
 void stop_cloud_cam_stream(monitor_history::State reason = monitor_history::State::Finished)
@@ -3039,13 +3151,24 @@ void handle_server_json(const std::string &raw)
 
     const auto *gen = cJSON_GetObjectItemCaseSensitive(msg, "binding_generation");
     const int32_t generation = cJSON_IsNumber(gen) ? gen->valueint : -1;
-    if (mtype == "welcome") {
+    if (mtype == "reclaim_code" && !s_session_welcomed.load()) {
+        const auto *code = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "code"));
+        if (code && std::strlen(code) == 8 && std::strspn(code, "0123456789") == 8) {
+            std::lock_guard<std::mutex> lock(s_mu);
+            s_snap.reclaim_code = code;
+            s_snap.bound = false;
+            s_snap.owner.clear();
+            s_snap.last_error.clear();
+            s_auth_rejected.store(false);
+        }
+    } else if (mtype == "welcome") {
         const bool bound = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, "bound"));
         const char *owner = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "owner"));
         const char *ch = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "ota_channel"));
         {
             std::lock_guard<std::mutex> lock(s_mu);
             s_snap.connected = true;
+            s_snap.reclaim_code.clear();
             s_snap.internet_offline = false;
             s_snap.bound = bound;
             s_snap.owner = owner ? owner : "";
@@ -3071,12 +3194,44 @@ void handle_server_json(const std::string &raw)
         const char *code = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "code"));
         cJSON *jexp = cJSON_GetObjectItemCaseSensitive(msg, "expires_in");
         const int exp = cJSON_IsNumber(jexp) ? jexp->valueint : 60;
-        if (rid && uname && code) {
-            show_bind_confirm_overlay(rid, uname, code, exp);
+        const bool reclaim = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, "reclaim"));
+        if (rid && *rid && uname && code) {
+            bool allowed;
+            {
+                std::lock_guard<std::mutex> lock(s_mu);
+                allowed = reclaim ? !s_snap.reclaim_code.empty() : s_session_welcomed.load();
+                if (allowed) {
+                    s_bind_pending_id = rid;
+                    s_bind_reply.clear();
+                }
+            }
+            if (allowed) show_bind_confirm_overlay(rid, uname, code, exp, reclaim);
         }
     } else if (mtype == "bind_cancel") {
-        Display::get_instance().send_display_task([]() { hide_bind_overlay_on_ui(); });
+        const char *rid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "req_id"));
+        std::string cancelled;
+        {
+            std::lock_guard<std::mutex> lock(s_mu);
+            if (!rid || s_bind_pending_id == rid) {
+                cancelled.swap(s_bind_pending_id);
+                s_bind_reply.clear();
+            }
+        }
+        if (!cancelled.empty()) Display::get_instance().send_display_task([cancelled]() {
+            if (s_bind_req_id == cancelled) hide_bind_overlay_on_ui();
+        });
     } else if (mtype == "bind_ack") {
+        const char *rid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "req_id"));
+        {
+            std::lock_guard<std::mutex> lock(s_mu);
+            if (s_bind_pending_id.empty() || (rid && s_bind_pending_id != rid)) {
+                cJSON_Delete(msg);
+                return;
+            }
+            s_bind_pending_id.clear();
+            s_bind_reply.clear();
+            s_snap.reclaim_code.clear();
+        }
         const char *st = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "status"));
         const char *owner = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(msg, "owner"));
         if (st && std::strcmp(st, "approved") == 0) {
@@ -3109,13 +3264,22 @@ void handle_server_json(const std::string &raw)
             };
             const auto snap = CloudClient::get_instance().snapshot();
             const bool monitor = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, "monitor"));
-            if (monitor && !CloudClient::get_instance().monitoring_allowed()) decline(token, "watch_monitor_disabled");
+            const bool video = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, "video"));
+            uint32_t monitor_epoch = 0;
+            if (monitor && !video) {
+                const auto *view = cJSON_GetObjectItemCaseSensitive(msg, "view_id");
+                const char *id = cJSON_GetStringValue(view);
+                std::lock_guard lock(s_cam_mu);
+                // Older servers omit view_id. Even then, bind this invitation to
+                // the current local view and never follow the next viewer.
+                if (!view || (id && s_view_id == id)) monitor_epoch = CloudClient::get_instance().viewing_epoch();
+            }
+            if (monitor && (!monitor_epoch || !CloudClient::get_instance().monitoring_allowed())) decline(token, "watch_monitor_disabled");
             else if (s_pending_unbind.load() >= 0) decline(token, "watch_busy");
             else if (s_ota_installing.load() ||
                      (s_ota_busy.load() && (snap.ota_stage == OtaStage::Downloading ||
                                             snap.ota_stage == OtaStage::Verifying))) decline(token, "watch_ota_active");
-            else watch_intercom::invite(token, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(msg, "video")),
-                monitor, decline, [](const std::string &key) {
+            else watch_intercom::invite(token, video, monitor_epoch, decline, [](const std::string &key) {
                     cJSON *event = cJSON_CreateObject();
                     if (!event) return;
                     cJSON_AddStringToObject(event, "type", "intercom_answering");
@@ -3165,7 +3329,6 @@ void handle_server_json(const std::string &raw)
             } else if (std::strcmp(act, "keepalive") == 0) {
                 s_cam_last_ka_us.store(esp_timer_get_time(), std::memory_order_release);
             } else if (std::strcmp(act, "stop") == 0) {
-                if (s_remote_view.load()) watch_intercom::cancel_monitor();
                 reset_cloud_cam_locked(monitor_history::State::Finished);
             }
         }
@@ -3316,6 +3479,12 @@ void run_cloud_connection()
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
+        const auto device_id = watch_config::permanent_device_id();
+        if (device_id.empty() || !watch_config::ensure_cloud_secret()) {
+            ESP_LOGE(TAG, "Device identity unavailable, skipping cloud login");
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
         ensure_backup_dns();
 
         esp_tls_cfg_t tls_cfg{};
@@ -3445,7 +3614,8 @@ void run_cloud_connection()
             const auto cfg = watch_config::get();
             cJSON *hello = cJSON_CreateObject();
             cJSON_AddStringToObject(hello, "type", "hello");
-            cJSON_AddStringToObject(hello, "device_id", watch_config::permanent_device_id().c_str());
+            cJSON_AddNumberToObject(hello, "reclaim_revision", 1);
+            cJSON_AddStringToObject(hello, "device_id", device_id.c_str());
             cJSON_AddStringToObject(hello, "secret", cfg.cloud_secret.c_str());
             cJSON_AddStringToObject(hello, "fw_version", watch_config::firmware_version().c_str());
             cJSON_AddStringToObject(hello, "ota_channel", cfg.ota_channel.c_str());
@@ -3479,9 +3649,13 @@ void run_cloud_connection()
                 std::string out;
                 {
                     std::lock_guard<std::mutex> lock(s_mu);
-                    if (s_tx_queue.empty()) break;
-                    out = std::move(s_tx_queue.front());
-                    s_tx_queue.pop_front();
+                    if (!s_bind_reply.empty()) {
+                        out.swap(s_bind_reply);
+                    } else {
+                        if (!s_session_welcomed.load() || s_tx_queue.empty()) break;
+                        out = std::move(s_tx_queue.front());
+                        s_tx_queue.pop_front();
+                    }
                 }
                 if (!ws_send_frame(tls, 0x01, reinterpret_cast<const uint8_t *>(out.data()), out.size())) {
                     goto disconnect;
@@ -3533,7 +3707,7 @@ void run_cloud_connection()
                 const char *p = "{\"type\":\"ping\"}";
                 if (!ws_send_frame(tls, 0x01, reinterpret_cast<const uint8_t *>(p), std::strlen(p))) goto disconnect;
             }
-            if (now - last_tel_us >= 45000000LL) {
+            if (s_session_welcomed.load() && now - last_tel_us >= 45000000LL) {
                 last_tel_us = now;
                 cJSON *ev = cJSON_CreateObject();
                 cJSON_AddStringToObject(ev, "type", "telemetry");
@@ -3575,8 +3749,17 @@ disconnect:
         watch_intercom::cancel();
         esp_tls_conn_destroy(tls);
         {
-            std::lock_guard<std::mutex> lock(s_mu);
-            s_snap.connected = false;
+            std::string cancelled;
+            {
+                std::lock_guard<std::mutex> lock(s_mu);
+                s_snap.connected = false;
+                s_snap.reclaim_code.clear();
+                cancelled.swap(s_bind_pending_id);
+                s_bind_reply.clear();
+            }
+            if (!cancelled.empty()) Display::get_instance().send_display_task([cancelled]() {
+                if (s_bind_req_id == cancelled) hide_bind_overlay_on_ui();
+            });
         }
         if (s_session_welcomed.load(std::memory_order_acquire)) {
             backoff_ms = 2500;
@@ -3758,7 +3941,6 @@ void CloudClient::end_viewing(const char *reason, uint32_t expected_epoch)
             state = monitor_history::State::Unavailable;
         }
         reset_cloud_cam_locked(state);
-        watch_intercom::cancel_monitor();
     }
     send_monitor_stopped(id, reason);
 }
@@ -4027,12 +4209,9 @@ OtaStartResult CloudClient::start_ota_async(const std::string &version, const st
                                   const std::string &sha256, size_t expected_size,
                                   bool auto_reboot)
 {
-    if (watch_intercom::busy() || s_ota_installing.load()) return OtaStartResult::Busy;
-    if (!ensure_sd_ready_for_ota()) {
-        report_ota_progress("error", 0, "未检测到 SD 卡 · 无法无线 OTA\n请前往 vocat.yqreal.top 网页烧录", OtaStage::Error);
-        return OtaStartResult::Failed;
-    }
-    if (!reserve_ota_operation(s_ota_busy)) return OtaStartResult::Busy;
+    // The worker mounts and checks the card. A missing or slow card must not
+    // stall the LVGL event that starts a download or reset another job's UI.
+    if (watch_intercom::busy() || !reserve_ota_operation(s_ota_busy)) return OtaStartResult::Busy;
     auto *job = new (std::nothrow) OtaJobArgs();
     if (!job) { s_ota_busy.store(false); return OtaStartResult::Failed; }
     {
@@ -4048,7 +4227,7 @@ OtaStartResult CloudClient::start_ota_async(const std::string &version, const st
         job->size = expected_size > 0 ? expected_size : s_ota_size;
         job->auto_reboot = auto_reboot;
     }
-    if (!job->url.starts_with("https://") || job->sha256.size() != 64 || !job->size) {
+    if (!job->url.starts_with("https://") || !watch_ota::valid_release(job->version, job->sha256, job->size)) {
         delete job;
         report_ota_progress("error", 0, "请先点击检查更新获取下载地址", OtaStage::Error);
         s_ota_busy.store(false);
@@ -4090,23 +4269,44 @@ bool CloudClient::confirm_and_install_ota()
         s_ota_installing.store(false);
         return false;
     }
-    struct stat st{};
-    ensure_sd_ready_for_ota();
-    storage::SdAccess sd;
-    if (!sd || stat(kOtaFlagPath, &st) != 0 || stat(kOtaBinPath, &st) != 0) {
-        {
-            std::lock_guard<std::mutex> lock(s_mu);
-            s_snap.ota_ready_to_install = false;
-        }
-        report_ota_progress("error", 0, "升级包不存在 · 请重新下载", OtaStage::Error);
-        s_ota_installing.store(false);
-        return false;
-    }
-    report_ota_progress("rebooting", 100, "即将重启安装 · 请保持供电", OtaStage::Installing);
     auto worker = [](void *arg) {
         const auto *ldr = static_cast<const esp_partition_t *>(arg);
+        // Run filesystem checks off the UI thread. A new mount may contain
+        // a different pending.flag even when both filenames still exist.
+        storage::SdAccess sd;
+        size_t expected = 0;
+        std::string expected_flag;
+        {
+            std::lock_guard lock(s_mu);
+            if (sd && s_snap.ota_ready_to_install && s_verified_sd_generation == storage::sd_generation()) {
+                expected = s_snap.ota_total_bytes;
+                expected_flag = s_verified_ota_flag;
+            }
+        }
+        char marker[160];
+        bool same_flag = false;
+        if (expected && !expected_flag.empty()) {
+            if (auto *fp = fopen(kOtaFlagPath, "rb")) {
+                const size_t n = fread(marker, 1, sizeof(marker), fp);
+                same_flag = !ferror(fp) && n == expected_flag.size() && !memcmp(marker, expected_flag.data(), n);
+                fclose(fp);
+            }
+        }
+        struct stat st{};
+        if (!same_flag ||
+            stat(kOtaBinPath, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != static_cast<off_t>(expected) ||
+            !storage::sd_ready()) {
+            {
+                std::lock_guard lock(s_mu);
+                s_snap.ota_ready_to_install = false;
+            }
+            report_ota_progress("error", 0, "SD 卡已更换或升级包不完整，请重新下载", OtaStage::Error);
+            s_ota_installing.store(false);
+            return;
+        }
+        report_ota_progress("rebooting", 100, "即将重启安装 · 请保持供电", OtaStage::Installing);
         const bool ok = watch_config::run_on_internal_stack([ldr]() -> bool {
-            return esp_ota_set_boot_partition(ldr) == ESP_OK;
+            return storage::sd_ready() && esp_ota_set_boot_partition(ldr) == ESP_OK;
         });
         if (ok) {
             vTaskDelay(pdMS_TO_TICKS(600));

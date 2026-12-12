@@ -80,6 +80,8 @@ struct MusicSnapshot {
     bool visible_in_notifications = false; /* True while playing/buffering, or paused <= 10 min */
     int64_t paused_age_ms = 0;
     uint32_t session_epoch = 0;
+    bool explicitly_stopped = false;
+    bool netease_source_unavailable = false;
     int64_t netease_song_id = 0;
     bool netease_liked = false;
     std::string current_lyric;
@@ -145,7 +147,7 @@ public:
     PlayCommandResult play_query(const std::string &query, const std::string &source = "auto", bool open_ui = true);
 
     /* Unified playback control: "toggle", "pause", "resume", "play", "stop", "next", "previous". */
-    PlayCommandResult control(const std::string &action);
+    PlayCommandResult control(const std::string &action, uint32_t expected_epoch = 0);
 
     /* Start or report download for a validated online track_id (or current/last online track if empty). */
     DownloadJobResult download_track(const std::string &track_id = "");
@@ -156,7 +158,7 @@ public:
 
     /* UI/service sync hooks (non-blocking). */
     void note_watch_playback(const std::string &url, const std::string &state,
-                             uint32_t elapsed_ms, uint32_t duration_ms = 0);
+                             uint32_t elapsed_ms, uint32_t duration_ms = 0, bool play_rejected = false);
     void note_watch_track_selected(const TrackItem &item, const std::string &play_url);
     void note_bt_state(bool connected, bool playing, const std::string &peer,
                        const std::string &title, const std::string &artist,

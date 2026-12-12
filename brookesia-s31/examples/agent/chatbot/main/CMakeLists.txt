@@ -27,6 +27,12 @@ target_add_binary_data(${COMPONENT_LIB} "../littlefs/xiaozhi/vocat_alarm.mp3" BI
 # Bound VoCat's app image size without changing hot audio/display/video-decode pipeline optimization.
 if(CONFIG_ESP_BOARD_ESP32_S31_VOCAT)
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
+    # S31 has a shared cache but a separate branch predictor on each core.
+    if(CONFIG_IDF_TARGET_ESP32S31 AND CONFIG_ESP_IPC_ENABLE AND NOT CONFIG_FREERTOS_UNICORE
+       AND NOT CONFIG_SPI_FLASH_ROM_IMPL AND "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}" STREQUAL "6.1.0")
+        set_source_files_properties(modules/diag/flash_peer_guard.c PROPERTIES COMPILE_DEFINITIONS VOCAT_FLASH_PEER_GUARD=1)
+        target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_ipc_call_nonblocking")
+    endif()
     idf_build_get_property(vocat_python PYTHON)
     set(vocat_web_dir "${CMAKE_CURRENT_LIST_DIR}/modules/web")
     set(vocat_web_asset "${CMAKE_CURRENT_BINARY_DIR}/web_console_gzip.hpp")
