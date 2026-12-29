@@ -11,7 +11,7 @@ endif()
 
 set(BOARD_REQUIREMENTS "")
 if(CONFIG_ESP_BOARD_ESP32_S31_VOCAT)
-    list(APPEND BOARD_REQUIREMENTS esp_driver_touch_sens esp_driver_usb_serial_jtag esp_hal_usb
+    list(APPEND BOARD_REQUIREMENTS esp_driver_ledc esp_driver_touch_sens esp_driver_usb_serial_jtag esp_hal_usb
          espressif__esp_h264 espressif__esp_muxer espressif__esp_extractor espressif__esp_audio_codec)
 endif()
 
@@ -63,8 +63,10 @@ if(CONFIG_ESP_BOARD_ESP32_S31_VOCAT)
         modules/display/screens/apps_extra.cpp
         modules/display/screens/camera.cpp
         modules/display/screens/control_center.cpp
+        modules/display/screens/doodle_mail.cpp
         modules/display/screens/emote.cpp
         modules/display/screens/files.cpp
+        modules/display/screens/game_hub.cpp
         modules/display/screens/launcher.cpp
         modules/display/screens/memo_woodfish.cpp
         modules/display/screens/minus_one.cpp
@@ -79,12 +81,16 @@ if(CONFIG_ESP_BOARD_ESP32_S31_VOCAT)
         modules/display/ui/ui_theme.cpp
         modules/display/ui/ui_transition.cpp
         modules/display/ui/ui_widgets.cpp
+        modules/doodle/doodle_store.cpp
+        modules/game/game_stats.cpp
         modules/general_services.cpp
+        modules/hardware/status_led.cpp
         modules/media/music_downloader.cpp
         modules/media/music_session.cpp
         modules/media/netease_cache.cpp
         modules/memo/memo_manager.cpp
         modules/power/battery.cpp
+        modules/power/clock_sync.cpp
         modules/profiler.cpp
         modules/storage/sd_card.cpp
         modules/storage/storage_manager.cpp
@@ -95,20 +101,53 @@ if(CONFIG_ESP_BOARD_ESP32_S31_VOCAT)
         PROPERTIES COMPILE_OPTIONS "-Os"
     )
     set_property(SOURCE
+        main.cpp
         modules/alarm/alarm_manager.cpp
         modules/ai_agents.cpp
         modules/cloud/cloud_client.cpp
+        modules/cloud/intercom.cpp
+        modules/cloud/monitor_history.cpp
+        modules/config/watch_config.cpp
+        modules/diag/i2c_probe.cpp
+        modules/display/display.cpp
         modules/display/screens/alarm_weather.cpp
+        modules/display/screens/album.cpp
         modules/display/screens/apps_extra.cpp
+        modules/display/screens/camera.cpp
+        modules/display/screens/control_center.cpp
+        modules/display/screens/doodle_mail.cpp
         modules/display/screens/files.cpp
+        modules/display/screens/game_hub.cpp
+        modules/display/screens/launcher.cpp
+        modules/display/screens/memo_woodfish.cpp
+        modules/display/screens/minus_one.cpp
         modules/display/screens/music.cpp
         modules/display/screens/netease.cpp
         modules/display/screens/notifications.cpp
         modules/display/screens/settings.cpp
+        modules/display/screens/wifi_list.cpp
+        modules/display/screens/wifi_setup.cpp
+        modules/display/ui/ime_client.cpp
+        modules/display/ui/round_keyboard.cpp
+        modules/display/ui/ui_theme.cpp
+        modules/display/ui/ui_widgets.cpp
+        modules/doodle/doodle_store.cpp
+        modules/game/game_stats.cpp
+        modules/general_services.cpp
+        modules/hardware/status_led.cpp
         modules/media/netease_cache.cpp
         modules/media/music_downloader.cpp
         modules/media/music_session.cpp
+        modules/memo/memo_manager.cpp
+        modules/power/battery.cpp
+        modules/power/clock_sync.cpp
+        modules/profiler.cpp
+        modules/storage/sd_card.cpp
+        modules/storage/storage_manager.cpp
+        modules/storage/usb_transfer.cpp
+        modules/weather/weather_service.cpp
         modules/web/web_console.cpp
+        modules/wifi_provisioning.cpp
         APPEND PROPERTY COMPILE_OPTIONS "-Oz")
 endif()
 

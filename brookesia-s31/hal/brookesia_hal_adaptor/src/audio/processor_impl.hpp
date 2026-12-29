@@ -62,6 +62,14 @@ public:
     void stop_encoder();
     void pause_encoder();
     void resume_encoder();
+    void reset_afe_wakeup(bool flush_buffer = true);
+    static void set_wakenet_sensitivity_default(int level);
+    void apply_wakenet_sensitivity();
+    bool has_recorder_handle() const
+    {
+        return recorder_alive_.load(std::memory_order_acquire);
+    }
+    bool force_close_recorder();
     bool is_encoder_started() const
     {
         return is_encoder_started_;
@@ -83,6 +91,17 @@ public:
     {
         return false;
     }
+    bool has_recorder_handle() const
+    {
+        return false;
+    }
+    bool force_close_recorder()
+    {
+        return true;
+    }
+    void reset_afe_wakeup(bool = true) {}
+    static void set_wakenet_sensitivity_default(int) {}
+    void apply_wakenet_sensitivity() {}
 #endif
 
 private:
@@ -131,6 +150,7 @@ private:
 #endif
     std::atomic_bool is_opened_ = false;
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
+    std::atomic_bool recorder_alive_ = false;
     std::atomic_bool is_encoder_started_ = false;
     std::atomic_bool is_encoder_paused_ = false;
     std::atomic_bool is_decoder_started_ = false;
@@ -144,6 +164,8 @@ private:
     static constexpr size_t kDecimMaxOutFrames = 128;
     static constexpr size_t kDecimMaxInFrames = kDecimMaxOutFrames * 3;
     bool decimate_48k_to_16k_ = false;
+    float wake_hpf_x1_ = 0.0f;
+    float wake_hpf_y1_ = 0.0f;
     int32_t decim_buf_[(kDecimHist + kDecimMaxInFrames) * kDecimSlots]{};
     uint32_t rx_cal_frames_ = 0;
     bool rx_cal_logged_ = false;

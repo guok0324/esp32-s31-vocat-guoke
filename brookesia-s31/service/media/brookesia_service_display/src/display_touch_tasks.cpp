@@ -150,8 +150,8 @@ bool Display::start_touch_task(uint32_t touch_id)
     auto poll_task = [this, touch_id, interrupt_driven]() -> bool {
         if (interrupt_driven) {
             // Some controllers can omit the final IRQ. Refresh an old pressed
-            // snapshot so consumers still see the finger lift, without idle I2C reads.
-            constexpr uint64_t kInterruptRefreshMs = 24;
+            // snapshot promptly so rapid consecutive swipes see the finger lift.
+            constexpr uint64_t kInterruptRefreshMs = 12;
             std::lock_guard lock(mutex_);
             const auto it = touches_.find(touch_id);
             if (it == touches_.end()) {

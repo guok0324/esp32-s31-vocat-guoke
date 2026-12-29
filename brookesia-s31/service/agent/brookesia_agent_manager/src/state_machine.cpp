@@ -639,8 +639,9 @@ bool StateMachine::trigger_general_action(GeneralAction action, bool use_dispatc
     if (busy) {
         const auto last = general_action_queue_.empty() ? agent_->get_running_general_action() : general_action_queue_.back();
         if (action == last) {
-            BROOKESIA_LOGD("Action %1% already pending, skip", action_str);
-            return true;
+            // A previous post_periodic may have failed after the queue push.
+            // Coalesce the request, but don't acknowledge a stranded queue.
+            return general_action_queue_.empty() || start_general_action_queue_task();
         }
     } else if (action == GeneralAction::Start && get_current_state() == GeneralState::Ready) {
         BROOKESIA_CHECK_FALSE_RETURN(state_machine_->trigger_action(

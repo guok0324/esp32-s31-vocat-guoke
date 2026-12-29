@@ -39,8 +39,12 @@ public:
     bool on_exit(const std::string &to_state, const std::string &action) override;
 
     bool is_subview_open() const;
+    bool is_video_playing() const { return view_mode_ == ViewMode::Video && video_player_ != nullptr && !video_paused_ && !video_ended_; }
     bool is_zoomed() const { return zoomed_ && view_mode_ == ViewMode::Photo; }
+    bool owns_zoom_gesture() const;
+    bool is_delete_modal_open() const { return delete_modal_open_; }
     bool owns_video_seek_at(const lv_point_t &point) const;
+    void navigate_media(int delta);
     bool handle_back();
 
 private:
@@ -83,12 +87,18 @@ private:
     void open_media_index(int filtered_idx);
     void show_grid_view(bool animate = false);
     void show_photo_item(const MediaItem &item);
+    void release_photo();
+    void load_zoom_detail(int width, int height);
     void show_video_item(const MediaItem &item, uint32_t position = 0, bool paused = false, bool keep_fit = false);
     void stop_video_playback();
     void toggle_video_fit_mode();
     void apply_video_fit();
     void update_video_time(uint32_t position);
     void set_zoom(bool zoomed);
+    void set_zoom_scale(float scale, bool allow_scroll = true);
+    void show_zoom_pill(float scale, uint32_t auto_hide_ms);
+    void hide_zoom_pill();
+    void cancel_tap_timers();
     void set_hud_visible(bool visible);
     void schedule_hud_autohide();
     void cancel_hud_autohide();
@@ -115,10 +125,9 @@ private:
     lv_obj_t *media_img_ = nullptr;
     lv_obj_t *viewer_status_lbl_ = nullptr;
     lv_obj_t *counter_pill_ = nullptr;
-    lv_obj_t *prev_btn_ = nullptr;
-    lv_obj_t *next_btn_ = nullptr;
+    lv_obj_t *zoom_pill_ = nullptr;
     lv_obj_t *back_btn_ = nullptr;
-    lv_obj_t *action_btn_ = nullptr; // Zoom (Photo) or Play/Pause (Video)
+    lv_obj_t *action_btn_ = nullptr; // Play/Pause (Video only)
     lv_obj_t *action_lbl_ = nullptr;
     lv_obj_t *del_btn_ = nullptr;
     lv_obj_t *del_lbl_ = nullptr;
@@ -135,6 +144,7 @@ private:
     lv_obj_t *vid_time_lbl_ = nullptr;
 
     std::vector<MediaItem> all_items_;
+    uint32_t scanned_sd_generation_ = 0;
     std::vector<int> filtered_indices_;
     std::vector<ThumbSlot> thumb_slots_;
     size_t grid_offset_ = 0;
@@ -146,6 +156,19 @@ private:
     ViewMode view_mode_ = ViewMode::Grid;
     int current_filtered_idx_ = 0;
     bool zoomed_ = false;
+    float zoom_scale_ = 1.0f;
+    float drag_start_zoom_ = 1.0f;
+    float drag_center_x_ = 0.5f;
+    float drag_center_y_ = 0.5f;
+    int64_t tap_pending_us_ = 0;
+    int64_t press_us_ = 0;
+    int64_t zoom_gesture_guard_until_us_ = 0;
+    lv_point_t last_tap_pt_{0, 0};
+    lv_point_t press_pt_{0, 0};
+    bool second_tap_armed_ = false;
+    bool zoom_dragging_ = false;
+    lv_timer_t *single_tap_timer_ = nullptr;
+    lv_timer_t *zoom_hide_timer_ = nullptr;
     bool hud_visible_ = true;
     bool delete_modal_open_ = false;
     bool thumb_worker_busy_ = false;
@@ -154,6 +177,8 @@ private:
 
     std::shared_ptr<uint16_t> photo_pixels_;
     lv_image_dsc_t photo_dsc_{};
+    std::shared_ptr<uint16_t> detail_pixels_;
+    lv_image_dsc_t detail_dsc_{};
 
     std::shared_ptr<media_decoder::VideoPlayer> video_player_;
     std::shared_ptr<const uint16_t> video_pixels_;

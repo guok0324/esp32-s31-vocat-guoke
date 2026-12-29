@@ -68,6 +68,10 @@ private:
 
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
+    lv_obj_t *back_icon_ = nullptr;
+    lv_obj_t *scan_icon_ = nullptr;
+    lv_obj_t *title_ = nullptr;
+    uint8_t styled_theme_ = 0;
     lv_obj_t *status_label_ = nullptr;
     lv_obj_t *list_container_ = nullptr;
     lv_obj_t *saved_header_ = nullptr;

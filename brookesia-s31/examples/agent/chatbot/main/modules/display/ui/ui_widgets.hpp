@@ -14,6 +14,9 @@ namespace watch_ui {
 /* Apply solid zero-banding RGB565 background from active theme. */
 void apply_screen_bg(lv_obj_t *obj);
 
+// Keep the original finger target while limiting redraws to the moving column.
+void set_scroll_column(lv_obj_t *list, int viewport, int content, int height);
+
 /* Apply theme-aware card styling (surface or surface_hi, theme radius & optional hairline). */
 void apply_theme_card(lv_obj_t *obj, bool elevated = false, int radius_override = -1);
 

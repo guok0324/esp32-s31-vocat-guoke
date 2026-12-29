@@ -13,6 +13,8 @@
 #   define BROOKESIA_LOG_DISABLE_DEBUG_TRACE 1
 #endif
 #include "private/utils.hpp"
+#include "private/reply_fence.hpp"
+#include <chrono>
 #include "brookesia/lib_utils/thread_config.hpp"
 #include "brookesia/lib_utils/function_guard.hpp"
 #include "brookesia/lib_utils/plugin.hpp"
@@ -36,6 +38,15 @@ constexpr uint32_t OPEN_AUDIO_CHANNEL_DELAY_MS = 5000;
 
 namespace {
 std::mutex activation_info_mutex;
+ReplyFence reply_fence;
+std::atomic_bool retry_reply{false};
+std::atomic_bool retry_restore{false};
+
+int64_t reply_clock_ms()
+{
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 enum class BindingStatus { Pending, Activated, Unavailable };
 
@@ -568,6 +579,7 @@ bool XiaoZhi::on_startup()
         handle = nullptr; // Transferred to the engine on success.
     }
     remaining_tools.release();
+    BROOKESIA_LOGI("XiaoZhi MCP installed %1% handles", mcp_handles.size());
 
     // Register agent event handler
     auto agent_event_handler = +[](void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
@@ -644,6 +656,7 @@ void XiaoZhi::on_shutdown()
 
 void XiaoZhi::release_chat()
 {
+    reply_fence.cancel();
     if (agent_event_instance_) {
         esp_event_handler_instance_unregister(ESP_XIAOZHI_CHAT_EVENTS, ESP_EVENT_ANY_ID, agent_event_instance_);
         agent_event_instance_ = nullptr;
@@ -678,6 +691,12 @@ void XiaoZhi::release_chat()
     is_xiaozhi_audio_channel_opened_ = false;
 }
 
+// Optional product actions. Never use a caption (or a generic speaking=false)
+// as evidence that the model invoked End or that a reply finished.
+extern "C" void vocat_xiaozhi_new_turn(const char *utterance) __attribute__((weak));
+extern "C" void vocat_xiaozhi_reply_started(uint32_t token) __attribute__((weak));
+extern "C" bool vocat_xiaozhi_reply_finished(uint32_t token) __attribute__((weak));
+
 bool XiaoZhi::on_interrupt_speaking()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
@@ -694,9 +713,14 @@ bool XiaoZhi::on_interrupt_speaking()
                );
     BROOKESIA_CHECK_ESP_ERR_RETURN(ret, false, "Failed to abort speaking");
 
+    reply_fence.cancel();
+    if (vocat_xiaozhi_new_turn) vocat_xiaozhi_new_turn(nullptr);
+    BROOKESIA_LOGI("TTS interrupted: end decision cancelled");
     reset_interrupted_speaking();
-    if (get_chat_mode() == ChatMode::HalfDuplex) {
-        set_speaking(false);
+    // Interrupt invalidates the reply, so a later STOP cannot clear speaking
+    // for us. Manual input still belongs to Base::do_manual_start_listening.
+    set_speaking(false);
+    if (get_chat_mode() != ChatMode::Manual) {
         set_listening(true);
     }
     BROOKESIA_LOGI("Interrupted XiaoZhi speaking");
@@ -730,6 +754,7 @@ bool XiaoZhi::on_manual_stop_listening()
 
 bool XiaoZhi::on_sleep()
 {
+    reply_fence.cancel();
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
     if (!is_xiaozhi_audio_channel_opened()) {
@@ -745,6 +770,7 @@ bool XiaoZhi::on_sleep()
 
 bool XiaoZhi::on_wakeup()
 {
+    reply_fence.cancel();
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
     auto get_format_str = [](AudioHelper::CodecFormat format) {
@@ -831,6 +857,7 @@ bool XiaoZhi::on_agent_event(int32_t event_id)
         break;
     }
     case ESP_XIAOZHI_CHAT_EVENT_DISCONNECTED:
+        reply_fence.cancel();
         BROOKESIA_LOGI("disconnected");
         is_xiaozhi_audio_channel_opened_.store(false);
         task_func = [this]() {
@@ -839,6 +866,7 @@ bool XiaoZhi::on_agent_event(int32_t event_id)
         };
         break;
     case ESP_XIAOZHI_CHAT_EVENT_AUDIO_CHANNEL_OPENED: {
+        retry_restore.store(false);
         BROOKESIA_LOGI("audio channel opened");
         is_xiaozhi_audio_channel_opened_.store(true);
         task_func = [this]() {
@@ -885,6 +913,7 @@ bool XiaoZhi::on_agent_event(int32_t event_id)
         break;
     }
     case ESP_XIAOZHI_CHAT_EVENT_AUDIO_CHANNEL_CLOSED:
+        reply_fence.cancel();
         BROOKESIA_LOGI("audio channel closed");
         task_func = [this]() {
             BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
@@ -898,6 +927,7 @@ bool XiaoZhi::on_agent_event(int32_t event_id)
         BROOKESIA_LOGI("audio data incoming");
         break;
     case ESP_XIAOZHI_CHAT_EVENT_SERVER_GOODBYE:
+        reply_fence.cancel();
         BROOKESIA_LOGI("server goodbye");
         task_func = [this]() {
             BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
@@ -912,6 +942,9 @@ bool XiaoZhi::on_agent_event(int32_t event_id)
     return true;
 }
 
+extern "C" bool vocat_xiaozhi_repeated_music_caption(const char *) __attribute__((weak));
+extern "C" bool vocat_xiaozhi_drop_tts_audio() __attribute__((weak));
+
 bool XiaoZhi::on_chat_data(const uint8_t *data, size_t len)
 {
     // BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
@@ -923,9 +956,73 @@ bool XiaoZhi::on_chat_data(const uint8_t *data, size_t len)
         return true;
     }
 
-    BROOKESIA_CHECK_FALSE_RETURN(feed_audio_decoder_data(data, len), false, "Failed to feed audio data");
+    if (vocat_xiaozhi_drop_tts_audio && vocat_xiaozhi_drop_tts_audio()) {
+        return true;
+    }
+
+    const uint32_t token = reply_fence.enter_packet(reply_clock_ms());
+    bool submitted = false;
+    const bool fed = feed_audio_decoder_data(data, len, submitted);
+    reply_fence.leave_packet(token, reply_clock_ms(), submitted, get_audio_config().decoder.general.frame_duration);
+    BROOKESIA_CHECK_FALSE_RETURN(fed, false, "Failed to feed audio data");
 
     return true;
+}
+
+// The product's existing maintenance tick retries failed dispatches once per
+// tick, not recursively on a saturated queue. An idle system posts nothing.
+extern "C" void vocat_xiaozhi_retry_reply(bool restore)
+{
+    restore = retry_restore.exchange(false) || restore;
+    if (!retry_reply.exchange(false) && !restore) return;
+    XiaoZhi::get_instance().retry_reply_transition(restore);
+}
+
+void XiaoZhi::retry_reply_transition(bool restore)
+{
+    if (!is_xiaozhi_audio_channel_opened()) return;
+    auto scheduler = get_task_scheduler();
+    const auto token = reply_fence.current();
+    if (!token && !restore) return;
+    if (!scheduler || !scheduler->post([this, token, restore]() {
+        if (token) {
+            complete_reply(token);
+        } else if (restore && !reply_fence.current() && !is_speaking() && is_xiaozhi_audio_channel_opened() &&
+                   !is_general_action_running(GeneralAction::Sleep) && !is_general_action_running(GeneralAction::Stop)) {
+            if (!set_listening(true)) BROOKESIA_LOGW("Failed to recover listening");
+        }
+    }, nullptr, get_event_task_group())) {
+        if (restore) retry_restore.store(true);
+        retry_reply.store(true);
+    }
+}
+
+// Serialized on the existing agent event group. Only the current reply may
+// transition once. The normal wire STOP and the lost-STOP repair share this path.
+void XiaoZhi::complete_reply(uint32_t token)
+{
+    if (!is_xiaozhi_audio_channel_opened() || is_general_action_running(GeneralAction::Sleep)) return;
+    const auto check = reply_fence.check(token, reply_clock_ms());
+    if (check.wait_ms < 0) return;
+    if (check.wait_ms > 0) {
+        auto scheduler = get_task_scheduler();
+        if (!scheduler || !scheduler->post_delayed([this, token]() {
+            complete_reply(token);
+        }, check.wait_ms, nullptr, get_event_task_group())) {
+            retry_reply.store(true);
+            BROOKESIA_LOGE("TTS recheck not queued");
+        }
+        return;
+    }
+    BROOKESIA_LOGI("TTS complete seq=%1% stop=%2% packets=%3% errors=%4% idle_ms=%5%",
+                   token, static_cast<unsigned>(check.stopped), check.packets, check.errors, check.idle_ms);
+    if (!reply_fence.matches(token)) return;
+    const bool ending = vocat_xiaozhi_reply_finished && vocat_xiaozhi_reply_finished(token);
+    if (!reply_fence.matches(token)) return;
+    if (!set_speaking(false)) BROOKESIA_LOGW("Failed to end speaking");
+    if (!ending && is_xiaozhi_audio_channel_opened() && !is_general_action_running(GeneralAction::Sleep)) {
+        if (!set_listening(true)) BROOKESIA_LOGW("Failed to resume listening");
+    }
 }
 
 bool XiaoZhi::on_chat_event(uint8_t event, void *event_data)
@@ -939,32 +1036,37 @@ bool XiaoZhi::on_chat_event(uint8_t event, void *event_data)
     auto chat_event = static_cast<esp_xiaozhi_chat_event_t>(event);
     switch (chat_event) {
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_SPEECH_STARTED: {
-        task_func = [this]() {
-            BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-            if (!set_listening(false)) {
-                BROOKESIA_LOGW("Failed to set listening to false");
-            }
-            if (!set_speaking(true)) {
-                BROOKESIA_LOGW("Failed to set speaking to true");
-            }
+        if (!is_xiaozhi_audio_channel_opened()) break;
+        const auto token = reply_fence.start(reply_clock_ms());
+        if (vocat_xiaozhi_reply_started) vocat_xiaozhi_reply_started(token);
+        BROOKESIA_LOGI("TTS start seq=%1%", token);
+        task_func = [this, token]() {
+            if (reply_fence.current() != token || !is_xiaozhi_audio_channel_opened()) return;
+            if (!set_listening(false)) BROOKESIA_LOGW("Failed to set listening to false");
+            if (!set_speaking(true)) BROOKESIA_LOGW("Failed to set speaking to true");
+            complete_reply(token); // arm a single renewable loss guard, not a fixed reply timeout
         };
         break;
     }
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_SPEECH_STOPPED: {
-        task_func = [this]() {
-            BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
-            if (!set_speaking(false)) {
-                BROOKESIA_LOGW("Failed to set speaking to false");
-            }
-            if (!set_listening(true)) {
-                BROOKESIA_LOGW("Failed to set listening to true");
-            }
-        };
+        const auto token = reply_fence.stop(reply_clock_ms());
+        BROOKESIA_LOGI("TTS stop seq=%1%", token);
+        if (token) task_func = [this, token]() { complete_reply(token); };
         break;
     }
     case ESP_XIAOZHI_CHAT_EVENT_CHAT_TEXT: {
         BROOKESIA_CHECK_NULL_RETURN(event_data, false, "Invalid event data");
         auto text_data = *static_cast<esp_xiaozhi_chat_text_data_t *>(event_data);
+        if (text_data.role == ESP_XIAOZHI_CHAT_TEXT_ROLE_ASSISTANT) {
+            reply_fence.sentence(reply_clock_ms());
+            if (vocat_xiaozhi_repeated_music_caption &&
+                vocat_xiaozhi_repeated_music_caption(text_data.text)) break;
+        } else if (text_data.text && text_data.text[0] && vocat_xiaozhi_new_turn) {
+            // Cancel stale decisions synchronously, before asynchronous caption
+            // delivery can race a new tools/call on the transport thread.
+            retry_restore.store(false);
+            vocat_xiaozhi_new_turn(text_data.text);
+        }
         BROOKESIA_LOGD("Chat role: %1%, text: %2%", static_cast<int>(text_data.role), text_data.text);
         task_func = [this, role = text_data.role, text = std::string(text_data.text)]() {
             BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
@@ -998,8 +1100,19 @@ bool XiaoZhi::on_chat_event(uint8_t event, void *event_data)
 
     if (task_func) {
         auto scheduler = get_task_scheduler();
-        BROOKESIA_CHECK_NULL_RETURN(scheduler, false, "Scheduler is not available");
-        auto result = scheduler->post(std::move(task_func), nullptr, get_event_task_group());
+        bool result;
+        if (scheduler && chat_event == ESP_XIAOZHI_CHAT_EVENT_CHAT_SPEECH_STARTED) {
+            // A rejected START must retry the transition itself, not just its
+            // deadline: half-duplex listening would otherwise discard all TTS.
+            result = scheduler->post(task_func, nullptr, get_event_task_group());
+            if (!result) {
+                BROOKESIA_LOGW("TTS start dispatch retry");
+                result = scheduler->post_delayed(std::move(task_func), 10, nullptr, get_event_task_group());
+            }
+        } else {
+            result = scheduler && scheduler->post(std::move(task_func), nullptr, get_event_task_group());
+        }
+        if (!result && reply_fence.current()) retry_reply.store(true);
         BROOKESIA_CHECK_FALSE_RETURN(result, false, "Failed to post task function");
     }
 

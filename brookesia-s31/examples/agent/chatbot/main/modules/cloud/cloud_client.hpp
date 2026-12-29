@@ -27,6 +27,7 @@ enum class OtaStage {
 struct CloudSnapshot {
     bool connected = false;
     bool bound = false;
+    bool binding_verified = false;
     bool internet_offline = false;
     bool internet_checking = false;
     bool unbind_pending = false;
@@ -73,6 +74,7 @@ public:
     void note_internet_available();
     bool viewing() const;
     bool viewing_live() const;
+    bool wake_word_busy() const;
     bool monitoring_allowed() const;
     bool set_monitoring_allowed(bool allowed);
     uint32_t viewing_epoch() const;
@@ -89,10 +91,19 @@ public:
     void check_ota_async(bool download = false);
     void ignore_ota_notice();
     void show_requested_ota();
-    void confirm_requested_ota();
+    void confirm_requested_ota(uint32_t revision);
     void set_xiaozhi_binding(const std::string &code, bool activated);
     void clear_xiaozhi_binding();
     void refresh_xiaozhi_binding(bool immediate = false);
+
+    /** Push fresh telemetry (e.g. after AI updates Spin Wheel or game finishes). */
+    void push_telemetry_now();
+
+    /** Bidirectional Doodle Mail over persistent Cloud WSS. */
+    bool send_doodle_b64(uint64_t local_id, const std::string &b64);
+    bool retry_doodle(uint64_t local_id);
+    void send_doodle_read(uint64_t id);
+    void send_doodle_delete(uint64_t id);
 
     /** Download & stage latest (or specified) OTA firmware to /sdcard/.ota/update.bin (continues in background). */
     OtaStartResult start_ota_async(const std::string &version = "", const std::string &url = "",

@@ -1,14 +1,14 @@
 /**
- * VoCat ESP32-S31 Minimal Recovery OTA Loader (lives in `factory` 1.25 MB slot)
+ * VoCat ESP32-S31 Minimal Recovery OTA Loader (lives in `factory` 1.25 MiB legacy / 512 KiB expanded slot)
  *
- * Unbrickable two-stage wireless OTA for 16 MB Flash with 10+ MB main app:
+ * Two-stage wireless OTA for 16 MB Flash with 10+ MB main app:
  *   1. Main Watch OS (`ota_0`) downloads & SHA-256 verifies `/sdcard/.ota/update.bin`,
  *      writes `/sdcard/.ota/pending.flag`, sets boot partition -> `factory` (this loader),
  *      and restarts.
  *   2. This minimal loader mounts MicroSD (CLK 24 / CMD 25 / D0 20), re-verifies SHA-256,
- *      writes `update.bin` cleanly into `ota_0`, removes the flag, sets boot partition -> `ota_0`,
+ *      writes `update.bin` cleanly into `ota_0`, keeps the flag until the app confirms, sets boot partition -> `ota_0`,
  *      and restarts into the new firmware while preserving NVS 100%.
- *   3. If power is lost mid-flash, the bootloader boots back into `factory` and resumes cleanly!
+ *   3. If power is lost mid-flash, the bootloader boots back into `factory` for a retry with the original card.
  */
 #include <ctype.h>
 #include <stdio.h>
@@ -163,9 +163,15 @@ static bool mount_sd(sdmmc_card_t **out_card)
     return false;
 }
 
-static void boot_main_app(const esp_partition_t *ota0)
+/* IDF validates ota_0 before selecting it. Never consume the only retry marker
+ * when the app may be partially written, or when verification was inconclusive. */
+static void boot_main_app(const esp_partition_t *ota0, sdmmc_card_t *card, bool discard_invalid)
 {
     const esp_err_t err = esp_ota_set_boot_partition(ota0);
+    if (err == ESP_OK && card && discard_invalid && remove(OTA_FLAG_PATH) != 0) {
+        ESP_LOGW(TAG, "Could not remove invalid pending flag");
+    }
+    if (card) esp_vfs_fat_sdcard_unmount("/sdcard", card);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Recovery waiting: cannot select ota_0: %s", esp_err_to_name(err));
         return;
@@ -193,19 +199,21 @@ static bool read_expected_sha256(char out_hex[65])
             break;
         }
     }
-    fclose(f);
-    return true;
+    const bool read_ok = !ferror(f);
+    return fclose(f) == 0 && read_ok;
 }
 
-static bool verify_file_sha256(const char *path, const char *expected_hex, size_t *out_size)
+typedef enum { STAGED_UNAVAILABLE, STAGED_INVALID, STAGED_VALID } staged_status_t;
+
+static staged_status_t verify_file_sha256(const char *path, const char *expected_hex, size_t *out_size)
 {
-    if (!expected_hex || strlen(expected_hex) != 64) return false;
+    if (!expected_hex || strlen(expected_hex) != 64) return STAGED_INVALID;
     FILE *f = fopen(path, "rb");
-    if (!f) return false;
+    if (!f) return STAGED_UNAVAILABLE;
     uint8_t *buf = (uint8_t *)malloc(CHUNK_SIZE);
     if (!buf) {
         fclose(f);
-        return false;
+        return STAGED_UNAVAILABLE;
     }
 
     psa_hash_operation_t ctx = PSA_HASH_OPERATION_INIT;
@@ -221,30 +229,28 @@ static bool verify_file_sha256(const char *path, const char *expected_hex, size_
             vTaskDelay(1);
         }
     }
-    ok = ok && !ferror(f);
-    fclose(f);
+    ok = ok && feof(f) && !ferror(f);
+    if (fclose(f) != 0) ok = false;
     free(buf);
 
     uint8_t dig[32] = {0};
     size_t dig_len = 0;
     ok = ok && psa_hash_finish(&ctx, dig, sizeof(dig), &dig_len) == PSA_SUCCESS && dig_len == sizeof(dig);
     psa_hash_abort(&ctx);
-    if (!ok) return false;
+    if (!ok) return STAGED_UNAVAILABLE;
 
     if (out_size) *out_size = total;
-    if (total < 65536) return false;
+    if (total < 65536) return STAGED_INVALID;
 
     char actual[65] = {0};
     for (int i = 0; i < 32; ++i) snprintf(actual + i * 2, 3, "%02x", dig[i]);
     ESP_LOGI(TAG, "Staged OTA file size=%u sha256=%s", (unsigned)total, actual);
 
-    if (expected_hex && expected_hex[0] != '\0') {
-        if (strcmp(actual, expected_hex) != 0) {
-            ESP_LOGE(TAG, "SHA-256 mismatch! expected=%s", expected_hex);
-            return false;
-        }
+    if (strcmp(actual, expected_hex) != 0) {
+        ESP_LOGE(TAG, "SHA-256 mismatch! expected=%s", expected_hex);
+        return STAGED_INVALID;
     }
-    return true;
+    return STAGED_VALID;
 }
 
 void app_main(void)
@@ -264,15 +270,14 @@ void app_main(void)
     sdmmc_card_t *card = NULL;
     if (!mount_sd(&card)) {
         ESP_LOGI(TAG, "No SD card; booting ota_0 directly.");
-        boot_main_app(ota0);
+        boot_main_app(ota0, NULL, false);
         return;
     }
 
     char expected_sha[65] = {0};
     if (!read_expected_sha256(expected_sha)) {
-        ESP_LOGI(TAG, "No pending OTA flag; booting ota_0 directly.");
-        esp_vfs_fat_sdcard_unmount("/sdcard", card);
-        boot_main_app(ota0);
+        ESP_LOGI(TAG, "No readable pending OTA flag; attempting ota_0.");
+        boot_main_app(ota0, card, false);
         return;
     }
 
@@ -281,19 +286,12 @@ void app_main(void)
     ESP_LOGI(TAG, "Pending OTA detected! Verifying %s ...", OTA_BIN_PATH);
 
     size_t bin_size = 0;
-    if (!verify_file_sha256(OTA_BIN_PATH, expected_sha, &bin_size)) {
-        ESP_LOGE(TAG, "Invalid staged firmware; removing pending flag and returning to ota_0.");
-        remove(OTA_FLAG_PATH);
-        esp_vfs_fat_sdcard_unmount("/sdcard", card);
-        boot_main_app(ota0);
-        return;
-    }
-
-    if (bin_size > ota0->size) {
-        ESP_LOGE(TAG, "Firmware (%u B) exceeds ota_0 size (%lu B)!", (unsigned)bin_size, (unsigned long)ota0->size);
-        remove(OTA_FLAG_PATH);
-        esp_vfs_fat_sdcard_unmount("/sdcard", card);
-        boot_main_app(ota0);
+    const staged_status_t status = verify_file_sha256(OTA_BIN_PATH, expected_sha, &bin_size);
+    if (status != STAGED_VALID || bin_size > ota0->size) {
+        const bool invalid = status == STAGED_INVALID || bin_size > ota0->size;
+        ESP_LOGE(TAG, "Staged firmware %s (%u B); checking ota_0 before fallback",
+                 invalid ? "invalid" : "unavailable", (unsigned)bin_size);
+        boot_main_app(ota0, card, invalid);
         return;
     }
 
@@ -302,8 +300,7 @@ void app_main(void)
     if (!f || !buf) {
         if (f) fclose(f);
         free(buf);
-        esp_vfs_fat_sdcard_unmount("/sdcard", card);
-        boot_main_app(ota0);
+        boot_main_app(ota0, card, false);
         return;
     }
 
@@ -314,8 +311,7 @@ void app_main(void)
         ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
         fclose(f);
         free(buf);
-        esp_vfs_fat_sdcard_unmount("/sdcard", card);
-        boot_main_app(ota0);
+        boot_main_app(ota0, card, false);
         return;
     }
 

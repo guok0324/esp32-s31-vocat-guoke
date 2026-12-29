@@ -5,6 +5,7 @@
  */
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <expected>
@@ -31,6 +32,8 @@
 #include "brookesia/expression_emote/packed_animation.hpp"
 #include "core/gfx_timer.h"
 #include "widget/gfx_img.h"
+#include "widget/gfx_label.h"
+#include "status_island.hpp"
 #include "esp_timer.h"
 #include "brookesia/service_manager/dataflow/registry.hpp"
 #include "brookesia/service_manager/service/manager.hpp"
@@ -136,6 +139,119 @@ struct MusicOverlay {
         }
     }
 } s_music;
+StatusIsland s_island;
+
+// All fields except the published ticket and timestamp are owned by the
+// recursive GFX lock. At most one newer connectivity message is retained.
+struct IslandPrompts {
+    gfx_timer_handle_t timer = nullptr;
+    std::string current, pending;
+    uint32_t serial = 0;
+    bool linking = false;
+    bool link_presented = false;
+    bool idle_after = false;
+    bool launch = false;
+
+    void on_frame()
+    {
+        // Count from the first visible strip, including a prompt that
+        // started behind the boot splash. Do not restart on each redraw.
+        if (linking && !link_presented && timer) {
+            link_presented = true;
+            gfx_timer_resume(timer);
+        }
+        if (launch && !island::presented_ms.load())
+            island::presented_ms.store(uint32_t(esp_timer_get_time() / 1000));
+    }
+    void clear()
+    {
+        if (timer) gfx_timer_pause(timer);
+        current.clear();
+        pending.clear();
+        linking = idle_after = launch = false;
+        island::launch_ticket.store(0);
+    }
+    uint32_t next_id()
+    {
+        if (!++serial) ++serial;
+        return serial;
+    }
+} s_prompts;
+
+struct EmoteEventMsgResult {
+    esp_err_t err;
+    bool inplace;
+};
+
+bool is_track_marquee_text(const char *text)
+{
+    return text && std::string_view(text).starts_with("正在播放：");
+}
+
+void configure_island_toast_scroll(gfx_obj_t *toast, const char *text, bool music)
+{
+    if (!toast) return;
+    if (music && is_track_marquee_text(text)) {
+        const int32_t view_w = brookesia_gfx_label_view_width(toast);
+        const int32_t single_w = brookesia_gfx_measure_label_text(toast, text);
+        if (view_w > 0 && single_w > view_w) {
+            constexpr const char *kMarqueeGap = "      ";
+            const int32_t gap_w = brookesia_gfx_measure_label_text(toast, kMarqueeGap);
+            const int32_t period_px = single_w + gap_w;
+            if (period_px > single_w) {
+                std::string doubled;
+                doubled.reserve(std::strlen(text) * 2 + std::strlen(kMarqueeGap));
+                doubled.append(text);
+                doubled.append(kMarqueeGap);
+                doubled.append(text);
+                if (gfx_label_set_text(toast, doubled.c_str()) == ESP_OK) {
+                    brookesia_gfx_start_island_marquee(toast, period_px);
+                    return;
+                }
+            }
+        }
+    }
+    brookesia_gfx_start_island_text(toast, music);
+}
+
+EmoteEventMsgResult emote_set_event_msg_or_toast(emote_handle_t native, const char *native_event,
+                                                 const char *text, bool music_inplace)
+{
+    if (music_inplace) {
+        if (auto *toast = native->def_objects[EMOTE_DEF_OBJ_LABEL_TOAST].obj;
+                toast && gfx_obj_get_visible(toast) && gfx_label_set_text(toast, text) == ESP_OK) {
+            configure_island_toast_scroll(toast, text, true);
+            s_island.last_text = text;
+            return {ESP_OK, true};
+        }
+    }
+    return {emote_set_event_msg(native, native_event, text), false};
+}
+
+// The 360x360 pack creates these labels during asset load. The native one-second
+// timer only changes text and visibility, so layout belongs here, not in a
+// per-lyric update. The caller holds the GFX lock.
+void layout_island(emote_handle_t native)
+{
+    if (auto *clock = native->def_objects[EMOTE_DEF_OBJ_LABEL_CLOCK].obj) {
+        gfx_obj_set_size(clock, 80, 30);
+        gfx_obj_align(clock, GFX_ALIGN_TOP_MID, 0, StatusIsland::ClockTop);
+        gfx_label_set_text_align(clock, GFX_TEXT_ALIGN_CENTER);
+    }
+    if (auto *toast = native->def_objects[EMOTE_DEF_OBJ_LABEL_TOAST].obj) {
+        gfx_obj_set_size(toast, StatusIsland::text_width(false), 30);
+        gfx_obj_align(toast, GFX_ALIGN_TOP_MID, StatusIsland::text_shift(false), StatusIsland::ActivityTop);
+        gfx_label_set_text_align(toast, GFX_TEXT_ALIGN_CENTER);
+        gfx_label_set_scroll_speed(toast, 34);
+        gfx_label_set_scroll_step(toast, 2);
+    }
+    // The battery outline is 36x36 and the charge bolt is 16x16. Keep both
+    // outside the centered time capsule, including a three-digit percent.
+    if (auto *batt = native->def_objects[EMOTE_DEF_OBJ_LABEL_BATTERY].obj)
+        gfx_obj_align(batt, GFX_ALIGN_TOP_MID, -102, 54);
+    if (auto *charge = native->def_objects[EMOTE_DEF_OBJ_ICON_CHARGE].obj)
+        gfx_obj_align(charge, GFX_ALIGN_TOP_MID, -74, 52);
+}
 
 uint16_t *s_emote_frozen_buf = nullptr;
 uint32_t s_emote_frozen_w = 0;
@@ -304,6 +420,8 @@ bool Emote::on_start()
         /* Keep a live PSRAM RGB565 snapshot of the current Emote frame so LVGL high-layer
            cover transitions (ControlCenter pull-down & Launcher pull-left) reveal the exact
            frozen animation frame underneath instead of flashing black. */
+        const void *raw = data;
+        data = s_island.compose(x_start, y_start, x_end, y_end, data, self->native_swap_color_bytes_);
         capture_emote_rect(x_start, y_start, x_end, y_end, data, self->native_swap_color_bytes_);
 
         // The display service takes the pixels directly. Avoid serializing a
@@ -329,6 +447,10 @@ bool Emote::on_start()
                 BROOKESIA_LOGD("Emote frame dropped because source is not active");
             } else {
                 BROOKESIA_CHECK_ESP_ERR_EXIT(ret, "Failed to submit Emote Display frame");
+                if (data != raw && x_start < 260 && x_end > 100) {
+                    island::visible.store(island::frame(s_island.showing(), s_island.half));
+                    if (y_start <= island::center_y && y_end > island::center_y) s_prompts.on_frame();
+                }
                 if (gfx_disp_is_flushing_last(handle->gfx_disp) &&
                         self->resume_animations_on_flush_.exchange(false, std::memory_order_acq_rel)) {
                     self->set_animations_paused(false);
@@ -377,7 +499,16 @@ bool Emote::on_start()
         }
     }
 
+    if (config_.h_res == 360 && config_.v_res == 360 && config_.buf_pixels <= 360U * 360U) {
+        s_island.capacity = config_.buf_pixels;
+        s_island.strip = static_cast<uint16_t *>(heap_caps_malloc(
+            s_island.capacity * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
     native_handle_ = emote_init(&native_config);
+    if (!native_handle_) {
+        heap_caps_free(s_island.strip);
+        s_island = {};
+    }
     BROOKESIA_CHECK_NULL_RETURN(native_handle_, false, "Failed to initialize native emote");
 
     if (display_operation_ && !display_output_name_.empty()) {
@@ -404,6 +535,9 @@ void Emote::on_stop()
     clear_display_source();
 
     if (native_handle_) {
+        if (auto cb = before_assets_release_cb_.load(std::memory_order_acquire)) {
+            cb();
+        }
         auto *native = get_native_handle(native_handle_);
         if (s_music.timer && gfx_emote_lock(native->gfx_handle) == ESP_OK) {
             gfx_timer_delete(native->gfx_handle, s_music.timer);
@@ -412,11 +546,22 @@ void Emote::on_stop()
             s_music.requested.store(false);
             gfx_emote_unlock(native->gfx_handle);
         }
+        if (gfx_emote_lock(native->gfx_handle) == ESP_OK) {
+            s_prompts.clear();
+            if (s_prompts.timer) gfx_timer_delete(native->gfx_handle, s_prompts.timer);
+            s_prompts.timer = nullptr;
+            if (s_island.timer) gfx_timer_delete(native->gfx_handle, s_island.timer);
+            s_island.timer = nullptr;
+            gfx_emote_unlock(native->gfx_handle);
+        }
         auto result = emote_deinit(get_native_handle(native_handle_));
         BROOKESIA_CHECK_ESP_ERR_EXECUTE(result, {}, {
             BROOKESIA_LOGE("Failed to deinitialize native emote");
         });
         native_handle_ = nullptr;
+        island::visible.store(0);
+        heap_caps_free(s_island.strip);
+        s_island = {};
     }
 
     return;
@@ -453,12 +598,20 @@ std::expected<void, std::string> Emote::function_load_assets_source(const boost:
         return std::unexpected("Invalid source: " + BROOKESIA_DESCRIBE_TO_STR(source));
     }
 
-    auto load_result = emote_mount_and_load_assets(get_native_handle(native_handle_), &native_data);
+    auto *native = get_native_handle(native_handle_);
+    if (auto cb = before_assets_release_cb_.load(std::memory_order_acquire)) {
+        cb();
+    }
+    auto load_result = emote_mount_and_load_assets(native, &native_data);
     if (load_result != ESP_OK) {
         return std::unexpected(
                    "Failed to load assets from source: " + BROOKESIA_DESCRIBE_TO_STR(source) + ", error: " +
                    std::string(esp_err_to_name(load_result))
                );
+    }
+    if (s_island.strip && gfx_emote_lock(native->gfx_handle) == ESP_OK) {
+        layout_island(native);
+        gfx_emote_unlock(native->gfx_handle);
     }
     return {};
 }
@@ -527,6 +680,20 @@ std::expected<void, std::string> Emote::function_refresh_all()
     }
 
     return {};
+}
+
+void Emote::set_before_assets_release_callback(void (*cb)())
+{
+    before_assets_release_cb_.store(cb, std::memory_order_release);
+}
+
+const void *Emote::text_font() const
+{
+    if (!is_running() || !native_handle_) {
+        return nullptr;
+    }
+    auto *native = get_native_handle(native_handle_);
+    return native ? static_cast<const void *>(native->gfx_font) : nullptr;
 }
 
 bool Emote::setup_display_source()
@@ -857,6 +1024,47 @@ std::expected<void, std::string> Emote::function_wait_animation_frame_done(doubl
     return {};
 }
 
+bool Emote::offer_power_hint(std::unique_ptr<island::ChargeLabel> label)
+{
+    if (!is_running() || !native_handle_) return false;
+    auto *native = get_native_handle(native_handle_);
+    if (gfx_emote_lock(native->gfx_handle) != ESP_OK) return false;
+    lib_utils::FunctionGuard unlock([native]() { gfx_emote_unlock(native->gfx_handle); });
+    if (label && (!display_source_active_.load() || s_prompts.linking || s_prompts.launch)) return false;
+    return s_island.power_hint(native, std::move(label));
+}
+
+uint32_t Emote::announce_app(const char *name)
+{
+    if (!name || !is_running() || !native_handle_) return 0;
+    auto *native = get_native_handle(native_handle_);
+    if (gfx_emote_lock(native->gfx_handle) != ESP_OK) return 0;
+    lib_utils::FunctionGuard unlock([native]() { gfx_emote_unlock(native->gfx_handle); });
+    if (!s_island.strip || !display_source_active_.load() ||
+            (s_island.items.primary != island::Item::Voice && island::blocks_charge(s_island.items))) return 0;
+    s_prompts.clear();
+    auto result = function_set_event_msg(BROOKESIA_DESCRIBE_TO_STR(AssetMessageType::System),
+                                        std::string("打开") + name + "中");
+    if (!result) return 0;
+    s_prompts.launch = true;
+    island::presented_ms.store(0);
+    const uint32_t id = s_prompts.next_id();
+    island::launch_ticket.store(id);
+    s_island.change(native, s_island.items, id);
+    return id;
+}
+
+void Emote::dismiss_announcement(uint32_t ticket)
+{
+    if (!ticket || !is_running() || !native_handle_) return;
+    auto *native = get_native_handle(native_handle_);
+    if (gfx_emote_lock(native->gfx_handle) != ESP_OK) return;
+    lib_utils::FunctionGuard unlock([native]() { gfx_emote_unlock(native->gfx_handle); });
+    if (island::launch_ticket.load() != ticket) return;
+    s_prompts.clear();
+    (void)function_hide_event_message();
+}
+
 std::expected<void, std::string> Emote::function_set_event_msg(const std::string &event, const std::string &message)
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
@@ -874,15 +1082,120 @@ std::expected<void, std::string> Emote::function_set_event_msg(const std::string
 
     auto *native = get_native_handle(native_handle_);
     const bool music = event == BROOKESIA_DESCRIBE_TO_STR(AssetMessageType::Music);
-    auto set_result = emote_set_event_msg(native, native_event.c_str(), message.c_str());
-    if (set_result == ESP_OK && music && !s_music.requested.load()) {
-        // The remote-view and binding banners share this native message type.
-        set_result = emote_set_label_clock(native);
+    // GFX uses a recursive lock. Keep event, icon and scroll state atomic with
+    // respect to the render task. Repeated lyric notifications must not reset offset.
+    if (gfx_emote_lock(native->gfx_handle) != ESP_OK) return std::unexpected("Emote unavailable");
+    lib_utils::FunctionGuard unlock([native]() { gfx_emote_unlock(native->gfx_handle); });
+    // Invalidate queued music/notice messages when the voice agent takes
+    // the foreground. Battery telemetry is independent of the text surface.
+    if (!music && native_event != EMOTE_MGR_EVT_BAT && !message.starts_with("@link/"))
+        s_island.last_sequence = island::sequence.load();
+    using island::Item;
+    island::Pair items{native_event == EMOTE_MGR_EVT_IDLE ? Item::Clock : Item::Voice, Item::Clock};
+    uint32_t notice = 0;
+    const char *text = message.c_str();
+    if (music && message.size() >= 31 && message.starts_with("@island/")) {
+        auto field = [text](int i, int n, uint32_t &out) {
+            const auto result = std::from_chars(text + i, text + i + n, out, 16);
+            return result.ec == std::errc{} && result.ptr == text + i + n && *result.ptr == '/';
+        };
+        uint32_t seq = 0, pair = 0;
+        if (!field(8, 8, seq) || !field(17, 4, pair) || !field(22, 8, notice) ||
+                (pair >> 8) > unsigned(Item::Notice) || (pair & 255) > unsigned(Item::Notice)) return {};
+        if (int32_t(seq - s_island.last_sequence) <= 0) return {};
+        s_island.last_sequence = seq;
+        items = island::Pair::from(static_cast<uint16_t>(pair));
+        text += 31;
+        if (items.primary == Item::Clock) native_event = EMOTE_MGR_EVT_IDLE;
     }
-    if (set_result != ESP_OK) {
+    if (music && *text && s_island.items.pack() == items.pack() && notice == s_island.notice_id &&
+            s_island.last_text == text) return {};
+    // Dispatch timed prompts only after decoding the real foreground item.
+    // A monitor, pairing or update prompt can always preempt an app launch.
+    if (native_event != EMOTE_MGR_EVT_BAT) {
+        const bool link = native_event == EMOTE_MGR_EVT_SYS && message.starts_with("@link/");
+        const bool urgent = (items.primary != Item::Voice && island::blocks_charge(items)) ||
+                            items.other == Item::Monitor;
+        if (s_prompts.launch && !urgent) return {};
+        if (link && s_island.strip) {
+            if (s_island.charge || s_island.items.primary == Item::Music ||
+                    (s_island.items.primary != Item::Voice && island::blocks_charge(s_island.items))) return {};
+            text += 6;
+            if (s_prompts.linking) {
+                if (s_prompts.current != text && s_prompts.pending != text) s_prompts.idle_after = false;
+                s_prompts.pending = s_prompts.current == text ? "" : text;
+                return {};
+            }
+            if (s_prompts.current == text) return {};
+            if (!s_prompts.timer) {
+                s_prompts.timer = gfx_timer_create(native->gfx_handle, [](void *arg) {
+                    auto &prompts = s_prompts;
+                    gfx_timer_pause(prompts.timer);
+                    if (!prompts.linking) return;
+                    auto *self = static_cast<Emote *>(arg);
+                    prompts.linking = false;
+                    if (!prompts.pending.empty()) {
+                        auto next = std::move(prompts.pending);
+                        prompts.pending.clear();
+                        (void)self->function_set_event_msg(BROOKESIA_DESCRIBE_TO_STR(AssetMessageType::System),
+                                                           "@link/" + next);
+                    } else {
+                        // A disconnected or unprovisioned watch may never
+                        // send Ready. Let the final prompt settle, then yield.
+                        if (!prompts.idle_after && prompts.current != "小智已就绪") {
+                            prompts.idle_after = true;
+                            prompts.linking = true;
+                            gfx_timer_resume(prompts.timer);
+                            return;
+                        }
+                        (void)self->function_hide_event_message();
+                    }
+                }, island::link_hold_ms, this);
+            }
+            if (s_prompts.timer) {
+                s_prompts.current = text;
+                s_prompts.linking = true;
+                s_prompts.link_presented = false;
+                notice = s_prompts.next_id();
+                gfx_timer_resume(s_prompts.timer);
+            }
+        } else {
+            if (link) text += 6;
+            if (s_prompts.linking && items.primary == Item::Clock) {
+                s_prompts.idle_after = true;
+                return {};
+            }
+            s_prompts.clear();
+        }
+    }
+    auto set_result = emote_set_event_msg_or_toast(
+        native, native_event.c_str(), text,
+        music && *text && s_island.strip && s_island.items.pack() == items.pack() &&
+        items.primary == Item::Music && notice == s_island.notice_id);
+    if (set_result.inplace) return {};
+    if (set_result.err == ESP_OK && native_event != EMOTE_MGR_EVT_BAT && s_island.strip) {
+        const bool dual = items.other != Item::Clock;
+        if (auto *toast = native->def_objects[EMOTE_DEF_OBJ_LABEL_TOAST].obj) {
+            if (dual != (s_island.items.other != Item::Clock)) {
+                gfx_obj_set_size(toast, StatusIsland::text_width(dual), 30);
+                gfx_obj_align(toast, GFX_ALIGN_TOP_MID, StatusIsland::text_shift(dual), StatusIsland::ActivityTop);
+            }
+            if (items.primary != Item::Clock)
+                configure_island_toast_scroll(toast, text, items.primary == Item::Music);
+        }
+        s_island.last_text = music ? text : "";
+        s_island.change(native, items, notice);
+        auto *icon = native->def_objects[EMOTE_DEF_OBJ_ICON_STATUS].obj;
+        if (music && items.primary != Item::Clock && icon) gfx_obj_set_visible(icon, false);
+        if (icon && gfx_obj_get_visible(icon)) {
+            const bool idle = items.primary == Item::Clock;
+            gfx_obj_align(icon, GFX_ALIGN_TOP_MID, idle ? -94 : -87, idle ? 46 : 49);
+        }
+    }
+    if (set_result.err != ESP_OK) {
         return std::unexpected(
                    "Failed to set event message: " + BROOKESIA_DESCRIBE_TO_STR(event) + ", error: " +
-                   std::string(esp_err_to_name(set_result))
+                   std::string(esp_err_to_name(set_result.err))
                );
     }
 
@@ -897,7 +1210,24 @@ std::expected<void, std::string> Emote::function_hide_event_message()
         return std::unexpected("Emote is not started");
     }
 
-    auto hide_result = emote_set_event_msg(get_native_handle(native_handle_), EMOTE_MGR_EVT_OFF, "");
+    auto *native = get_native_handle(native_handle_);
+    if (gfx_emote_lock(native->gfx_handle) != ESP_OK) return std::unexpected("Emote unavailable");
+    lib_utils::FunctionGuard unlock([native]() { gfx_emote_unlock(native->gfx_handle); });
+    if (s_prompts.launch) return {};
+    if (s_prompts.linking) {
+        s_prompts.idle_after = true;
+        return {};
+    }
+    s_prompts.clear();
+    s_island.last_sequence = island::sequence.load();
+    if (s_island.strip && s_island.items.other != island::Item::Clock) layout_island(native);
+    s_island.change(native, {island::Item::Clock, island::Item::Clock});
+    s_island.last_text.clear();
+    auto hide_result = emote_set_event_msg(native, s_island.strip ? EMOTE_MGR_EVT_IDLE : EMOTE_MGR_EVT_OFF, "");
+    if (s_island.strip && hide_result == ESP_OK) {
+        if (auto *icon = native->def_objects[EMOTE_DEF_OBJ_ICON_STATUS].obj)
+            gfx_obj_align(icon, GFX_ALIGN_TOP_MID, -94, 46);
+    }
     if (hide_result != ESP_OK) {
         return std::unexpected(
                    "Failed to hide event message, error: " + std::string(esp_err_to_name(hide_result))

@@ -1,15 +1,19 @@
+#include "modules/audio/media_focus.hpp"
 /*
  * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: CC0-1.0
  */
 #include "media_decoder.hpp"
+#include "modules/ai_agents.hpp"
+#include "modules/audio/voice_frontend.hpp"
 #include "private/detached_task.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <strings.h>
 #include <sys/stat.h>
@@ -18,6 +22,8 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "driver/jpeg_decode.h"
+#include "esp_jpeg_dec.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
@@ -42,6 +48,7 @@
 #include "modules/cloud/intercom.hpp"
 #include "modules/general_services.hpp"
 #include "modules/hw_jpeg.hpp"
+#include "modules/media_resample.hpp"
 #include "modules/media/music_session.hpp"
 
 namespace media_decoder {
@@ -157,31 +164,74 @@ void crop_resize_square_rgb565(const uint16_t *src, int src_w, int src_h,
     }
 }
 
-void resize_rgb565_viewport(const uint16_t *src, int src_w, int src_h,
-                            uint16_t *dst, const Viewport &vp, bool round_corners)
+esp_err_t mjpeg_dimensions(const uint8_t *data, size_t bytes, int &w, int &h)
+{
+    jpeg_decode_picture_info_t hw{};
+    if (jpeg_decoder_get_info(data, bytes, &hw) == ESP_OK) {
+        w = hw.width;
+        h = hw.height;
+    } else {
+        // Keep the same software fallback as hw_jpeg for headers rejected by the hardware probe.
+        jpeg_dec_config_t cfg{};
+        cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+        cfg.rotate = JPEG_ROTATE_0D;
+        jpeg_dec_handle_t dec = nullptr;
+        auto err = jpeg_dec_open(&cfg, &dec);
+        if (err != JPEG_ERR_OK) return err == JPEG_ERR_NO_MEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+        jpeg_dec_io_t io{};
+        io.inbuf = const_cast<uint8_t *>(data);
+        io.inbuf_len = io.inbuf_remain = static_cast<int>(bytes);
+        jpeg_dec_header_info_t sw{};
+        err = jpeg_dec_parse_header(dec, &io, &sw);
+        jpeg_dec_close(dec);
+        if (err != JPEG_ERR_OK) return err == JPEG_ERR_NO_MEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+        w = sw.width;
+        h = sw.height;
+    }
+    return w > 0 && h > 0 && w <= 2560 && h <= 1920 ? ESP_OK : ESP_FAIL;
+}
+
+struct MjpegSurface {
+    std::unique_ptr<uint16_t, decltype(&heap_caps_free)> pixels{nullptr, heap_caps_free};
+    int source_w = 0, source_h = 0;
+    int max_w = 0, max_h = 0;
+    int w = 0, h = 0;
+
+    esp_err_t decode(const uint8_t *data, size_t bytes)
+    {
+        w = h = 0;
+        if (!data || !bytes) return ESP_FAIL;
+        const bool first = !pixels;
+        if (first) {
+            const auto err = mjpeg_dimensions(data, bytes, source_w, source_h);
+            if (err != ESP_OK) return err;
+            max_w = std::min(source_w, 1280);
+            max_h = std::min(source_h, 960);
+            // A smaller destination still needs a full-size scratch image in hw_jpeg.
+            const size_t cap = (static_cast<size_t>(max_w) * max_h * sizeof(uint16_t) + 63) & ~size_t(63);
+            pixels.reset(static_cast<uint16_t *>(heap_caps_aligned_alloc(64, cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+            if (!pixels) return ESP_ERR_NO_MEM;
+        }
+        if (hw_jpeg::decode_to_rgb565_ex(data, bytes, pixels.get(), max_w, max_h, &w, &h, true) && w > 0 && h > 0)
+            return ESP_OK;
+        // A damaged initial frame must not determine the size of all later frames.
+        if (first) pixels.reset();
+        w = h = 0;
+        return ESP_FAIL;
+    }
+};
+
+void resize_rgb565_viewport(const uint16_t *src, int src_w, int src_h, uint16_t *dst, const Viewport &vp,
+                            bool round_corners)
 {
     if (!src || !dst || src_w <= 0 || src_h <= 0 || vp.dst_w <= 0 || vp.dst_h <= 0) return;
     const int cw = vp.crop_w > 0 ? vp.crop_w : src_w;
     const int ch = vp.crop_h > 0 ? vp.crop_h : src_h;
-    if (vp.crop_x == 0 && vp.crop_y == 0 && cw == src_w && ch == src_h &&
-            vp.dst_w == src_w && vp.dst_h == src_h) {
+    if (vp.crop_x == 0 && vp.crop_y == 0 && cw == src_w && ch == src_h && vp.dst_w == src_w && vp.dst_h == src_h) {
         std::memcpy(dst, src, static_cast<size_t>(vp.dst_w) * vp.dst_h * sizeof(uint16_t));
     } else {
-        const uint32_t step_x = (static_cast<uint32_t>(cw) << 16) / static_cast<uint32_t>(vp.dst_w);
-        const uint32_t step_y = (static_cast<uint32_t>(ch) << 16) / static_cast<uint32_t>(vp.dst_h);
-        uint32_t fy = static_cast<uint32_t>(vp.crop_y) << 16;
-        for (int dy = 0; dy < vp.dst_h; ++dy) {
-            const int sy = std::min(src_h - 1, static_cast<int>(fy >> 16));
-            const uint16_t *srow = src + sy * src_w;
-            uint16_t *drow = dst + dy * vp.dst_w;
-            uint32_t fx = static_cast<uint32_t>(vp.crop_x) << 16;
-            for (int dx = 0; dx < vp.dst_w; ++dx) {
-                const int sx = std::min(src_w - 1, static_cast<int>(fx >> 16));
-                drow[dx] = srow[sx];
-                fx += step_x;
-            }
-            fy += step_y;
-        }
+        if (vp.crop_x < 0 || vp.crop_y < 0 || cw > src_w - vp.crop_x || ch > src_h - vp.crop_y) return;
+        media_resample::video(src + vp.crop_y * src_w + vp.crop_x, src_w, cw, ch, dst, vp.dst_w, vp.dst_h);
     }
     if (round_corners && vp.dst_w < 350 && vp.dst_h < 350) {
         round_rect_corners_rgb565(dst, vp.dst_w, vp.dst_h, 10, 0x0000);
@@ -249,8 +299,8 @@ FastI420Luts *get_i420_luts()
     return s_luts;
 }
 
-void convert_i420_to_rgb565_viewport(const uint8_t *i420, int src_w, int src_h,
-                                     uint16_t *dst, const Viewport &vp, bool round_corners)
+void convert_i420_to_rgb565_viewport(const uint8_t *i420, int src_w, int src_h, uint16_t *dst, const Viewport &vp,
+                                     bool round_corners)
 {
     if (!i420 || !dst || src_w <= 0 || src_h <= 0 || vp.dst_w <= 0 || vp.dst_h <= 0) return;
     const int cw = vp.crop_w > 0 ? vp.crop_w : src_w;
@@ -261,74 +311,45 @@ void convert_i420_to_rgb565_viewport(const uint8_t *i420, int src_w, int src_h,
     const uint8_t *u_plane = y_plane + src_w * src_h;
     const uint8_t *v_plane = u_plane + uv_w * uv_h;
 
-    const uint32_t step_x = (static_cast<uint32_t>(cw) << 16) / static_cast<uint32_t>(vp.dst_w);
-    const uint32_t step_y = (static_cast<uint32_t>(ch) << 16) / static_cast<uint32_t>(vp.dst_h);
-
+    if (cw < 2 || ch < 2 || vp.crop_x < 0 || vp.crop_y < 0 || cw > src_w - vp.crop_x || ch > src_h - vp.crop_y ||
+        vp.dst_w > kRoundScreenSize || vp.dst_h > kRoundScreenSize)
+        return;
+    // Precompute the horizontal taps once per frame. The I420 chroma planes are
+    // half resolution. Sample them at the same centre as the filtered luma.
+    media_resample::Tap columns[kRoundScreenSize];
+    uint16_t line[kRoundScreenSize];
+    for (int x = 0; x < vp.dst_w; ++x) columns[x] = media_resample::tap(x, vp.dst_w, vp.crop_x, cw);
     const FastI420Luts *luts = get_i420_luts();
-    if (luts && vp.dst_w <= kRoundScreenSize && vp.dst_h <= kRoundScreenSize) {
-        uint16_t x_y[kRoundScreenSize];
-        uint16_t x_uv[kRoundScreenSize];
-        uint16_t line[kRoundScreenSize];
-        uint32_t fx = static_cast<uint32_t>(vp.crop_x) << 16;
-        for (int dx = 0; dx < vp.dst_w; ++dx) {
-            const int sx = std::min(src_w - 1, static_cast<int>(fx >> 16));
-            x_y[dx] = static_cast<uint16_t>(sx);
-            x_uv[dx] = static_cast<uint16_t>(sx >> 1);
-            fx += step_x;
+    const bool circle = luts && vp.dst_w == kRoundScreenSize && vp.dst_h == kRoundScreenSize;
+    for (int dy = 0; dy < vp.dst_h; ++dy) {
+        const auto row = media_resample::tap(dy, vp.dst_h, vp.crop_y, ch);
+        const auto *above = y_plane + row.first * src_w;
+        const int uv_off = (row.nearest() >> 1) * uv_w;
+        const auto *u_row = u_plane + uv_off;
+        const auto *v_row = v_plane + uv_off;
+        const int x0 = circle ? luts->circle_x0[dy] : 0;
+        const int x1 = circle ? luts->circle_x1[dy] : vp.dst_w;
+        if (circle) {
+            std::fill(line, line + x0, 0);
+            std::fill(line + x1, line + vp.dst_w, 0);
         }
-        const bool skip_corners = (vp.dst_w == kRoundScreenSize && vp.dst_h == kRoundScreenSize);
-        uint32_t fy = static_cast<uint32_t>(vp.crop_y) << 16;
-        for (int dy = 0; dy < vp.dst_h; ++dy) {
-            const int sy = std::min(src_h - 1, static_cast<int>(fy >> 16));
-            const int sy_uv = std::min(uv_h - 1, sy >> 1);
-            const uint8_t *y_row = y_plane + sy * src_w;
-            const uint8_t *u_row = u_plane + sy_uv * uv_w;
-            const uint8_t *v_row = v_plane + sy_uv * uv_w;
-            uint16_t *drow = dst + dy * vp.dst_w;
-            const int x0 = skip_corners ? static_cast<int>(luts->circle_x0[dy]) : 0;
-            const int x1 = skip_corners ? static_cast<int>(luts->circle_x1[dy]) : vp.dst_w;
-            for (int dx = x0; dx < x1; ++dx) {
-                const int yv = luts->y_tab[y_row[x_y[dx]]];
-                const int u = u_row[x_uv[dx]];
-                const int v = v_row[x_uv[dx]];
+        for (int dx = x0; dx < x1; ++dx) {
+            const auto col = columns[dx];
+            const int y = media_resample::luma(above, above + src_w, col, row.frac);
+            const int uv = col.nearest() >> 1;
+            const int u = u_row[uv], v = v_row[uv];
+            if (luts) {
+                const int yv = luts->y_tab[y];
                 line[dx] = luts->clip_r5[yv + luts->vr_tab[v]] |
                            luts->clip_g6[yv + luts->ug_tab[u] + luts->vg_tab[v]] |
                            luts->clip_b5[yv + luts->ub_tab[u]];
+            } else {
+                const int c = 298 * std::max(0, y - 16) + 128;
+                line[dx] = pack_rgb565((c + 409 * (v - 128)) >> 8, (c - 100 * (u - 128) - 208 * (v - 128)) >> 8,
+                                       (c + 516 * (u - 128)) >> 8);
             }
-            if (x1 > x0) {
-                std::memcpy(drow + x0, line + x0, static_cast<size_t>(x1 - x0) * sizeof(uint16_t));
-            }
-            if (skip_corners) {
-                if (x0 > 0) std::memset(drow, 0, static_cast<size_t>(x0) * sizeof(uint16_t));
-                if (x1 < vp.dst_w) std::memset(drow + x1, 0, static_cast<size_t>(vp.dst_w - x1) * sizeof(uint16_t));
-            }
-            fy += step_y;
         }
-    } else {
-        uint32_t fy = static_cast<uint32_t>(vp.crop_y) << 16;
-        for (int dy = 0; dy < vp.dst_h; ++dy) {
-            const int sy = std::min(src_h - 1, static_cast<int>(fy >> 16));
-            const int sy_uv = std::min(uv_h - 1, sy >> 1);
-            const uint8_t *y_row = y_plane + sy * src_w;
-            const uint8_t *u_row = u_plane + sy_uv * uv_w;
-            const uint8_t *v_row = v_plane + sy_uv * uv_w;
-            uint16_t *drow = dst + dy * vp.dst_w;
-            uint32_t fx = static_cast<uint32_t>(vp.crop_x) << 16;
-            for (int dx = 0; dx < vp.dst_w; ++dx) {
-                const int sx = std::min(src_w - 1, static_cast<int>(fx >> 16));
-                const int sx_uv = sx >> 1;
-                const int c = static_cast<int>(y_row[sx]) - 16;
-                const int d = static_cast<int>(u_row[sx_uv]) - 128;
-                const int e = static_cast<int>(v_row[sx_uv]) - 128;
-                const int c298 = 298 * (c < 0 ? 0 : c);
-                const int r = (c298 + 409 * e + 128) >> 8;
-                const int g = (c298 - 100 * d - 208 * e + 128) >> 8;
-                const int b = (c298 + 516 * d + 128) >> 8;
-                drow[dx] = pack_rgb565(r, g, b);
-                fx += step_x;
-            }
-            fy += step_y;
-        }
+        std::memcpy(dst + dy * vp.dst_w, line, vp.dst_w * sizeof(*line));
     }
 
     if (round_corners && vp.dst_w < 350 && vp.dst_h < 350) {
@@ -336,20 +357,33 @@ void convert_i420_to_rgb565_viewport(const uint8_t *i420, int src_w, int src_h,
     }
 }
 
-// Temporarily suspend background XiaoZhi AFE during full-screen video playback so Core 1
-// runs H.264 decode + LVGL at full FPS, and automatically restore XiaoZhi on pause/stop/exit.
+// Detached decoders can overlap while switching clips. Restore only a suspension
+// actually acquired by video, and only after the last decoder and call have left.
+std::mutex video_boost_mutex;
+unsigned video_boost_users = 0;
+bool video_agent_suspended = false;
+
+bool video_output_blocked()
+{
+    return watch_audio::playback_focus.video_blocked() || watch_intercom::foreground_call();
+}
+
 class ScopedVideoPerfBoost {
 public:
     ScopedVideoPerfBoost()
     {
         using Agent = esp_brookesia::service::helper::AgentManager;
-        if (watch_intercom::busy() || !Agent::is_running()) return;
+        std::lock_guard lock(video_boost_mutex);
+        ++video_boost_users;
+        if (video_agent_suspended || watch_intercom::busy() || !Agent::is_running()) return;
+        std::unique_lock voice(watch_audio::voice_session_mutex, std::try_to_lock);
+        if (!voice.owns_lock() || watch_intercom::busy()) return;
         const auto st = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
         if (st && !*st) {
             (void)Agent::call_function_sync(Agent::FunctionId::Suspend);
             const auto after = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
             if (after && *after) {
-                suspended_by_us_ = true;
+                video_agent_suspended = true;
                 ESP_LOGI(TAG, "Video playback boosted: suspended background XiaoZhi AFE");
             }
         }
@@ -357,21 +391,12 @@ public:
 
     ~ScopedVideoPerfBoost()
     {
-        using Agent = esp_brookesia::service::helper::AgentManager;
-        if (!suspended_by_us_ || watch_intercom::busy() || !Agent::is_running()) return;
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            (void)Agent::call_function_sync(Agent::FunctionId::Resume);
-            const auto st = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
-            if (st && !*st) {
-                ESP_LOGI(TAG, "Video playback ended: restored background XiaoZhi AFE");
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(100));
+        {
+            std::lock_guard lock(video_boost_mutex);
+            if (--video_boost_users) return;
         }
+        restore_video_agent_if_idle();
     }
-
-private:
-    bool suspended_by_us_ = false;
 };
 
 /* Run a callable strictly on Core 1 (ESP32-S31 PIE SIMD instructions only exist on Core 1). */
@@ -787,6 +812,29 @@ bool decode_mp4_first_frame_on_core1(const char *path, uint16_t *dst_rgb565,
 
 } // namespace
 
+void restore_video_agent_if_idle()
+{
+    using Agent = esp_brookesia::service::helper::AgentManager;
+    std::lock_guard lock(video_boost_mutex);
+    if (video_boost_users || !video_agent_suspended || watch_intercom::busy()) return;
+    std::lock_guard voice(watch_audio::voice_session_mutex);
+    if (watch_intercom::busy()) return;
+    if (!Agent::is_running()) {
+        video_agent_suspended = false;
+        return;
+    }
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        (void)Agent::call_function_sync(Agent::FunctionId::Resume);
+        const auto st = Agent::call_function_sync<bool>(Agent::FunctionId::GetSuspendStatus);
+        if (st && !*st) {
+            video_agent_suspended = false;
+            ESP_LOGI(TAG, "Video playback ended: restored background XiaoZhi AFE");
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
 bool is_mp4_file(const char *name)
 {
     return has_ext_ci(name, ".mp4") || has_ext_ci(name, ".m4v") || has_ext_ci(name, ".mov");
@@ -870,28 +918,31 @@ std::time_t read_mp4_box_time(FILE *file, long payload, long box_end)
 std::time_t media_file_time(const char *path, std::time_t modified_at)
 {
     if (valid_media_time(modified_at)) return modified_at;
-    if (!is_mp4_file(path)) return 0;
-    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path, "rb"), std::fclose);
-    if (!file) return 0;
-    long movie_start = 0, movie_end = 0, payload = 0, box_end = 0;
-    if (!find_mp4_movie(file.get(), movie_start, movie_end)) return 0;
-    if (find_mp4_box(file.get(), movie_start, movie_end, "mvhd", payload, box_end)) {
-        if (const auto time = read_mp4_box_time(file.get(), payload, box_end)) return time;
-    }
+    if (path && is_mp4_file(path)) {
+        std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path, "rb"), std::fclose);
+        if (file) {
+            long movie_start = 0, movie_end = 0, payload = 0, box_end = 0;
+            if (find_mp4_movie(file.get(), movie_start, movie_end)) {
+                if (find_mp4_box(file.get(), movie_start, movie_end, "mvhd", payload, box_end)) {
+                    if (const auto time = read_mp4_box_time(file.get(), payload, box_end)) return time;
+                }
 
-    long track_start = 0, track_end = 0;
-    for (long next = movie_start;
-            find_mp4_box(file.get(), next, movie_end, "trak", track_start, track_end);
-            next = track_end) {
-        if (find_mp4_box(file.get(), track_start, track_end, "tkhd", payload, box_end)) {
-            if (const auto time = read_mp4_box_time(file.get(), payload, box_end)) return time;
-        }
-        if (find_mp4_box(file.get(), track_start, track_end, "mdia", payload, box_end) &&
-                find_mp4_box(file.get(), payload, box_end, "mdhd", payload, box_end)) {
-            if (const auto time = read_mp4_box_time(file.get(), payload, box_end)) return time;
+                long track_start = 0, track_end = 0;
+                for (long next = movie_start;
+                        find_mp4_box(file.get(), next, movie_end, "trak", track_start, track_end);
+                        next = track_end) {
+                    if (find_mp4_box(file.get(), track_start, track_end, "tkhd", payload, box_end)) {
+                        if (const auto time = read_mp4_box_time(file.get(), payload, box_end)) return time;
+                    }
+                    if (find_mp4_box(file.get(), track_start, track_end, "mdia", payload, box_end) &&
+                            find_mp4_box(file.get(), payload, box_end, "mdhd", payload, box_end)) {
+                        if (const auto time = read_mp4_box_time(file.get(), payload, box_end)) return time;
+                    }
+                }
+            }
         }
     }
-    return 0;
+    return path ? media_sort::parse_filename_media_time(path) : 0;
 }
 
 bool set_mp4_recording_time(const char *path, std::time_t captured_at)
@@ -906,12 +957,14 @@ bool set_mp4_recording_time(const char *path, std::time_t captured_at)
     uint64_t stamp = kMp4EpochOffset + static_cast<uint64_t>(captured_at);
     bool written = false;
     if (width == 8 || (width == 4 && stamp <= UINT32_MAX)) {
-        uint8_t bytes[8];
+        uint8_t bytes[16];
+        uint64_t v = stamp;
         for (size_t i = width; i > 0; --i) {
-            bytes[i - 1] = static_cast<uint8_t>(stamp);
-            stamp >>= 8;
+            bytes[i - 1] = static_cast<uint8_t>(v);
+            v >>= 8;
         }
-        written = std::fwrite(bytes, 1, width, file) == width;
+        std::memcpy(bytes + width, bytes, width);
+        written = std::fwrite(bytes, 1, 2 * width, file) == 2 * width;
     }
     return std::fclose(file) == 0 && written;
 }
@@ -1124,7 +1177,9 @@ bool VideoPlayer::start(FitMode mode, FrameCallback on_frame, ErrorCallback on_e
     // Pin strictly to Core 1 so ESP32-S31 PIE SIMD H.264 assembly executes safely.
     // Give full-screen playback priority 8 (below LVGL 10 / swdraw 9) for smooth 25 FPS pacing.
     const UBaseType_t priority = on_end_ ? 8 : 7;
+    watch_audio::decoder_owner(true);
     if (watch_tasks::start_detached(worker_entry, "mp4_play", 32 * 1024, holder, priority, 1) != pdPASS) {
+        watch_audio::decoder_owner(false);
         delete holder;
         running_.store(false, std::memory_order_release);
         return false;
@@ -1167,7 +1222,12 @@ void VideoPlayer::set_fit_mode(FitMode mode)
 void VideoPlayer::worker_entry(void *arg)
 {
     std::unique_ptr<std::shared_ptr<VideoPlayer>> holder(static_cast<std::shared_ptr<VideoPlayer> *>(arg));
-    (*holder)->run_worker();
+    if (!(*holder)->stop_req_.load() && watch_audio::sync_focus()) {
+        (*holder)->run_worker();
+    } else if (!(*holder)->stop_req_.load() && (*holder)->on_error_) {
+        (*holder)->on_error_("音频暂不可用");
+    }
+    watch_audio::decoder_owner(false);
     (*holder)->running_.store(false, std::memory_order_release);
 }
 
@@ -1218,7 +1278,8 @@ void write_pcm16_to_dac_48k(esp_brookesia::hal::audio::CodecPlayerIface *player,
 {
     if (!player || !pcm || total_samples == 0 || src_rate == 0 || src_ch == 0) return;
     const auto &svc = GeneralServices::get_instance();
-    if (svc.is_muted() || svc.user_volume(60) == 0 || watch_alarm::AlarmManager::get_instance().is_ringing()) {
+    if (video_output_blocked() || svc.is_muted() || svc.user_volume(60) == 0 ||
+        watch_alarm::AlarmManager::get_instance().is_ringing()) {
         prev_l = prev_r = 0;
         return;
     }
@@ -1260,6 +1321,7 @@ void write_pcm16_to_dac_48k(esp_brookesia::hal::audio::CodecPlayerIface *player,
             prev_r = sr;
             pos_q16 += step_q16;
         }
+        if (video_output_blocked()) return;
         (void)player->write_data(reinterpret_cast<const uint8_t *>(out_buf), oidx * sizeof(int32_t));
         produced += batch;
     }
@@ -1280,7 +1342,7 @@ void video_audio_worker(void *arg)
     int32_t prev_l = 0, prev_r = 0;
 
     while (!ctx->stop.load(std::memory_order_acquire)) {
-        if (ctx->paused && ctx->paused->load(std::memory_order_acquire)) {
+        if (video_output_blocked() || (ctx->paused && ctx->paused->load(std::memory_order_acquire))) {
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
@@ -1401,8 +1463,8 @@ void VideoPlayer::run_mp4_loop()
                                ? esp_extractor_parse_stream(ext)
                                : open_err;
     if (open_err != ESP_EXTRACTOR_ERR_OK || !ext || parse_err != ESP_EXTRACTOR_ERR_OK) {
-        ESP_LOGW(TAG, "MP4 parse failed: %s (size=%lu, open=%d, parse=%d)",
-                 path_.c_str(), static_cast<unsigned long>(fctx.file_size),
+        ESP_LOGW(TAG, "MP4 parse failed (size=%lu, open=%d, parse=%d)",
+                 static_cast<unsigned long>(fctx.file_size),
                  static_cast<int>(open_err), static_cast<int>(parse_err));
         if (ext) esp_extractor_close(ext);
         std::fclose(fctx.fp);
@@ -1436,13 +1498,8 @@ void VideoPlayer::run_mp4_loop()
         if (esp_extractor_get_stream_info(ext, ESP_EXTRACTOR_STREAM_TYPE_AUDIO, 0, &ainfo) == ESP_EXTRACTOR_ERR_OK &&
                 (ainfo.audio_info.format == ESP_EXTRACTOR_AUDIO_FORMAT_AAC ||
                  ainfo.audio_info.format == ESP_EXTRACTOR_AUDIO_FORMAT_PCM)) {
-            auto &music = media::MusicSession::get_instance();
-            const auto msnap = music.snapshot(false);
-            if (msnap.state == media::PlayStatus::Playing || msnap.state == media::PlayStatus::Buffering) {
-                (void)music.control("pause");
-            }
             auto player = esp_brookesia::hal::acquire_first_interface<esp_brookesia::hal::audio::CodecPlayerIface>();
-            if (player && player->open({32, 2, 48000})) {
+            if (!stop_req_.load(std::memory_order_acquire) && player && player->open({32, 2, 48000})) {
                 audio_ctx = std::make_unique<VideoAudioContext>();
                 audio_ctx->player_hold = std::move(player);
                 audio_ctx->player = audio_ctx->player_hold.operator->();
@@ -1487,7 +1544,6 @@ void VideoPlayer::run_mp4_loop()
             audio_ctx->queue = nullptr;
         }
         if (audio_ctx->player_opened && audio_ctx->player) {
-            audio_ctx->player->set_playback_silenced(false);
             audio_ctx->player->close();
             audio_ctx->player_opened = false;
         }
@@ -1500,13 +1556,13 @@ void VideoPlayer::run_mp4_loop()
     src_w_.store(vinfo.video_info.width, std::memory_order_release);
     src_h_.store(vinfo.video_info.height, std::memory_order_release);
 
-    ESP_LOGI(TAG, "MP4 opened: %s (%ux%u, fmt=0x%08lx, dur=%lu ms, fps=%u, audio=%u/%d)",
-             path_.c_str(), vinfo.video_info.width, vinfo.video_info.height,
+    ESP_LOGI(TAG, "MP4 opened (%ux%u, fmt=0x%08lx, dur=%lu ms, fps=%u, audio=%u/%d)",
+             vinfo.video_info.width, vinfo.video_info.height,
              static_cast<unsigned long>(vfmt), static_cast<unsigned long>(dur_ms),
              vinfo.video_info.fps, anum, audio_worker ? 1 : 0);
 
     esp_h264_dec_handle_t h264_dec = nullptr;
-    uint16_t *jpeg_tmp = nullptr;
+    MjpegSurface jpeg;
     std::vector<uint8_t> spec_annexb;
     std::vector<uint8_t> sample_annexb;
 
@@ -1533,8 +1589,6 @@ void VideoPlayer::run_mp4_loop()
         return true;
     };
 
-    int jpeg_tmp_w = kRoundScreenSize;
-    int jpeg_tmp_h = kRoundScreenSize;
     if (vfmt == ESP_EXTRACTOR_VIDEO_FORMAT_H264) {
         parse_h264_spec_to_annexb(vinfo.spec_info, vinfo.spec_info_len, spec_annexb);
         if (!init_h264_decoder()) {
@@ -1545,22 +1599,7 @@ void VideoPlayer::run_mp4_loop()
             if (on_error_) on_error_("H.264 解码器初始化失败");
             return;
         }
-    } else if (vfmt == ESP_EXTRACTOR_VIDEO_FORMAT_MJPEG) {
-        jpeg_tmp_w = std::clamp<int>(vinfo.video_info.width > 0 ? vinfo.video_info.width : kRoundScreenSize,
-                                     kRoundScreenSize, 640);
-        jpeg_tmp_h = std::clamp<int>(vinfo.video_info.height > 0 ? vinfo.video_info.height : kRoundScreenSize,
-                                     kRoundScreenSize, 480);
-        const size_t tmp_bytes = ((static_cast<size_t>(jpeg_tmp_w) * jpeg_tmp_h * sizeof(uint16_t)) + 63u) & ~63u;
-        jpeg_tmp = static_cast<uint16_t *>(heap_caps_aligned_alloc(64, tmp_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (!jpeg_tmp) {
-            shutdown_audio();
-            esp_extractor_close(ext);
-            std::fclose(fctx.fp);
-            heap_caps_free(fctx.io_buf);
-            if (on_error_) on_error_("内存不足");
-            return;
-        }
-    } else {
+    } else if (vfmt != ESP_EXTRACTOR_VIDEO_FORMAT_MJPEG) {
         shutdown_audio();
         esp_extractor_close(ext);
         std::fclose(fctx.fp);
@@ -1588,21 +1627,20 @@ void VideoPlayer::run_mp4_loop()
     uint8_t *last_raw = nullptr;
     size_t last_raw_cap = 0;
     int last_raw_w = 0, last_raw_h = 0;
-    bool last_raw_is_i420 = false;
     uint32_t last_shown_pts = 0;
 
     auto emit_cached_fit = [&]() {
-        if (!last_raw || last_raw_w <= 0 || last_raw_h <= 0 || !on_frame_) return;
+        if ((!last_raw && !jpeg.pixels) || last_raw_w <= 0 || last_raw_h <= 0 || !on_frame_) return;
         auto pixels = writable_frame();
         if (!pixels) return;
         const FitMode req_mode = static_cast<FitMode>(fit_mode_.load(std::memory_order_acquire));
         const FitMode eff_mode = resolve_fit_mode(last_raw_w, last_raw_h, req_mode);
         const Viewport vp = compute_round_viewport(last_raw_w, last_raw_h, eff_mode);
-        if (last_raw_is_i420) {
+        if (last_raw) {
             convert_i420_to_rgb565_viewport(last_raw, last_raw_w, last_raw_h, pixels.get(), vp,
                                              eff_mode == FitMode::AdaptiveCircle);
         } else {
-            resize_rgb565_viewport(reinterpret_cast<const uint16_t *>(last_raw), last_raw_w, last_raw_h,
+            resize_rgb565_viewport(jpeg.pixels.get(), last_raw_w, last_raw_h,
                                    pixels.get(), vp, eff_mode == FitMode::AdaptiveCircle);
         }
         const int pct = dur_ms > 0
@@ -1625,6 +1663,13 @@ void VideoPlayer::run_mp4_loop()
 
     while (!stop_req_.load(std::memory_order_acquire)) {
         if (on_sd && !storage::sd_ready()) break;
+        if (video_output_blocked()) {
+            const auto start = esp_timer_get_time();
+            while (video_output_blocked() && !stop_req_.load(std::memory_order_acquire) &&
+                   (!on_sd || storage::sd_ready())) vTaskDelay(pdMS_TO_TICKS(20));
+            clock_base_us += esp_timer_get_time() - start;
+            continue; // preserve the user's pause state and any queued seek
+        }
         const uint32_t requested = seek_request_.exchange(kNoSeek, std::memory_order_acq_rel);
         if (requested != kNoSeek) {
             const uint32_t tail_guard = fallback_frame_ms * 2;
@@ -1756,8 +1801,15 @@ void VideoPlayer::run_mp4_loop()
         uint16_t *dst = pixels.get();
         int out_w = 0, out_h = 0, sw = src_w_.load(), sh = src_h_.load();
         bool decoded = false;
-        const FitMode req_mode = static_cast<FitMode>(fit_mode_.load(std::memory_order_acquire));
-        FitMode eff_mode = resolve_fit_mode(sw, sh, req_mode);
+        FitMode eff_mode = FitMode::Auto;
+        // Consume the flag before taking the mode snapshot. Changes during rendering
+        // or the PTS wait must remain pending for a subsequent paused redraw.
+        auto frame_viewport = [&]() {
+            fit_changed_.exchange(false, std::memory_order_acq_rel);
+            eff_mode = resolve_fit_mode(sw, sh, fit_mode());
+            return compute_round_viewport(sw, sh, eff_mode);
+        };
+        esp_err_t jpeg_result = ESP_OK;
 
         if (vfmt == ESP_EXTRACTOR_VIDEO_FORMAT_H264) {
             esp_h264_dec_out_frame_t pic{};
@@ -1772,8 +1824,7 @@ void VideoPlayer::run_mp4_loop()
                     sh = res.height;
                     src_w_.store(sw, std::memory_order_release);
                     src_h_.store(sh, std::memory_order_release);
-                    eff_mode = resolve_fit_mode(sw, sh, req_mode);
-                    const Viewport vp = compute_round_viewport(sw, sh, eff_mode);
+                    const Viewport vp = frame_viewport();
                     convert_i420_to_rgb565_viewport(pic.outbuf, sw, sh, dst, vp, eff_mode == FitMode::AdaptiveCircle);
                     const size_t i420_sz = static_cast<size_t>(sw) * sh * 3 / 2;
                     if (i420_sz > last_raw_cap) {
@@ -1785,7 +1836,6 @@ void VideoPlayer::run_mp4_loop()
                         std::memcpy(last_raw, pic.outbuf, i420_sz);
                         last_raw_w = sw;
                         last_raw_h = sh;
-                        last_raw_is_i420 = true;
                     }
                     out_w = vp.dst_w;
                     out_h = vp.dst_h;
@@ -1793,28 +1843,17 @@ void VideoPlayer::run_mp4_loop()
                 }
             }
         } else {
-            int jw = 0, jh = 0;
-            if (hw_jpeg::decode_to_rgb565_ex(frame.frame_buffer, frame.frame_size, jpeg_tmp,
-                                             jpeg_tmp_w, jpeg_tmp_h, &jw, &jh, true) && jw > 0 && jh > 0) {
-                sw = jw;
-                sh = jh;
+            jpeg_result = jpeg.decode(frame.frame_buffer, frame.frame_size);
+            // A failed direct decode may have partially overwritten the previous image.
+            last_raw_w = jpeg.w;
+            last_raw_h = jpeg.h;
+            if (jpeg_result == ESP_OK) {
+                sw = jpeg.w;
+                sh = jpeg.h;
                 src_w_.store(sw, std::memory_order_release);
                 src_h_.store(sh, std::memory_order_release);
-                eff_mode = resolve_fit_mode(sw, sh, req_mode);
-                const Viewport vp = compute_round_viewport(sw, sh, eff_mode);
-                resize_rgb565_viewport(jpeg_tmp, jw, jh, dst, vp, eff_mode == FitMode::AdaptiveCircle);
-                const size_t rgb_sz = static_cast<size_t>(jw) * jh * sizeof(uint16_t);
-                if (rgb_sz > last_raw_cap) {
-                    heap_caps_free(last_raw);
-                    last_raw = static_cast<uint8_t *>(heap_caps_malloc(rgb_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-                    last_raw_cap = last_raw ? rgb_sz : 0;
-                }
-                if (last_raw && rgb_sz <= last_raw_cap) {
-                    std::memcpy(last_raw, jpeg_tmp, rgb_sz);
-                    last_raw_w = jw;
-                    last_raw_h = jh;
-                    last_raw_is_i420 = false;
-                }
+                const Viewport vp = frame_viewport();
+                resize_rgb565_viewport(jpeg.pixels.get(), sw, sh, dst, vp, eff_mode == FitMode::AdaptiveCircle);
                 out_w = vp.dst_w;
                 out_h = vp.dst_h;
                 decoded = true;
@@ -1825,6 +1864,10 @@ void VideoPlayer::run_mp4_loop()
         esp_extractor_release_frame(ext, &frame);
 
         if (!decoded) {
+            if (jpeg_result == ESP_ERR_NO_MEM) {
+                if (on_error_) on_error_("内存不足");
+                break;
+            }
             vTaskDelay(1);
             continue;
         }
@@ -1861,8 +1904,13 @@ void VideoPlayer::run_mp4_loop()
 
         if (stop_req_.load(std::memory_order_acquire)) break;
 
+        if (frame_index == 0) {
+            const bool h264 = vfmt == ESP_EXTRACTOR_VIDEO_FORMAT_H264;
+            ESP_LOGI(TAG, "MP4 %s first frame source=%dx%d decoded=%dx%d target=%dx%d",
+                     h264 ? "H264" : "MJPEG", h264 ? sw : jpeg.source_w, h264 ? sh : jpeg.source_h,
+                     sw, sh, out_w, out_h);
+        }
         ++frame_index;
-        fit_changed_.store(false, std::memory_order_relaxed);
         const uint32_t shown_pts = on_end_ ? pts_ms : (pts_ms >= first_pts ? pts_ms - first_pts : 0);
         last_shown_pts = shown_pts;
         const int pct = dur_ms > 0
@@ -1897,7 +1945,6 @@ void VideoPlayer::run_mp4_loop()
         esp_h264_dec_close(h264_dec);
         esp_h264_dec_del(h264_dec);
     }
-    heap_caps_free(jpeg_tmp);
     esp_extractor_close(ext);
     std::fclose(fctx.fp);
     heap_caps_free(fctx.io_buf);
@@ -1912,13 +1959,44 @@ void VideoPlayer::run_mjpg_loop()
         if (on_error_) on_error_("无法打开录像");
         return;
     }
-    auto *tmp = static_cast<uint16_t *>(heap_caps_aligned_alloc(
-        16, static_cast<size_t>(kRoundScreenSize) * kRoundScreenSize * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
-    if (!tmp) {
-        if (on_error_) on_error_("内存不足");
-        return;
-    }
-
+    MjpegSurface jpeg;
+    bool shown = false;
+    auto emit_frame = [&](bool looped) {
+        auto pixels = writable_frame();
+        if (!pixels) return false;
+        const int jw = jpeg.w, jh = jpeg.h;
+        fit_changed_.exchange(false, std::memory_order_acq_rel);
+        const FitMode eff_mode = resolve_fit_mode(jw, jh, fit_mode());
+        const Viewport vp = compute_round_viewport(jw, jh, eff_mode);
+        resize_rgb565_viewport(jpeg.pixels.get(), jw, jh, pixels.get(), vp, eff_mode == FitMode::AdaptiveCircle);
+        src_w_.store(jw, std::memory_order_release);
+        src_h_.store(jh, std::memory_order_release);
+        const uint32_t est_dur_ms = stream.estimated_frames > 0 ? stream.estimated_frames * 100U : 0;
+        duration_ms_.store(est_dur_ms, std::memory_order_release);
+        const int pct = stream.file_size > 0
+                            ? static_cast<int>(std::min<size_t>(100, (stream.current_offset * 100ULL) / stream.file_size))
+                            : 0;
+        VideoFrameInfo info{};
+        info.pixels = std::move(pixels);
+        info.width = vp.dst_w;
+        info.height = vp.dst_h;
+        info.src_width = jw;
+        info.src_height = jh;
+        info.pts_ms = stream.frame_index * 100U;
+        info.duration_ms = est_dur_ms;
+        info.frame_index = stream.frame_index;
+        info.progress_pct = pct;
+        info.has_audio = false;
+        info.looped = looped;
+        info.effective_fit = eff_mode;
+        if (!shown) {
+            ESP_LOGI(TAG, "MJPG first frame source=%dx%d decoded=%dx%d target=%dx%d",
+                     jpeg.source_w, jpeg.source_h, jw, jh, vp.dst_w, vp.dst_h);
+            shown = true;
+        }
+        if (on_frame_) on_frame_(info);
+        return true;
+    };
     bool reached_end = false;
     while (!stop_req_.load(std::memory_order_acquire)) {
         if (!storage::sd_ready() && stream.sd) break;
@@ -1931,53 +2009,34 @@ void VideoPlayer::run_mjpg_loop()
                 taskYIELD();
             }
             if (seek_request_.load(std::memory_order_acquire) != kNoSeek) continue;
-        } else if (paused_.load(std::memory_order_acquire)) {
+        } else if (video_output_blocked() || (paused_.load(std::memory_order_acquire) && jpeg.w > 0 && jpeg.h > 0)) {
+            if (fit_changed_.load(std::memory_order_acquire) && !emit_frame(false)) break;
             vTaskDelay(pdMS_TO_TICKS(25));
             continue;
         }
         const int64_t t0 = esp_timer_get_time();
         const uint32_t prev_idx = stream.frame_index;
-        const size_t jlen = stream.read_frame(!on_end_);
+        // Loop only after a real frame was presented. A file containing only
+        // undecodable JPEGs must signal an error even in the looping file viewer.
+        const size_t jlen = stream.read_frame(shown && !on_end_);
         if (jlen == 0) {
-            if ((stream.frame_index == 0 || std::ferror(stream.file)) && on_error_) on_error_("无法播放录像");
-            else reached_end = static_cast<bool>(on_end_) && std::feof(stream.file);
+            if (!shown || std::ferror(stream.file) || !std::feof(stream.file)) {
+                if (on_error_) on_error_("无法播放录像");
+            } else {
+                reached_end = static_cast<bool>(on_end_);
+            }
             break;
         }
-        int jw = 0, jh = 0;
-        if (hw_jpeg::decode_to_rgb565(stream.jpeg, jlen, tmp, kRoundScreenSize, kRoundScreenSize, &jw, &jh) &&
-                jw > 0 && jh > 0) {
-            const FitMode req_mode = static_cast<FitMode>(fit_mode_.load(std::memory_order_acquire));
-            const FitMode eff_mode = resolve_fit_mode(jw, jh, req_mode);
-            const Viewport vp = compute_round_viewport(jw, jh, eff_mode);
-            auto pixels = writable_frame();
-            if (!pixels) break;
-            resize_rgb565_viewport(tmp, jw, jh, pixels.get(), vp, eff_mode == FitMode::AdaptiveCircle);
-            src_w_.store(jw, std::memory_order_release);
-            src_h_.store(jh, std::memory_order_release);
-            const uint32_t est_dur_ms = stream.estimated_frames > 0 ? stream.estimated_frames * 100U : 0;
-            duration_ms_.store(est_dur_ms, std::memory_order_release);
-            const int pct = stream.file_size > 0
-                                ? static_cast<int>(std::min<size_t>(100, (stream.current_offset * 100ULL) / stream.file_size))
-                                : 0;
-            VideoFrameInfo info{};
-            info.pixels = std::move(pixels);
-            info.width = vp.dst_w;
-            info.height = vp.dst_h;
-            info.src_width = jw;
-            info.src_height = jh;
-            info.pts_ms = stream.frame_index * 100U;
-            info.duration_ms = est_dur_ms;
-            info.frame_index = stream.frame_index;
-            info.progress_pct = pct;
-            info.has_audio = false;
-            info.looped = (stream.frame_index < prev_idx);
-            info.effective_fit = eff_mode;
-            if (on_frame_) on_frame_(info);
+        const auto result = jpeg.decode(stream.jpeg, jlen);
+        if (result == ESP_OK) {
+            if (!emit_frame(stream.frame_index < prev_idx)) break;
+        } else if (result == ESP_ERR_NO_MEM) {
+            if (on_error_) on_error_("内存不足");
+            break;
         }
         const int64_t spent_ms = (esp_timer_get_time() - t0) / 1000LL;
         vTaskDelay(pdMS_TO_TICKS(spent_ms < 95 ? 95 - spent_ms : 5));
     }
-    heap_caps_free(tmp);
     if (reached_end && !stop_req_.load(std::memory_order_acquire)) on_end_();
 }
 

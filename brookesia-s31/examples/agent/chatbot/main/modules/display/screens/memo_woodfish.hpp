@@ -20,6 +20,7 @@ public:
 
     bool on_enter(const std::string &from_state, const std::string &action) override;
     bool on_exit(const std::string &to_state, const std::string &action) override;
+    lv_obj_t *root_obj() const { return root_; }
 
 private:
     enum class VoiceUiState { Idle, Listening, Recognizing, Notice };
@@ -75,6 +76,7 @@ public:
 
     bool on_enter(const std::string &from_state, const std::string &action) override;
     bool on_exit(const std::string &to_state, const std::string &action) override;
+    lv_obj_t *root_obj() const { return root_; }
 
 private:
     static constexpr int kFloatSlots = 4;

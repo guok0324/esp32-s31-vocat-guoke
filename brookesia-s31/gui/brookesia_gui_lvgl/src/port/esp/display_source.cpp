@@ -9,11 +9,18 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "esp_lv_adapter.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "esp_log.h"
+#include "esp_timer.h"
 #include "brookesia/hal_interface.hpp"
 #include "brookesia/lib_utils/function_guard.hpp"
 #include "brookesia/service_display.hpp"
@@ -74,6 +81,71 @@ const char *tear_avoid_mode_to_name(esp_lv_adapter_tear_avoid_mode_t mode)
         return "DOUBLE_PARTIAL";
     default:
         return "UNKNOWN";
+    }
+}
+
+inline void copy_rgb565_bswap16(uint8_t *dst, const uint8_t *src, size_t bytes)
+{
+    if ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0 && (reinterpret_cast<uintptr_t>(src) & 3u) == 0) {
+        auto *d32 = reinterpret_cast<uint32_t *>(dst);
+        const auto *s32 = reinterpret_cast<const uint32_t *>(src);
+        size_t words = bytes >> 2;
+        while (words >= 4) {
+            const uint32_t w0 = s32[0];
+            const uint32_t w1 = s32[1];
+            const uint32_t w2 = s32[2];
+            const uint32_t w3 = s32[3];
+            d32[0] = ((w0 & 0x00FF00FFu) << 8) | ((w0 >> 8) & 0x00FF00FFu);
+            d32[1] = ((w1 & 0x00FF00FFu) << 8) | ((w1 >> 8) & 0x00FF00FFu);
+            d32[2] = ((w2 & 0x00FF00FFu) << 8) | ((w2 >> 8) & 0x00FF00FFu);
+            d32[3] = ((w3 & 0x00FF00FFu) << 8) | ((w3 >> 8) & 0x00FF00FFu);
+            s32 += 4;
+            d32 += 4;
+            words -= 4;
+        }
+        while (words--) {
+            const uint32_t w = *s32++;
+            *d32++ = ((w & 0x00FF00FFu) << 8) | ((w >> 8) & 0x00FF00FFu);
+        }
+        if (bytes & 2u) {
+            uint16_t px = 0;
+            std::memcpy(&px, s32, 2);
+            px = __builtin_bswap16(px);
+            std::memcpy(d32, &px, 2);
+        }
+        return;
+    }
+    size_t count = bytes >> 1;
+    while (count--) {
+        uint16_t px = 0;
+        std::memcpy(&px, src, 2);
+        px = __builtin_bswap16(px);
+        std::memcpy(dst, &px, 2);
+        src += 2;
+        dst += 2;
+    }
+}
+
+inline void copy_rows_to_stage(uint8_t *dst, const uint8_t *src, size_t row_bytes,
+                               size_t src_stride, int rows, bool bswap16)
+{
+    if (src_stride <= row_bytes) {
+        const size_t total = static_cast<size_t>(rows) * row_bytes;
+        if (bswap16) {
+            copy_rgb565_bswap16(dst, src, total);
+        } else {
+            std::memcpy(dst, src, total);
+        }
+        return;
+    }
+    for (int r = 0; r < rows; ++r) {
+        if (bswap16) {
+            copy_rgb565_bswap16(dst, src, row_bytes);
+        } else {
+            std::memcpy(dst, src, row_bytes);
+        }
+        dst += row_bytes;
+        src += src_stride;
     }
 }
 
@@ -178,6 +250,32 @@ private:
         lv_display_t *disp, esp_lcd_panel_handle_t panel, int x_start, int y_start, int x_end, int y_end,
         const void *color_map, void *user_ctx
     );
+    static void spi_pipeline_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map);
+    esp_err_t flush_spi_bitmap(
+        lv_display_t *disp, int x_start, int y_start, int x_end, int y_end,
+        const uint8_t *src, size_t src_stride, bool bswap16
+    );
+    // The LVGL thread owns pending_, and may publish exactly one borrowed
+    // buffer. The other buffer is rendered while HAL drains each internal strip.
+    struct Transfer {
+        int x1, y1, x2, y2;
+        const uint8_t *pixels;
+        size_t src_stride;
+        uint32_t epoch;
+        bool bswap16;
+    } transfer_{};
+    std::atomic<uint32_t> source_epoch_{0};
+    TaskHandle_t sender_ = nullptr;
+    SemaphoreHandle_t ready_ = nullptr;
+    SemaphoreHandle_t done_ = nullptr;
+    SemaphoreHandle_t strip_done_ = nullptr;
+    std::atomic<uint32_t> sender_inflight_{0};
+    bool fused_swap_flush_ = false;
+    bool pending_ = false;
+    void start_sender();
+    void wait_sender();
+    void stop_sender();
+    static void send_loop(void *context);
     DisplaySourceConfig config_{};
     std::atomic<bool> sync_first_spi_flush_{false};
     bool spi_without_panel_buffers_ = false;
@@ -247,7 +345,9 @@ bool DisplaySource::refresh_sync()
     impl_->sync_refresh_completed_ = false;
     impl_->sync_refresh_failed_ = false;
     lv_obj_invalidate(lv_display_get_layer_top(disp));
-    lv_refr_now(disp);
+    // A forced transfer at a page boundary must not advance animations or
+    // re-enter their completion callbacks (lv_refr_now also ticks animations).
+    if (auto *timer = lv_display_get_refr_timer(disp)) lv_display_refr_timer(timer);
     impl_->sync_refresh_ = false;
     return !impl_->spi_without_panel_buffers_ || (impl_->sync_refresh_completed_ && !impl_->sync_refresh_failed_);
 }
@@ -316,6 +416,11 @@ bool DisplaySourceImpl::start(const DisplaySourceConfig &config)
 void DisplaySourceImpl::stop()
 {
     source_state_connection_.disconnect();
+    if (sender_) {
+        lock_thread();
+        stop_sender();
+        unlock_thread();
+    }
     (void)unregister_panel_event_bridge();
 
     if (is_timer_managed_by_port()) {
@@ -597,7 +702,14 @@ bool DisplaySourceImpl::start_lvgl_adapter(const DisplaySourceConfig &config)
         }
         if (spi_without_panel_buffers) {
             if (state == DisplayService::SourceState::Dummy) {
+                source_epoch_.fetch_add(1, std::memory_order_release);
                 sync_first_spi_flush_.store(true, std::memory_order_release);
+                // Drain any in-flight ping-pong SPI DMA strip before Emote is granted the panel.
+                const int64_t deadline = esp_timer_get_time() + 50000LL;
+                while (sender_inflight_.load(std::memory_order_acquire) > 0 &&
+                       esp_timer_get_time() < deadline) {
+                    vTaskDelay(1);
+                }
             }
             return;
         }
@@ -627,7 +739,16 @@ bool DisplaySourceImpl::start_lvgl_adapter(const DisplaySourceConfig &config)
         "Failed to subscribe Display SourceStateChanged for LVGL source"
     );
 
-    BROOKESIA_CHECK_ESP_ERR_RETURN(esp_lv_adapter_start(), false, "Failed to start LVGL adapter");
+    if (spi_without_panel_buffers && config.spi_staging && config.spi_staging_bytes &&
+        config.spi_transfer_core >= 0 && config.require_double_buffer && lv_display_is_double_buffered(display_) &&
+        !lv_display_get_driver_data(display_) && pixel_format_ == PixelFormat::RGB565) {
+        start_sender();
+    }
+    if (esp_lv_adapter_start() != ESP_OK) {
+        stop_sender();
+        BROOKESIA_LOGE("Failed to start LVGL adapter");
+        return false;
+    }
 
     return true;
 }
@@ -709,6 +830,17 @@ bool DisplaySourceImpl::panel_event_callback(uint8_t event, bool in_isr, void *u
     auto event_type = static_cast<hal::display::PanelIface::EventType>(event);
     switch (event_type) {
     case hal::display::PanelIface::EventType::ColorTransDone: {
+        uint32_t sender_cur = self->sender_inflight_.load(std::memory_order_acquire);
+        while (sender_cur > 0) {
+            if (self->sender_inflight_.compare_exchange_weak(
+                    sender_cur, sender_cur - 1, std::memory_order_acq_rel)) {
+                BaseType_t wake = pdFALSE;
+                if (self->strip_done_) {
+                    xSemaphoreGiveFromISR(self->strip_done_, &wake);
+                }
+                return wake == pdTRUE;
+            }
+        }
         uint32_t cur = self->lvgl_async_inflight_.load(std::memory_order_acquire);
         while (cur > 0) {
             if (self->lvgl_async_inflight_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
@@ -736,6 +868,224 @@ bool DisplaySourceImpl::panel_event_callback(uint8_t event, bool in_isr, void *u
     }
 }
 
+void DisplaySourceImpl::start_sender()
+{
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    ready_ = xSemaphoreCreateBinary();
+    done_ = xSemaphoreCreateBinary();
+    strip_done_ = xSemaphoreCreateCounting(2, 0);
+    // The sender blocks on every DMA completion. Its short copies must
+    // run between decoder bursts, below Wi-Fi, TCP/IP, Bluedroid and audio output.
+    // Never fall back to an internal stack when external memory is tight.
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+    constexpr int priority = 15;
+#else
+    constexpr int priority = 6;
+#endif
+    if (ready_ && done_ && strip_done_ && xTaskCreatePinnedToCoreWithCaps(
+            send_loop, "lcd_strip", 5120, this, priority, &sender_, config_.spi_transfer_core,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
+        lv_display_set_driver_data(display_, this);
+        lv_display_set_flush_wait_cb(display_, [](lv_display_t *disp) {
+            auto *self = static_cast<DisplaySourceImpl *>(lv_display_get_driver_data(disp));
+            self->wait_sender();
+        });
+        if (lv_display_get_color_format(display_) == LV_COLOR_FORMAT_RGB565 &&
+                lv_display_get_rotation(display_) == LV_DISPLAY_ROTATION_0) {
+            lv_display_set_flush_cb(display_, DisplaySourceImpl::spi_pipeline_flush_cb);
+            fused_swap_flush_ = true;
+        }
+        ESP_LOGI("GuiLvgl", "SPI pipeline enabled, %lu internal DMA bytes (ping-pong fused-bswap=%d), worker core %d prio=%d",
+                 static_cast<unsigned long>(config_.spi_staging_bytes), fused_swap_flush_ ? 1 : 0,
+                 config_.spi_transfer_core, priority);
+        return;
+    }
+    sender_ = nullptr;
+    stop_sender();
+    ESP_LOGW("GuiLvgl", "No SPI worker resources, using inline transfers");
+#endif
+}
+
+void DisplaySourceImpl::wait_sender()
+{
+    if (!pending_) return;
+    // The HAL bounds each transfer and drains even on timeout. A time-based
+    // early release here would let LVGL paint over pixels still being copied.
+    xSemaphoreTake(done_, portMAX_DELAY);
+    pending_ = false;
+}
+
+void DisplaySourceImpl::stop_sender()
+{
+    if (sender_) {
+        wait_sender();
+        if (fused_swap_flush_ && display_) {
+            lv_display_set_flush_cb(display_, nullptr);
+            fused_swap_flush_ = false;
+        }
+        lv_display_set_flush_wait_cb(display_, nullptr);
+        lv_display_set_driver_data(display_, nullptr);
+        lv_display_flush_ready(display_);
+        transfer_.pixels = nullptr;
+        xSemaphoreGive(ready_);
+        xSemaphoreTake(done_, portMAX_DELAY);
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        vTaskDeleteWithCaps(sender_);
+#endif
+        sender_ = nullptr;
+    }
+    if (ready_) vSemaphoreDelete(ready_);
+    if (done_) vSemaphoreDelete(done_);
+    if (strip_done_) vSemaphoreDelete(strip_done_);
+    ready_ = done_ = strip_done_ = nullptr;
+    sender_inflight_.store(0, std::memory_order_release);
+}
+
+void DisplaySourceImpl::send_loop(void *context)
+{
+    auto &self = *static_cast<DisplaySourceImpl *>(context);
+    auto *stage = self.config_.spi_staging;
+    const size_t half_bytes = (self.config_.spi_staging_bytes / 2) & ~size_t(63);
+    uint8_t *const slots[2] = {stage, stage + half_bytes};
+    uint32_t count = 0, total_us = 0, worst_us = 0, worst_strip_us = 0;
+    int64_t last_job = 0;
+    for (;;) {
+        xSemaphoreTake(self.ready_, portMAX_DELAY);
+        const auto job = self.transfer_;
+        if (!job.pixels) {
+            xSemaphoreGive(self.done_);
+            vTaskSuspend(nullptr);
+            continue;
+        }
+        const size_t stride = size_t(job.x2 - job.x1) * sizeof(uint16_t);
+        const bool use_pingpong = (self.strip_done_ != nullptr && half_bytes >= stride);
+        const int limit = static_cast<int>((use_pingpong ? half_bytes : self.config_.spi_staging_bytes) / stride);
+        const bool measure = stride * (job.y2 - job.y1) >= 90000;
+        const int64_t start = measure ? esp_timer_get_time() : 0;
+        int64_t previous = start;
+        uint32_t longest = 0;
+        int y = job.y1;
+        bool failed = false;
+
+        if (use_pingpong) {
+            while (xSemaphoreTake(self.strip_done_, 0) == pdTRUE) {}
+            int inflight = 0;
+            int slot = 0;
+            for (; y < job.y2;) {
+                // A rapid round-trip through Emote can grant LVGL again while
+                // the worker is still draining the old page. Discard its tail.
+                if (job.epoch != self.source_epoch_.load(std::memory_order_acquire)) break;
+                if (inflight == 2) {
+                    if (xSemaphoreTake(self.strip_done_, pdMS_TO_TICKS(100)) != pdTRUE) {
+                        failed = true;
+                        break;
+                    }
+                    --inflight;
+                    if (measure) {
+                        const auto now = esp_timer_get_time();
+                        longest = std::max(longest, uint32_t(now - previous));
+                        previous = now;
+                    }
+                }
+                const int rows = std::min(limit, job.y2 - y);
+                copy_rows_to_stage(slots[slot], job.pixels + size_t(y - job.y1) * job.src_stride,
+                                   stride, job.src_stride, rows, job.bswap16);
+                self.sender_inflight_.fetch_add(1, std::memory_order_acq_rel);
+                const auto ret = self.submit_frame(job.x1, y, job.x2, y + rows, slots[slot], 0);
+                if (ret != ESP_OK) {
+                    uint32_t cur = self.sender_inflight_.load(std::memory_order_acquire);
+                    while (cur > 0 && !self.sender_inflight_.compare_exchange_weak(
+                            cur, cur - 1, std::memory_order_acq_rel)) {
+                    }
+                    self.sync_first_spi_flush_.store(true, std::memory_order_release);
+                    failed = true;
+                    break;
+                }
+                ++inflight;
+                slot ^= 1;
+                y += rows;
+            }
+            while (inflight > 0) {
+                if (xSemaphoreTake(self.strip_done_, pdMS_TO_TICKS(100)) != pdTRUE) {
+                    failed = true;
+                    break;
+                }
+                --inflight;
+                if (measure) {
+                    const auto now = esp_timer_get_time();
+                    longest = std::max(longest, uint32_t(now - previous));
+                    previous = now;
+                }
+            }
+            if (failed) {
+                self.sender_inflight_.store(0, std::memory_order_release);
+                while (xSemaphoreTake(self.strip_done_, 0) == pdTRUE) {}
+                self.sync_first_spi_flush_.store(true, std::memory_order_release);
+            }
+        } else {
+            for (; y < job.y2;) {
+                if (job.epoch != self.source_epoch_.load(std::memory_order_acquire)) break;
+                const int rows = std::min(limit, job.y2 - y);
+                copy_rows_to_stage(stage, job.pixels + size_t(y - job.y1) * job.src_stride,
+                                   stride, job.src_stride, rows, job.bswap16);
+                const auto ret = self.submit_frame(job.x1, y, job.x2, y + rows, stage, 100);
+                if (ret != ESP_OK) {
+                    self.sync_first_spi_flush_.store(true, std::memory_order_release);
+                    failed = true;
+                    break;
+                }
+                y += rows;
+                if (measure) {
+                    const auto now = esp_timer_get_time();
+                    longest = std::max(longest, uint32_t(now - previous));
+                    previous = now;
+                }
+            }
+        }
+        // Release the borrowed pixels before reporting. Only sample large
+        // continuous repaints. Never log between strips of a screen.
+        xSemaphoreGive(self.done_);
+        if (!measure || failed || y != job.y2) continue;
+        if (start - last_job > 250000) count = total_us = worst_us = worst_strip_us = 0;
+        last_job = previous;
+        const auto elapsed = uint32_t(previous - start);
+        total_us += elapsed;
+        worst_us = std::max(worst_us, elapsed);
+        worst_strip_us = std::max(worst_strip_us, longest);
+        if (++count == 45) {
+            ESP_LOGI("UI_PERF", "spi_batch=45 avg_us=%u max_us=%u max_strip_us=%u",
+                     unsigned(total_us / count), unsigned(worst_us), unsigned(worst_strip_us));
+            count = total_us = worst_us = worst_strip_us = 0;
+        }
+    }
+}
+
+void DisplaySourceImpl::spi_pipeline_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    if (!disp || !area || !px_map) {
+        if (disp) lv_display_flush_ready(disp);
+        return;
+    }
+    auto *self = static_cast<DisplaySourceImpl *>(lv_display_get_driver_data(disp));
+    if (!self || esp_lv_adapter_get_dummy_draw_enabled(disp)) {
+        lv_display_flush_ready(disp);
+        return;
+    }
+    const int x_start = area->x1;
+    const int y_start = area->y1;
+    const int x_end = area->x2 + 1;
+    const int y_end = area->y2 + 1;
+    const size_t row_bytes = static_cast<size_t>(x_end - x_start) * sizeof(uint16_t);
+    const auto *buf_act = lv_display_get_buf_active(disp);
+    const size_t src_stride = (buf_act && buf_act->header.stride >= row_bytes)
+                            ? buf_act->header.stride : row_bytes;
+    const esp_err_t ret = self->flush_spi_bitmap(
+        disp, x_start, y_start, x_end, y_end, px_map, src_stride, true);
+    if (ret != ESP_OK) {
+        lv_display_flush_ready(disp);
+    }
+}
+
 esp_err_t DisplaySourceImpl::draw_bitmap_callback(
     lv_display_t *disp, esp_lcd_panel_handle_t panel, int x_start, int y_start, int x_end, int y_end,
     const void *color_map, void *user_ctx
@@ -745,41 +1095,79 @@ esp_err_t DisplaySourceImpl::draw_bitmap_callback(
 
     auto *self = static_cast<DisplaySourceImpl *>(user_ctx);
     BROOKESIA_CHECK_NULL_RETURN(self, ESP_ERR_INVALID_ARG, "LVGL Display source callback context is null");
+    const size_t row_bytes = static_cast<size_t>(x_end - x_start) * bytes_per_pixel(self->pixel_format_);
+    return self->flush_spi_bitmap(
+        disp, x_start, y_start, x_end, y_end, static_cast<const uint8_t *>(color_map), row_bytes, false);
+}
 
+esp_err_t DisplaySourceImpl::flush_spi_bitmap(
+    lv_display_t *disp, int x_start, int y_start, int x_end, int y_end,
+    const uint8_t *src, size_t src_stride, bool bswap16
+)
+{
     // An old source's SPI completion can arrive while LVGL is entering its
     // first flush. Wait for our own transfer before that buffer can be reused,
     // and gate ColorTransDone ISR notifications strictly to LVGL async flushes.
     constexpr uint32_t kFirstSpiFlushTimeoutMs = 100;
-    const bool first = self->sync_first_spi_flush_.exchange(false, std::memory_order_acq_rel);
-    const bool sync = first || self->sync_refresh_;
-    if (!sync) {
-        self->lvgl_async_inflight_.fetch_add(1, std::memory_order_acq_rel);
+    const bool first = sync_first_spi_flush_.exchange(false, std::memory_order_acq_rel);
+    const bool sync = first || sync_refresh_;
+    esp_err_t ret = ESP_OK;
+    const size_t row_bytes = static_cast<size_t>(x_end - x_start) * bytes_per_pixel(pixel_format_);
+    auto *stage = config_.spi_staging;
+    const int max_rows = stage && row_bytes ? static_cast<int>(config_.spi_staging_bytes / row_bytes) : y_end - y_start;
+    if (!src || !row_bytes || max_rows <= 0 || y_start >= y_end || (bswap16 && !stage)) {
+        ret = ESP_ERR_INVALID_ARG;
     }
-    auto ret = self->submit_frame(x_start, y_start, x_end, y_end, color_map, sync ? kFirstSpiFlushTimeoutMs : 0);
-    if (self->sync_refresh_) {
-        self->sync_refresh_failed_ |= ret != ESP_OK;
-        self->sync_refresh_completed_ |= lv_display_flush_is_last(disp);
+    if (sender_ && ret == ESP_OK && !sync) {
+        // Only the LVGL owner calls the flush/wait hooks. The worker never
+        // touches widgets, LVGL locks, or LVGL's ISR completion counter.
+        wait_sender();
+        transfer_ = {x_start, y_start, x_end, y_end, src, src_stride,
+                     source_epoch_.load(std::memory_order_acquire), bswap16};
+        pending_ = true;
+        xSemaphoreGive(ready_);
+        if (config_.on_spi_flush) config_.on_spi_flush(false);
+        return ESP_OK;
+    }
+    if (sender_ && ret == ESP_OK) {
+        // Ensure the background strip worker is idle before touching stage synchronously.
+        wait_sender();
+    }
+    for (int y = y_start; ret == ESP_OK && y < y_end;) {
+        const int rows = std::min(max_rows, y_end - y);
+        const bool async = !sync && y + rows == y_end;
+        if (stage) {
+            copy_rows_to_stage(stage, src, row_bytes, src_stride, rows, bswap16);
+        }
+        if (async) {
+            lvgl_async_inflight_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ret = submit_frame(x_start, y, x_end, y + rows, stage ? stage : src,
+                           async ? 0 : kFirstSpiFlushTimeoutMs);
+        src += static_cast<size_t>(rows) * src_stride;
+        y += rows;
+    }
+    if (sync_refresh_) {
+        sync_refresh_failed_ |= ret != ESP_OK;
+        sync_refresh_completed_ |= lv_display_flush_is_last(disp);
     }
     if (sync) {
         if (ret != ESP_OK) {
-            self->sync_first_spi_flush_.store(true, std::memory_order_release);
+            sync_first_spi_flush_.store(true, std::memory_order_release);
         } else {
             lv_display_flush_ready(disp);
         }
     } else if (ret != ESP_OK) {
-        uint32_t cur = self->lvgl_async_inflight_.load(std::memory_order_acquire);
-        while (cur > 0 && !self->lvgl_async_inflight_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+        uint32_t cur = lvgl_async_inflight_.load(std::memory_order_acquire);
+        while (cur > 0 && !lvgl_async_inflight_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
         }
     }
-    if (ret == ESP_OK && self->config_.on_spi_flush) {
-        self->config_.on_spi_flush(sync);
+    if (ret == ESP_OK && config_.on_spi_flush) {
+        config_.on_spi_flush(sync);
     }
 #if BROOKESIA_GUI_LVGL_PERF_PROBE
-    // frame_count_ is counted once per refresh in the REFR_READY handler above. This
-    // callback is used by the TEAR_AVOID_MODE_NONE path, where REFR_READY also fires,
-    // so counting here too would double the rate.
     if (ret == ESP_ERR_NOT_ALLOWED) {
-        self->dropped_frame_count_.fetch_add(1, std::memory_order_relaxed);
+        dropped_frame_count_.fetch_add(1, std::memory_order_relaxed);
     }
 #endif
     if (ret == ESP_ERR_NOT_ALLOWED) {

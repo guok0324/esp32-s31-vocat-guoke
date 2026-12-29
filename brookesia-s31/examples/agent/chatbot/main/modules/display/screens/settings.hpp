@@ -44,14 +44,17 @@ public:
     void request_direct_bluetooth_page();
     void request_direct_cloud_page();
     void request_direct_monitor_page();
+    void request_status_page() { pending_direct_page_ = Page::Status; }
     void open_binding_or_update(bool binding, bool already_in_settings);
     bool lan_pairing_open() const { return lan_pair_open_.load(); }
     void show_lan_pairing(bool remote = false);
     void close_lan_pairing();
+    lv_obj_t *root_obj() const { return root_; }
 
 private:
     enum class Page {
         Main,
+        NetworkTools,
         Theme,
         Cloud,
         Monitor,
@@ -60,10 +63,16 @@ private:
         Bluetooth,
         BtName,
         Sound,
+        VoiceWake,
         Display,
         Ota,
         About,
+        Status,
+        Time,
+        CamVoice,
     };
+
+    Page parent_page_of(Page page) const;
 
     /* UI construction */
     void build_ui();
@@ -124,6 +133,7 @@ private:
     lv_obj_t *root_ = nullptr;
     watch_ui::OrbitalRing orbital_ring_{};
     lv_obj_t *page_main_ = nullptr;
+    lv_obj_t *page_network_tools_ = nullptr;
     lv_obj_t *page_theme_ = nullptr;
     lv_obj_t *page_cloud_ = nullptr;
     lv_obj_t *page_monitor_ = nullptr;
@@ -135,9 +145,39 @@ private:
     lv_obj_t *page_bluetooth_ = nullptr;
     lv_obj_t *page_bt_name_ = nullptr;
     lv_obj_t *page_sound_ = nullptr;
+    lv_obj_t *page_voice_wake_ = nullptr;
     lv_obj_t *page_display_ = nullptr;
     lv_obj_t *page_ota_ = nullptr;
+    lv_obj_t *ota_scroll_ = nullptr;
     lv_obj_t *page_about_ = nullptr;
+    void build_status_page();
+    void refresh_status();
+    void build_time_page();
+    void init_time_draft();
+    void refresh_time_page(const char *override_status = nullptr);
+    void step_time_field(int delta);
+    void save_manual_time();
+    lv_obj_t *page_status_ = nullptr;
+    lv_obj_t *page_time_ = nullptr;
+    lv_obj_t *page_cam_voice_ = nullptr;
+    lv_obj_t *label_cam_voice_value_ = nullptr;
+    lv_obj_t *label_cam_voice_toggle_ = nullptr;
+    lv_obj_t *label_cam_voice_desc_ = nullptr;
+    lv_obj_t *label_status_led_value_ = nullptr;
+    lv_obj_t *label_time_value_ = nullptr;
+    lv_obj_t *label_time_status_ = nullptr;
+    lv_obj_t *time_field_btns_[5]{};
+    lv_obj_t *time_field_lbls_[5]{};
+    int time_draft_[5]{2026, 12, 13, 12, 0}; /* year, mon(1..12), day(1..31), hour(0..23), min(0..59) */
+    int time_sel_ = 3; /* default focus on hour */
+    lv_obj_t *status_music_ = nullptr;
+    lv_obj_t *status_timer_ = nullptr;
+    lv_obj_t *status_saver_ = nullptr;
+    lv_obj_t *status_download_ = nullptr;
+    lv_obj_t *status_camera_ = nullptr;
+    lv_obj_t *status_ota_ = nullptr;
+    lv_obj_t *status_health_ = nullptr;
+    uint32_t status_music_epoch_ = 0;
     lv_obj_t *main_list_ = nullptr;
     lv_obj_t *bt_name_title_lbl_ = nullptr;
     lv_obj_t *bt_name_field_lbl_ = nullptr;
@@ -147,14 +187,22 @@ private:
     bool bt_name_saving_ = false;
 
     lv_obj_t *label_theme_value_ = nullptr;
+    lv_obj_t *label_monitor_main_value_ = nullptr;
     lv_obj_t *label_monitor_value_ = nullptr;
     lv_obj_t *label_monitor_permission_ = nullptr;
     lv_obj_t *label_music_app_value_ = nullptr;
+    lv_obj_t *label_voice_wake_value_ = nullptr;
+    lv_obj_t *label_music_wake_value_ = nullptr;
+    lv_obj_t *label_shell_wake_value_ = nullptr;
+    lv_obj_t *label_wake_sens_value_ = nullptr;
+    lv_obj_t *label_speaker_dsp_value_ = nullptr;
     lv_obj_t *label_cloud_value_ = nullptr;
     lv_obj_t *label_wifi_value_ = nullptr;
     lv_obj_t *label_bt_value_ = nullptr;
     lv_obj_t *label_sound_value_ = nullptr;
     lv_obj_t *label_display_value_ = nullptr;
+    lv_obj_t *label_screen_timeout_value_ = nullptr;
+    lv_obj_t *label_screen_charging_value_ = nullptr;
     lv_obj_t *label_cc_ring_value_ = nullptr;
     lv_obj_t *label_shell_calibration_ = nullptr;
     lv_obj_t *label_ota_value_ = nullptr;

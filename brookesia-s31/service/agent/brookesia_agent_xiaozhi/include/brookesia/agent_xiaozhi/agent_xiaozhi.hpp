@@ -89,6 +89,7 @@ public:
         static XiaoZhi instance;
         return instance;
     }
+    void retry_reply_transition(bool restore);
     /**
      * @brief Summary of available XiaoZhi chat transports.
      */
@@ -214,6 +215,7 @@ private:
     bool on_agent_event(int32_t event_id);
     bool on_chat_data(const uint8_t *data, size_t len);
     bool on_chat_event(uint8_t event, void *event_data);
+    void complete_reply(uint32_t token);
 
     /**
      * @brief Replace the cached chat transport capabilities.

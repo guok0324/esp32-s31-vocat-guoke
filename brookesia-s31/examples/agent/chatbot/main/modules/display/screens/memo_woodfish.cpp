@@ -1,3 +1,4 @@
+#include "modules/audio/media_focus.hpp"
 #include "memo_woodfish.hpp"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include "esp_timer.h"
 
 #include "private/utils.hpp"
+#include "private/detached_task.hpp"
 #include "brookesia/hal_interface/interface.hpp"
 #include "brookesia/hal_interface/interfaces/audio/codec_player.hpp"
 #include "modules/ai_agents.hpp"
@@ -37,42 +39,150 @@ inline lv_color_t col(uint32_t hex)
     return lv_color_hex(hex);
 }
 
-/* Synthesized 72 ms wooden-fish knock (32-bit stereo @ 48 kHz = 3,456 frames = 27.6 KB in PSRAM).
-   Allocated once on first strike; zero Flash binary asset bloat, <10 ms latency. */
+/* Synthesized 60 ms crisp wooden-fish knock (mono float @ 48 kHz = 2,880 samples = 11.5 KB in PSRAM).
+   Mixed through a 6-voice polyphonic 10 ms streaming worker so rapid taps stay crisp and discrete
+   without dropping clicks or reopening PA on every tap. */
 constexpr uint32_t kKnockRate = 48000;
-constexpr size_t kKnockFrames = 3456; /* 72 ms */
-int32_t *s_knock_pcm = nullptr;
-std::atomic<bool> s_knock_playing{false};
+constexpr size_t kKnockFrames = 2880;      /* 60 ms */
+constexpr size_t kKnockChunkFrames = 480;  /* 10 ms low-latency mix quantum */
+constexpr int kMaxKnockVoices = 6;
+constexpr int kKnockIdleHoldChunks = 120;  /* Hold PA open 1.2 s for instant back-to-back taps */
 
-int32_t *ensure_knock_pcm()
+float *s_knock_wave = nullptr;
+std::atomic<uint32_t> s_knock_pending{0};
+std::atomic<bool> s_knock_worker_active{false};
+std::atomic<bool> s_knock_abort{false};
+
+float *ensure_knock_wave()
 {
-    if (s_knock_pcm != nullptr) return s_knock_pcm;
-    const size_t bytes = kKnockFrames * 2 * sizeof(int32_t);
-    auto *buf = static_cast<int32_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (s_knock_wave != nullptr) return s_knock_wave;
+    auto *buf = static_cast<float *>(heap_caps_malloc(kKnockFrames * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!buf) return nullptr;
 
     constexpr float kTwoPi = 6.28318530718f;
     for (size_t i = 0; i < kKnockFrames; ++i) {
         const float t = static_cast<float>(i) / static_cast<float>(kKnockRate);
-        /* Crisp 1.5 ms mallet attack + smooth 6 ms tail fade to guarantee zero DC pop */
+        /* Crisp 1.0 ms mallet attack + clean 5 ms tail fade to guarantee zero DC pop */
         float env = 1.0f;
-        if (i < 72) {
-            env = static_cast<float>(i) / 72.0f;
-        } else if (i > kKnockFrames - 288) {
-            env = static_cast<float>(kKnockFrames - i) / 288.0f;
+        if (i < 48) {
+            env = static_cast<float>(i) / 48.0f;
+        } else if (i > kKnockFrames - 240) {
+            env = static_cast<float>(kKnockFrames - i) / 240.0f;
         }
-        /* Hollow rosewood cavity modes: fundamental ~560 Hz, first overtone ~1160 Hz, crisp wood click ~2350 Hz */
-        const float body = 0.62f * std::sinf(kTwoPi * 560.0f * t) * std::expf(-46.0f * t);
-        const float overtone = 0.28f * std::sinf(kTwoPi * 1160.0f * t) * std::expf(-78.0f * t);
-        const float click = 0.22f * std::sinf(kTwoPi * 2350.0f * t) * std::expf(-220.0f * t);
-        const float s = std::clamp((body + overtone + click) * env, -0.95f, 0.95f);
-        /* ~70% full-scale 32-bit PCM so the enclosure speaker sounds crisp and warm */
-        const int32_t sample = static_cast<int32_t>(s * 1450000000.0f);
-        buf[2 * i] = sample;
-        buf[2 * i + 1] = sample;
+        /* Hollow rosewood cavity modes with crisp mallet transient so fast taps separate cleanly */
+        const float body = 0.58f * std::sinf(kTwoPi * 580.0f * t) * std::expf(-58.0f * t);
+        const float overtone = 0.28f * std::sinf(kTwoPi * 1190.0f * t) * std::expf(-95.0f * t);
+        const float click = 0.28f * std::sinf(kTwoPi * 2450.0f * t) * std::expf(-260.0f * t);
+        buf[i] = std::clamp((body + overtone + click) * env, -0.95f, 0.95f);
     }
-    s_knock_pcm = buf;
-    return s_knock_pcm;
+    s_knock_wave = buf;
+    return s_knock_wave;
+}
+
+bool woodfish_audio_blocked()
+{
+    const auto &gs = GeneralServices::get_instance();
+    return s_knock_abort.load(std::memory_order_acquire) ||
+           gs.is_muted() || gs.user_volume(60) == 0 ||
+           !watch_audio::can_start_music() || ai_agents_is_any_music_playing() ||
+           watch_intercom::foreground_call() ||
+           watch_alarm::AlarmManager::get_instance().is_ringing();
+}
+
+void woodfish_audio_worker(void *)
+{
+    auto *wave = ensure_knock_wave();
+    auto *chunk = static_cast<int32_t *>(heap_caps_malloc(
+        kKnockChunkFrames * 2 * sizeof(int32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (wave && chunk && !woodfish_audio_blocked()) {
+        auto player = hal::acquire_first_interface<hal::audio::CodecPlayerIface>();
+        if (player && player->open({32, 2, kKnockRate})) {
+            player->set_playback_silenced(false);
+            player->set_pa_on_off(true);
+
+            int voice_pos[kMaxKnockVoices];
+            for (int v = 0; v < kMaxKnockVoices; ++v) voice_pos[v] = static_cast<int>(kKnockFrames);
+            int idle_chunks = 0;
+
+            while (!woodfish_audio_blocked()) {
+                uint32_t taps = s_knock_pending.exchange(0, std::memory_order_acq_rel);
+                if (taps > 3) taps = 3;
+                for (uint32_t k = 0; k < taps; ++k) {
+                    int slot = -1;
+                    int oldest_slot = 0;
+                    int oldest_pos = -100000;
+                    for (int v = 0; v < kMaxKnockVoices; ++v) {
+                        if (voice_pos[v] >= static_cast<int>(kKnockFrames)) {
+                            slot = v;
+                            break;
+                        }
+                        if (voice_pos[v] > oldest_pos) {
+                            oldest_pos = voice_pos[v];
+                            oldest_slot = v;
+                        }
+                    }
+                    if (slot < 0) slot = oldest_slot;
+                    /* Stagger multiple taps landing in the same 10 ms frame slightly so each attack stays distinct */
+                    voice_pos[slot] = -static_cast<int>(k * 144u);
+                    idle_chunks = 0;
+                }
+
+                bool any_active = false;
+                for (int v = 0; v < kMaxKnockVoices; ++v) {
+                    if (voice_pos[v] < static_cast<int>(kKnockFrames)) {
+                        any_active = true;
+                        break;
+                    }
+                }
+
+                if (any_active) {
+                    idle_chunks = 0;
+                    for (size_t i = 0; i < kKnockChunkFrames; ++i) {
+                        float mix = 0.0f;
+                        for (int v = 0; v < kMaxKnockVoices; ++v) {
+                            const int p = voice_pos[v];
+                            if (p >= 0 && p < static_cast<int>(kKnockFrames)) {
+                                mix += wave[p];
+                                voice_pos[v] = p + 1;
+                            } else if (p < 0) {
+                                voice_pos[v] = p + 1;
+                            }
+                        }
+                        /* Soft tanh-like saturation keeps stacked rapid knocks punchy without clipping */
+                        const float shaped = (mix > 0.92f) ? (0.92f + 0.06f * std::tanhf((mix - 0.92f) * 3.0f))
+                                           : (mix < -0.92f) ? (-0.92f + 0.06f * std::tanhf((mix + 0.92f) * 3.0f))
+                                                            : mix;
+                        const int32_t s = static_cast<int32_t>(shaped * 1450000000.0f);
+                        chunk[2 * i] = s;
+                        chunk[2 * i + 1] = s;
+                    }
+                } else {
+                    if (++idle_chunks > kKnockIdleHoldChunks) {
+                        break;
+                    }
+                    std::memset(chunk, 0, kKnockChunkFrames * 2 * sizeof(int32_t));
+                }
+
+                if (!player->write_data(reinterpret_cast<const uint8_t *>(chunk),
+                                        kKnockChunkFrames * 2 * sizeof(int32_t))) {
+                    break;
+                }
+            }
+            player->close();
+        }
+    }
+    if (chunk) heap_caps_free(chunk);
+    s_knock_worker_active.store(false, std::memory_order_release);
+
+    /* Race guard: if a tap arrived right as we exited, re-trigger immediately. */
+    if (s_knock_pending.load(std::memory_order_acquire) > 0 && !woodfish_audio_blocked()) {
+        if (!s_knock_worker_active.exchange(true, std::memory_order_acq_rel)) {
+            if (watch_tasks::start_detached(woodfish_audio_worker, "wf_audio", 6144, nullptr, 6, 0) != pdPASS) {
+                s_knock_worker_active.store(false, std::memory_order_release);
+                s_knock_pending.store(0, std::memory_order_release);
+            }
+        }
+    }
 }
 
 } // namespace
@@ -947,34 +1057,15 @@ void ScreenWoodfish::persist_count_if_dirty()
 void ScreenWoodfish::play_knock_sound()
 {
     if (muted_) return;
-    const auto &gs = GeneralServices::get_instance();
-    if (gs.is_muted() || gs.user_volume(60) == 0) return;
-    if (ai_agents_is_any_music_playing() || watch_intercom::foreground_call() ||
-        watch_alarm::AlarmManager::get_instance().is_ringing()) {
-        return;
-    }
-    if (s_knock_playing.exchange(true, std::memory_order_acq_rel)) return;
-
-    Display::get_instance().post_backend_task([]() {
-        int32_t *pcm = ensure_knock_pcm();
-        if (pcm) {
-            auto player = hal::acquire_first_interface<hal::audio::CodecPlayerIface>();
-            if (player && player->open({32, 2, kKnockRate})) {
-                player->set_playback_silenced(false);
-                player->set_pa_on_off(true);
-                constexpr size_t kChunkFrames = 864; /* 18 ms per chunk */
-                for (size_t off = 0; off < kKnockFrames; off += kChunkFrames) {
-                    const size_t n = std::min(kChunkFrames, kKnockFrames - off);
-                    if (!player->write_data(reinterpret_cast<const uint8_t *>(pcm + off * 2),
-                                            n * 2 * sizeof(int32_t))) {
-                        break;
-                    }
-                }
-                player->close();
-            }
+    s_knock_abort.store(false, std::memory_order_release);
+    if (woodfish_audio_blocked()) return;
+    s_knock_pending.fetch_add(1, std::memory_order_acq_rel);
+    if (!s_knock_worker_active.exchange(true, std::memory_order_acq_rel)) {
+        if (watch_tasks::start_detached(woodfish_audio_worker, "wf_audio", 6144, nullptr, 6, 0) != pdPASS) {
+            s_knock_worker_active.store(false, std::memory_order_release);
+            s_knock_pending.store(0, std::memory_order_release);
         }
-        s_knock_playing.store(false, std::memory_order_release);
-    });
+    }
 }
 
 void ScreenWoodfish::spawn_float_text()
@@ -1085,6 +1176,8 @@ bool ScreenWoodfish::on_enter(const std::string &, const std::string &)
 bool ScreenWoodfish::on_exit(const std::string &, const std::string &)
 {
     is_active_.store(false, std::memory_order_release);
+    s_knock_abort.store(true, std::memory_order_release);
+    s_knock_pending.store(0, std::memory_order_release);
     close_clear_modal();
     persist_count_if_dirty();
     if (init_screen_) {

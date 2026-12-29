@@ -4,10 +4,28 @@
  * SPDX-License-Identifier: CC0-1.0
  */
 #include "ui_widgets.hpp"
+#include "src/core/lv_obj_event_private.h"
 
 extern lv_font_t font_ui_14;
 
 namespace watch_ui {
+
+void set_scroll_column(lv_obj_t *list, int viewport, int content, int height)
+{
+    lv_obj_set_size(list, content, height);
+    lv_obj_set_ext_click_area(list, (viewport - content) / 2);
+    lv_obj_add_flag(list, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(list, LV_OBJ_FLAG_ADV_HITTEST);
+    lv_obj_add_event_cb(list, [](lv_event_t *event) {
+        auto *test = lv_event_get_hit_test_info(event);
+        if (!test || !test->point) return;
+        auto *obj = static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+        lv_area_t bounds;
+        lv_obj_get_coords(obj, &bounds);
+        // The extra area only covers left/right gutters, never header or footer.
+        test->res = test->res && test->point->y >= bounds.y1 && test->point->y <= bounds.y2;
+    }, LV_EVENT_HIT_TEST, nullptr);
+}
 
 void apply_screen_bg(lv_obj_t *obj)
 {

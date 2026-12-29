@@ -71,6 +71,12 @@ devices:
     dependencies:
       espressif/esp_lcd_touch_cst816s: "*"
     config:
+      io_i2c_config:
+        lcd_cmd_bits: 8
+        scl_speed_hz: 400000
+        # A missing completion IRQ must not block the shared gauge/codec bus.
+        # IDF interprets zero as an infinite wait.
+        transaction_timeout_ms: 30
       touch_config:
         x_max: 360
         y_max: 360

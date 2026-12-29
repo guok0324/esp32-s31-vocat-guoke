@@ -310,6 +310,7 @@ std::vector<std::string> ToolRegistry::add_service_tools(
             // Convert MCP properties to function parameters
             auto params = mcp_props_to_param_map(props, schema);
             // Call function
+            BROOKESIA_LOGI("MCP dispatch %1%", tool_name);
             auto result = service->call_function_sync(schema.name, std::move(params));
 
             // Convert result to MCP value
@@ -379,7 +380,8 @@ std::string ToolRegistry::add_custom_tool(CustomTool &&tool)
             params[std::string(CUSTOM_TOOL_PARAMETER_CONTEXT_NAME)] = service::FunctionValue(custom_tool.context);
         }
 
-        // Call custom function
+        // Only record the registered tool, never its arguments or reply.
+        BROOKESIA_LOGI("MCP dispatch %1%", tool_name);
         service::FunctionResult result;
         BROOKESIA_CHECK_EXCEPTION_RETURN(
             result = custom_tool.callback(std::move(params)), esp_mcp_value_create_bool(false),
@@ -480,8 +482,31 @@ std::vector<esp_mcp_tool_t *> ToolRegistry::generate_tools() const
         auto callback = get_mcp_tool_callback(slot);
         BROOKESIA_CHECK_NULL_RETURN(callback, nullptr, "Failed to get MCP tool callback for '%1%'", tool_name);
 
-        // Create MCP tool
-        auto *mcp_tool = esp_mcp_tool_create(tool_name.c_str(), schema.description.c_str(), callback);
+        // Create MCP tool (esp_mcp_property_t lacks per-param description, so embed non-empty param hints)
+        std::string full_desc = schema.description;
+        std::string param_notes;
+        for (const auto &param : schema.parameters)
+        {
+            if (param.description.empty()) {
+                continue;
+            }
+            if (!param_notes.empty()) {
+                param_notes += "; ";
+            }
+            param_notes += param.name;
+            param_notes += ": ";
+            param_notes += param.description;
+        }
+        if (!param_notes.empty()) {
+            if (!full_desc.empty()) {
+                full_desc += " [Params: ";
+                full_desc += param_notes;
+                full_desc += "]";
+            } else {
+                full_desc = std::move(param_notes);
+            }
+        }
+        auto *mcp_tool = esp_mcp_tool_create(tool_name.c_str(), full_desc.c_str(), callback);
         BROOKESIA_CHECK_NULL_RETURN(mcp_tool, nullptr, "Failed to create MCP tool '%1%'", tool_name);
         lib_utils::FunctionGuard destroy_tool_guard([this, mcp_tool]()
         {
@@ -555,11 +580,19 @@ std::vector<esp_mcp_tool_t *> ToolRegistry::generate_tools() const
 
         // Create MCP tool
         auto handle = create_tool_and_get_handle(name, tool.schema);
+        const bool is_end = name == "Custom.Conversation.End";
         if (handle == nullptr) {
-            BROOKESIA_LOGE("Failed to create MCP tool '%1%'", name);
+            if (is_end) {
+                BROOKESIA_LOGE("MCP End handle failed");
+            } else {
+                BROOKESIA_LOGE("Failed to create MCP tool '%1%'", name);
+            }
             continue;
         }
         handles.push_back(handle);
+        if (is_end) {
+            BROOKESIA_LOGI("MCP End handle generated");
+        }
     }
 
     return handles;

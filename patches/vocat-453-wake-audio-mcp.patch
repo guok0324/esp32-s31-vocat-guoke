@@ -1,0 +1,418 @@
+diff --git a/managed_components/espressif__esp_xiaozhi/src/esp_xiaozhi_mcp.c b/managed_components/espressif__esp_xiaozhi/src/esp_xiaozhi_mcp.c
+index ca4f5fd..1496e06 100644
+--- a/managed_components/espressif__esp_xiaozhi/src/esp_xiaozhi_mcp.c
++++ b/managed_components/espressif__esp_xiaozhi/src/esp_xiaozhi_mcp.c
+@@ -64,7 +64,11 @@ esp_err_t esp_xiaozhi_mcp_handle_message(esp_mcp_mgr_handle_t mgr_handle,
+                 cJSON_AddItemToObject(response_root, "payload", response_payload);
+                 char *json_str = cJSON_PrintUnformatted(response_root);
+                 if (json_str) {
+-                    esp_xiaozhi_transport_send_text(mcp_item->transport_handle, json_str);
++                    esp_err_t send_ret = esp_xiaozhi_transport_send_text(mcp_item->transport_handle, json_str);
++                    if (send_ret != ESP_OK) {
++                        ESP_LOGW(TAG, "Failed to send MCP response (%u bytes): %s",
++                                 (unsigned)strlen(json_str), esp_err_to_name(send_ret));
++                    }
+                     cJSON_free(json_str);
+                 } else {
+                     ESP_LOGE(TAG, "Failed to print MCP response");
+diff --git a/managed_components/espressif__esp_xiaozhi/src/esp_xiaozhi_mqtt.c b/managed_components/espressif__esp_xiaozhi/src/esp_xiaozhi_mqtt.c
+index b00dd90..cc0a944 100644
+--- a/managed_components/espressif__esp_xiaozhi/src/esp_xiaozhi_mqtt.c
++++ b/managed_components/espressif__esp_xiaozhi/src/esp_xiaozhi_mqtt.c
+@@ -315,6 +315,10 @@ esp_err_t esp_xiaozhi_mqtt_start(esp_xiaozhi_mqtt_handle_t handle)
+         .session = {
+             .keepalive = 90,
+         },
++        .buffer = {
++            .size = 4096,
++            .out_size = 8192,
++        },
+     };
+     if (transport == MQTT_TRANSPORT_OVER_SSL) {
+         mqtt_cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
+diff --git a/managed_components/espressif__gmf_ai_audio/include/esp_gmf_afe_manager.h b/managed_components/espressif__gmf_ai_audio/include/esp_gmf_afe_manager.h
+index f4612e1..30f1dec 100644
+--- a/managed_components/espressif__gmf_ai_audio/include/esp_gmf_afe_manager.h
++++ b/managed_components/espressif__gmf_ai_audio/include/esp_gmf_afe_manager.h
+@@ -238,6 +238,10 @@ esp_gmf_err_t esp_gmf_afe_manager_get_chunk_size(esp_gmf_afe_manager_handle_t ha
+  */
+ esp_gmf_err_t esp_gmf_afe_manager_get_input_ch_num(esp_gmf_afe_manager_handle_t handle, uint8_t *ch_num);
+ 
++esp_gmf_err_t esp_gmf_afe_manager_reset_buffer(esp_gmf_afe_manager_handle_t handle);
++
++esp_gmf_err_t esp_gmf_afe_manager_set_wakenet_threshold(esp_gmf_afe_manager_handle_t handle, float threshold);
++
+ #ifdef __cplusplus
+ }
+ #endif  /* __cplusplus */
+diff --git a/managed_components/espressif__gmf_ai_audio/src/esp_gmf_afe_manager.c b/managed_components/espressif__gmf_ai_audio/src/esp_gmf_afe_manager.c
+index b2d8340..957425e 100644
+--- a/managed_components/espressif__gmf_ai_audio/src/esp_gmf_afe_manager.c
++++ b/managed_components/espressif__gmf_ai_audio/src/esp_gmf_afe_manager.c
+@@ -372,3 +372,44 @@ esp_gmf_err_t esp_gmf_afe_manager_get_input_ch_num(esp_gmf_afe_manager_handle_t
+     *ch_num = afe_manager->esp_afe->get_feed_channel_num(afe_manager->afe_data);
+     return ESP_GMF_ERR_OK;
+ }
++
++esp_gmf_err_t esp_gmf_afe_manager_reset_buffer(esp_gmf_afe_manager_handle_t handle)
++{
++    ESP_RETURN_ON_FALSE(handle, ESP_GMF_ERR_INVALID_ARG, TAG, "AFE Manager reset buffer: handle NULL");
++    esp_gmf_afe_manager_t *afe_manager = (esp_gmf_afe_manager_t *)handle;
++    if (!afe_manager->esp_afe || !afe_manager->afe_data) {
++        return ESP_GMF_ERR_INVALID_STATE;
++    }
++    if (afe_manager->esp_afe->reset_buffer) {
++        afe_manager->esp_afe->reset_buffer(afe_manager->afe_data);
++    }
++    if (afe_manager->feat.vad && afe_manager->esp_afe->reset_vad) {
++        afe_manager->esp_afe->reset_vad(afe_manager->afe_data);
++    }
++    return ESP_GMF_ERR_OK;
++}
++
++esp_gmf_err_t esp_gmf_afe_manager_set_wakenet_threshold(esp_gmf_afe_manager_handle_t handle, float threshold)
++{
++    ESP_RETURN_ON_FALSE(handle, ESP_GMF_ERR_INVALID_ARG, TAG, "AFE Manager set wakenet threshold: handle NULL");
++    esp_gmf_afe_manager_t *afe_manager = (esp_gmf_afe_manager_t *)handle;
++    if (!afe_manager->esp_afe || !afe_manager->afe_data) {
++        return ESP_GMF_ERR_INVALID_STATE;
++    }
++    int ret = -1;
++    if (threshold <= 0.0f) {
++        if (afe_manager->esp_afe->reset_wakenet_threshold) {
++            ret = afe_manager->esp_afe->reset_wakenet_threshold(afe_manager->afe_data, 1);
++        }
++    } else {
++        if (threshold < 0.42f) {
++            threshold = 0.42f;
++        } else if (threshold > 0.90f) {
++            threshold = 0.90f;
++        }
++        if (afe_manager->esp_afe->set_wakenet_threshold) {
++            ret = afe_manager->esp_afe->set_wakenet_threshold(afe_manager->afe_data, 1, threshold);
++        }
++    }
++    return ret >= 0 ? ESP_GMF_ERR_OK : ESP_GMF_ERR_FAIL;
++}
+diff --git a/managed_components/espressif__gmf_ai_audio/src/esp_gmf_afe.c b/managed_components/espressif__gmf_ai_audio/src/esp_gmf_afe.c
+index c8e6902..e645f74 100644
+--- a/managed_components/espressif__gmf_ai_audio/src/esp_gmf_afe.c
++++ b/managed_components/espressif__gmf_ai_audio/src/esp_gmf_afe.c
+@@ -17,6 +17,7 @@
+ #include "esp_gmf_audio_element.h"
+ #include "esp_gmf_err.h"
+ #include "esp_gmf_job.h"
++#include "esp_gmf_data_bus.h"
+ #include "esp_gmf_new_databus.h"
+ #include "esp_gmf_oal_mem.h"
+ #include "esp_wn_iface.h"
+@@ -154,6 +155,7 @@ static void wakeup_state_reset(esp_gmf_afe_t *gmf_afe)
+ {
+     esp_timer_stop(gmf_afe->wakeup_timer);
+     WAKEUP_ST_SET(gmf_afe, ST_IDLE);
++    gmf_afe->last_event = ET_UNKNOWN;
+     esp_gmf_afe_manager_features_t feat = { 0 };
+     esp_gmf_afe_cfg_t *cfg = OBJ_GET_CFG(gmf_afe);
+     if (cfg && cfg->afe_manager) {
+@@ -184,7 +186,9 @@ static void wakeup_state_update(esp_gmf_afe_t *gmf_afe, wakeup_event_t event, vo
+     esp_gmf_afe_cfg_t *cfg = OBJ_GET_CFG(gmf_afe);
+     esp_gmf_afe_manager_features_t afe_feat = {0};
+     int32_t user_event = -1;
+-    if (event == ET_KEEP_WAKE_MODIFIED || gmf_afe->last_event != event) {
++    if (event == ET_KEEP_WAKE_MODIFIED || event == ET_WWE_DECT ||
++        event == ET_TRIGGER_WAKEUP || event == ET_TRIGGER_SLEEP ||
++        gmf_afe->last_event != event) {
+         ESP_LOGV(TAG, "Recorder update state, cur %s, event %s", state_str[gmf_afe->wakeup_state], event_str[event]);
+         gmf_afe->last_event = event;
+     } else {
+@@ -206,6 +210,8 @@ static void wakeup_state_update(esp_gmf_afe_t *gmf_afe, wakeup_event_t event, vo
+                     esp_gmf_afe_manager_enable_features(cfg->afe_manager, ESP_AFE_FEATURE_VAD, true);
+                 }
+                 user_event = ESP_GMF_AFE_EVT_WAKEUP_START;
++            } else if (event == ET_TRIGGER_SLEEP) {
++                wakeup_state_reset(gmf_afe);
+             } else if (event == ET_SPEECH_DECT && afe_feat.wakeup == false) {
+                 WAKEUP_ST_SET(gmf_afe, ST_SPEECHING);
+                 user_event = ESP_GMF_AFE_EVT_VAD_START;
+@@ -223,16 +229,8 @@ static void wakeup_state_update(esp_gmf_afe_t *gmf_afe, wakeup_event_t event, vo
+                 } else {
+                     wakeup_timer_start(gmf_afe);
+                 }
+-            } else if (event == ET_WAKEUP_TIMER_EXPIRED) {
+-                WAKEUP_ST_SET(gmf_afe, ST_IDLE);
+-                esp_timer_stop(gmf_afe->wakeup_timer);
+-                user_event = ESP_GMF_AFE_EVT_WAKEUP_END;
+-            } else if (event == ET_TRIGGER_SLEEP) {
+-                WAKEUP_ST_SET(gmf_afe, ST_IDLE);
+-                esp_timer_stop(gmf_afe->wakeup_timer);
+-                if (gmf_afe->origin_vad_enable) {
+-                    esp_gmf_afe_manager_enable_features(cfg->afe_manager, ESP_AFE_FEATURE_VAD, false);
+-                }
++            } else if (event == ET_WAKEUP_TIMER_EXPIRED || event == ET_TRIGGER_SLEEP) {
++                wakeup_state_reset(gmf_afe);
+                 user_event = ESP_GMF_AFE_EVT_WAKEUP_END;
+             }
+             break;
+@@ -251,10 +249,7 @@ static void wakeup_state_update(esp_gmf_afe_t *gmf_afe, wakeup_event_t event, vo
+                 }
+                 user_event = ESP_GMF_AFE_EVT_VAD_END;
+             } else if (event == ET_TRIGGER_SLEEP) {
+-                WAKEUP_ST_SET(gmf_afe, ST_IDLE);
+-                if (gmf_afe->origin_vad_enable) {
+-                    esp_gmf_afe_manager_enable_features(cfg->afe_manager, ESP_AFE_FEATURE_VAD, false);
+-                }
++                wakeup_state_reset(gmf_afe);
+                 user_event = ESP_GMF_AFE_EVT_WAKEUP_END;
+             }
+             break;
+@@ -263,11 +258,8 @@ static void wakeup_state_update(esp_gmf_afe_t *gmf_afe, wakeup_event_t event, vo
+             if (event == ET_SPEECH_DECT) {
+                 WAKEUP_ST_SET(gmf_afe, ST_SPEECHING);
+                 user_event = ESP_GMF_AFE_EVT_VAD_START;
+-            } else if (event == ET_WAKEUP_TIMER_EXPIRED) {
+-                WAKEUP_ST_SET(gmf_afe, ST_IDLE);
+-                if (gmf_afe->origin_vad_enable) {
+-                    esp_gmf_afe_manager_enable_features(cfg->afe_manager, ESP_AFE_FEATURE_VAD, false);
+-                }
++            } else if (event == ET_WAKEUP_TIMER_EXPIRED || event == ET_TRIGGER_SLEEP) {
++                wakeup_state_reset(gmf_afe);
+                 user_event = ESP_GMF_AFE_EVT_WAKEUP_END;
+             } else if (event == ET_KEEP_WAKE_MODIFIED) {
+                 if (gmf_afe->keep_wake) {
+@@ -276,13 +268,6 @@ static void wakeup_state_update(esp_gmf_afe_t *gmf_afe, wakeup_event_t event, vo
+                 } else {
+                     wakeup_timer_start(gmf_afe);
+                 }
+-            } else if (event == ET_TRIGGER_SLEEP) {
+-                WAKEUP_ST_SET(gmf_afe, ST_IDLE);
+-                esp_timer_stop(gmf_afe->wakeup_timer);
+-                if (gmf_afe->origin_vad_enable) {
+-                    esp_gmf_afe_manager_enable_features(cfg->afe_manager, ESP_AFE_FEATURE_VAD, false);
+-                }
+-                user_event = ESP_GMF_AFE_EVT_WAKEUP_END;
+             }
+             break;
+         }
+@@ -521,6 +506,9 @@ static esp_gmf_job_err_t esp_gmf_afe_close(esp_gmf_audio_element_handle_t self,
+     if (cfg->vcmd_detect_en) {
+         vcmd_det_cancel(gmf_afe);
+     }
++    if (gmf_afe->in_db) {
++        esp_gmf_db_abort(gmf_afe->in_db);
++    }
+     esp_gmf_afe_manager_set_read_cb(cfg->afe_manager, NULL, NULL);
+     esp_gmf_afe_manager_set_result_cb(cfg->afe_manager, NULL, NULL);
+ 
+diff --git a/managed_components/espressif__mcp-c-sdk/src/esp_mcp_engine.c b/managed_components/espressif__mcp-c-sdk/src/esp_mcp_engine.c
+index 0e3637f..aea4b9b 100644
+--- a/managed_components/espressif__mcp-c-sdk/src/esp_mcp_engine.c
++++ b/managed_components/espressif__mcp-c-sdk/src/esp_mcp_engine.c
+@@ -2178,7 +2178,7 @@ static esp_err_t esp_mcp_handle_tools_list(esp_mcp_t *mcp, const cJSON *params,
+         .should_break = false,
+         .emitted = 0,
+         .with_user_tools = cJSON_IsTrue(with_user),
+-        .max_size = MIN(CONFIG_MCP_TOOLLIST_MAX_SIZE, 8000),
++        .max_size = MIN(CONFIG_MCP_TOOLLIST_MAX_SIZE, 7600),
+         .envelope_size = envelope_size,
+         .current_size = strlen("{\"tools\":[]}"),
+     };
+@@ -2235,9 +2235,19 @@ static esp_err_t esp_mcp_handle_tools_list(esp_mcp_t *mcp, const cJSON *params,
+         }
+         cJSON_DeleteItemFromArray(tools_array, count - 1);
+     }
++    const int final_count = cJSON_GetArraySize(tools_array);
++    const cJSON *final_next = cJSON_GetObjectItemCaseSensitive(tools, "nextCursor");
++    char next_log[64] = {0};
++    if (cJSON_IsString(final_next) && final_next->valuestring) {
++        snprintf(next_log, sizeof(next_log), "%s", final_next->valuestring);
++    }
+     cJSON_Delete(tools);
+     if (payload_str) {
+-        ret = esp_mcp_xiaozhi_send_enveloped(mcp, id, prefix, payload_str, strlen(payload_str));
++        const size_t payload_len = strlen(payload_str);
++        ESP_LOGI(TAG, "tools/list: cursor=%s emitted=%d bytes=%u next=%s",
++                 cursor ? cursor : "-", final_count, (unsigned)(payload_len + envelope_size),
++                 next_log[0] ? next_log : "-");
++        ret = esp_mcp_xiaozhi_send_enveloped(mcp, id, prefix, payload_str, payload_len);
+         cJSON_free(payload_str);
+     } else {
+         ret = ESP_ERR_NO_MEM;
+@@ -2324,7 +2334,7 @@ static esp_err_t esp_mcp_xiaozhi_tool_args_cb(const esp_mcp_property_t *property
+     const char *name = property->name;
+     cJSON *value = cJSON_GetObjectItem(ctx->arg, name);
+     esp_mcp_property_t *new_prop = NULL;
+-    if (!value) {
++    if (!value || cJSON_IsNull(value)) {
+         if (!property->has_default_value) {
+             ctx->has_error = true;
+             return ESP_ERR_INVALID_ARG;
+@@ -2377,7 +2387,7 @@ static esp_err_t esp_mcp_xiaozhi_tool_args_cb(const esp_mcp_property_t *property
+             cJSON_free(encoded);
+         }
+     }
+-    if (!new_prop && value) {
++    if (!new_prop && value && !cJSON_IsNull(value)) {
+         ctx->has_error = true;
+         return ESP_ERR_INVALID_ARG;
+     }
+diff --git a/managed_components/jason-mao__av_processor/src/audio_processor.c b/managed_components/jason-mao__av_processor/src/audio_processor.c
+index 2403142..10fba7b 100644
+--- a/managed_components/jason-mao__av_processor/src/audio_processor.c
++++ b/managed_components/jason-mao__av_processor/src/audio_processor.c
+@@ -9,6 +9,7 @@
+ #include <string.h>
+ #include <inttypes.h>
+ #include <limits.h>
++#include <stdatomic.h>
+ #include "esp_err.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/event_groups.h"
+@@ -105,7 +106,7 @@ typedef enum {
+ 
+ struct audio_play_s {
+     esp_asp_handle_t           player;
+-    enum audio_play_state_e    state;
++    _Atomic enum audio_play_state_e state;
+     esp_gmf_pool_handle_t      pool;
+ #if CONFIG_AUDIO_HLS_ENABLE
+     uint32_t                   hls_last_format;
+@@ -528,7 +529,6 @@ static void audio_policy_resume_paused_players(void)
+     }
+     esp_err_t err = esp_audio_simple_player_resume(resume->player);
+     if (err == ESP_OK) {
+-        resume->state = AUDIO_RUN_STATE_PLAYING;
+         resume->policy_paused = false;
+         ESP_LOGI(TAG, "Policy resumed player, priority:%d", resume->config.priority);
+     } else {
+@@ -992,6 +992,8 @@ static int audio_play_out_data_callback(uint8_t *data, int data_size, void *ctx)
+ {
+     audio_play_handle_t player = (audio_play_handle_t)ctx;
+     if (player->state != AUDIO_RUN_STATE_PLAYING || !audio_policy_can_player_output(player)) {
++        // Without a sink write to pace decoding, block for a tick so lower priorities can run.
++        vTaskDelay(1);
+         ESP_LOGD(TAG, "Audio playback is not playing, skip write");
+         return ESP_OK;
+     }
+@@ -1022,6 +1024,10 @@ static int audio_play_event_callback(esp_asp_event_pkt_t *event, void *ctx)
+             player->state = AUDIO_RUN_STATE_IDLE;
+             player->policy_paused = false;
+             audio_policy_resume_paused_players();
++        } else if (st == ESP_ASP_STATE_RUNNING) {
++            // Resume runs this callback on the decoder before waking the control task.
++            enum audio_play_state_e expected = AUDIO_RUN_STATE_PAUSED;
++            atomic_compare_exchange_strong(&player->state, &expected, AUDIO_RUN_STATE_PLAYING);
+         }
+         if (player->config.event_cb) {
+             audio_play_state_t state = AUDIO_PLAY_STATE_IDLE;
+@@ -1196,13 +1202,14 @@ static esp_err_t recorder_setup_afe_config(audio_recorder_handle_t rec)
+     bool agc_enable = (afe_algo_mask & AV_PROCESSOR_AFE_FLAG_AGC_ENABLE) != 0;
+     bool vcmd_enable = (afe_algo_mask & AV_PROCESSOR_AFE_FLAG_VCMD_DETECT_ENABLE) != 0;
+ 
+-    rec->models = esp_srmodel_init(cfg && cfg->model ? cfg->model : "model");
+-    if (!rec->models) {
+-        if (cfg && (wakeup_mode || vcmd_enable)) {
++    if (cfg && (wakeup_mode || vcmd_enable)) {
++        rec->models = esp_srmodel_init(cfg->model ? cfg->model : "model");
++        if (!rec->models) {
+             ESP_LOGE(TAG, "Failed to initialize SR model for requested wakeup or command detection");
+             return ESP_FAIL;
+         }
+-        ESP_LOGW(TAG, "No voice wakeup model found");
++    } else {
++        rec->models = NULL;
+     }
+     rec->afe_cfg = afe_config_init(recorder_get_input_format(), rec->models,
+                                    cfg->mode.afe.afe_type, cfg->mode.afe.afe_mode);
+@@ -1210,7 +1217,13 @@ static esp_err_t recorder_setup_afe_config(audio_recorder_handle_t rec)
+         ESP_LOGE(TAG, "Failed to initialize AFE config");
+         return ESP_FAIL;
+     }
+-    rec->afe_cfg->aec_init = aec_enable;
++    rec->afe_cfg->aec_init = (rec->afe_cfg->pcm_config.ref_num > 0) && aec_enable;
++#if CONFIG_IDF_TARGET_ESP32S31
++    if (rec->afe_cfg->aec_init) {
++        rec->afe_cfg->aec_mode = AEC_MODE_SR_HIGH_PERF;
++        rec->afe_cfg->aec_filter_length = 4;
++    }
++#endif
+     rec->afe_cfg->se_init = ns_enable;
+     rec->afe_cfg->vad_init = vad_enable;
+     if (rec->afe_cfg->vad_init) {
+@@ -1220,6 +1233,11 @@ static esp_err_t recorder_setup_afe_config(audio_recorder_handle_t rec)
+     }
+     rec->afe_cfg->agc_init = agc_enable;
+     rec->afe_cfg->wakenet_init = wakeup_mode;
++#if CONFIG_IDF_TARGET_ESP32S31
++    /* ESP32-S31 PIE SIMD exists only on Core 1; start AFE SE directly there. */
++    rec->afe_cfg->afe_perferred_core = 1;
++    rec->afe_cfg->afe_perferred_priority = 5;
++#endif
+ 
+     esp_gmf_afe_manager_cfg_t afe_manager_cfg = DEFAULT_GMF_AFE_MANAGER_CFG(rec->afe_cfg, NULL, NULL, NULL, NULL);
+     if (rec->config.afe_feed_task_config.task_stack > 0) {
+@@ -1939,7 +1957,7 @@ esp_err_t audio_playback_open(audio_play_config_t *config, audio_play_handle_t *
+         ESP_LOGE(TAG, "Failed to allocate audio playback handle");
+         return ESP_ERR_NO_MEM;
+     }
+-    player->state = AUDIO_RUN_STATE_CLOSED;
++    atomic_init(&player->state, AUDIO_RUN_STATE_CLOSED);
+     player->config = *config;
+ 
+     esp_err_t err = av_audio_playback_pool_init(&player->pool);
+@@ -2066,7 +2084,6 @@ esp_err_t audio_playback_resume(audio_play_handle_t player)
+     }
+     esp_err_t err = esp_audio_simple_player_resume(player->player);
+     ESP_GMF_RET_ON_NOT_OK(TAG, err, {return ESP_FAIL;}, "Failed to resume player");
+-    player->state = AUDIO_RUN_STATE_PLAYING;
+     player->policy_paused = false;
+     return ESP_OK;
+ }
+@@ -2348,7 +2365,7 @@ esp_err_t audio_recorder_close(audio_recorder_handle_t rec)
+     return ESP_OK;
+ }
+ 
+-esp_err_t audio_recorder_read_data(audio_recorder_handle_t rec, uint8_t *data, int data_size)
++static esp_err_t audio_recorder_read(audio_recorder_handle_t rec, uint8_t *data, int data_size, TickType_t ticks)
+ {
+     if (!rec || !data || data_size <= 0) {
+         ESP_LOGE(TAG, "Invalid parameters for recorder read");
+@@ -2358,8 +2375,20 @@ esp_err_t audio_recorder_read_data(audio_recorder_handle_t rec, uint8_t *data, i
+         ESP_LOGW(TAG, "Recorder not available for reading, state: %d, fifo: %p", rec->state, rec->fifo);
+         return ESP_FAIL;
+     }
++    if (ticks == 0) {
++        uint32_t available = 0;
++        if (esp_gmf_fifo_get_filled_size(rec->fifo, &available) != ESP_GMF_ERR_OK) {
++            return ESP_FAIL;
++        }
++        if (available == 0) {
++            return 0;
++        }
++    }
+     esp_gmf_data_bus_block_t blk = {0};
+-    int ret = esp_gmf_fifo_acquire_read(rec->fifo, &blk, data_size, portMAX_DELAY);
++    int ret = esp_gmf_fifo_acquire_read(rec->fifo, &blk, data_size, ticks);
++    if (ticks == 0 && ret == ESP_GMF_IO_TIMEOUT) {
++        return 0;
++    }
+     if (ret < 0) {
+         ESP_LOGE(TAG, "Failed to acquire read from recorder FIFO (%d)", ret);
+         return ret;
+@@ -2377,6 +2406,17 @@ esp_err_t audio_recorder_read_data(audio_recorder_handle_t rec, uint8_t *data, i
+ #endif  /* CONFIG_MEDIA_DUMP_ENABLE && CONFIG_MEDIA_DUMP_AUDIO_AFTER_AEC */
+     return bytes_to_copy;
+ }
++
++esp_err_t audio_recorder_read_data(audio_recorder_handle_t rec, uint8_t *data, int data_size)
++{
++    return audio_recorder_read(rec, data, data_size, portMAX_DELAY);
++}
++
++esp_err_t audio_recorder_try_read_data(audio_recorder_handle_t rec, uint8_t *data, int data_size)
++{
++    return audio_recorder_read(rec, data, data_size, 0);
++}
++
+ esp_err_t audio_feeder_feed_data(audio_feeder_handle_t fd, uint8_t *data, int data_size)
+ {
+     if (!fd || !data || data_size <= 0) {

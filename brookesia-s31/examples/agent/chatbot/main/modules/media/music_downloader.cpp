@@ -23,6 +23,7 @@
 
 #include "modules/alarm/alarm_manager.hpp"
 #include "modules/cloud/cloud_client.hpp"
+#include "modules/cloud/ota_transfer.hpp"
 #include "modules/display/display.hpp"
 #include "modules/media/music_session.hpp"
 #include "modules/media/netease_cache.hpp"
@@ -403,7 +404,7 @@ void MusicDownloader::start_locked(const std::string &song_name, const std::stri
         s_st.state = DownloadState::Error;
         s_st.song_name = song_name;
         s_st.url = url;
-        s_st.message = !sd ? "未检测到SD卡" : "歌曲下载地址无效";
+        s_st.message = !sd ? storage::sd_unavailable_message() : "歌曲下载地址无效";
         return;
     }
     const auto generation = storage::sd_generation();
@@ -604,13 +605,33 @@ void MusicDownloader::worker_loop()
                      s_st.song_name.c_str(), static_cast<long long>(resume_offset));
         }
 
-        for (int resume_try = 0; resume_try < 3 && !finished && !paused && !canceled; ++resume_try) {
-            if (resume_try > 0) {
+        watch_ota::AudioPriority audio_priority{};
+        bool yielded = false;
+        int err_tries = 0;
+        while (err_tries < 4 && !finished && !paused && !canceled) {
+            if (err_tries > 0 && !yielded) {
                 ESP_LOGW(TAG, "Auto-resuming download attempt %d at offset %lld B (%s)",
-                         resume_try + 1, static_cast<long long>(resume_offset), err_msg.c_str());
+                         err_tries + 1, static_cast<long long>(resume_offset), err_msg.c_str());
                 vTaskDelay(pdMS_TO_TICKS(450));
                 err_msg = "网络中断";
             }
+
+            /* Never sleep on an open TCP window; instead give a buffering/recovering online audio
+               stream a clean head start before opening (or Range-resuming) the download socket. */
+            const int wait_limit = yielded ? 40 : 16;
+            for (int poll = 0; poll <= wait_limit; ++poll) {
+                if (s_cancel_req.load(std::memory_order_acquire) ||
+                    s_pause_req.load(std::memory_order_acquire) || !storage::sd_ready()) {
+                    break;
+                }
+                const auto music = MusicSession::get_instance().snapshot(false);
+                const bool net_music = music.can_pause &&
+                    (music.play_url.starts_with("https://") || music.play_url.starts_with("http://"));
+                const bool recovering = yielded && (poll < 8 || music.buffer_bytes < 64 * 1024);
+                if (!net_music || (!music.buffering && !recovering) || poll == wait_limit) break;
+                vTaskDelay(pdMS_TO_TICKS(250));
+            }
+            yielded = false;
 
             std::string active_url = plans[pi].fetch_url;
             esp_http_client_handle_t client = nullptr;
@@ -627,7 +648,7 @@ void MusicDownloader::worker_loop()
                     headers = ResponseHeaders{};
                     esp_http_client_config_t cfg = {};
                     cfg.url = active_url.c_str();
-                    cfg.timeout_ms = via_proxy ? 45000 : 20000;
+                    cfg.timeout_ms = (via_proxy || signed_offline) ? 45000 : 20000;
                     cfg.user_agent = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36";
                     cfg.crt_bundle_attach = esp_crt_bundle_attach;
                     cfg.buffer_size = static_cast<int>(kHttpReadBufSize);
@@ -702,6 +723,9 @@ void MusicDownloader::worker_loop()
                                                 ? remainder_total(headers.content_range, resume_offset, content_len) : 0;
                     if ((status_code == 200 && (content_len > 0 || chunked)) || range_total > 0) {
                         const bool server_resumed = range_total > 0;
+                        if (resume_offset > 0 && !server_resumed) {
+                            audio_priority.range_supported = false;
+                        }
                         if (!server_resumed) {
                             resume_offset = 0;
                         }
@@ -736,6 +760,8 @@ void MusicDownloader::worker_loop()
                             };
 
                             bool io_ok = true;
+                            int64_t next_audio_check_us = 0;
+                            size_t read_chunk = kHttpReadBufSize;
                             while (true) {
                                 if (!storage::sd_ready()) {
                                     io_ok = false;
@@ -750,7 +776,8 @@ void MusicDownloader::worker_loop()
                                     paused = true;
                                     break;
                                 }
-                                const int r = esp_http_client_read(client, reinterpret_cast<char *>(net_buf), kHttpReadBufSize);
+                                const int r = esp_http_client_read(client, reinterpret_cast<char *>(net_buf),
+                                                                   static_cast<int>(read_chunk));
                                 if (r < 0) {
                                     io_ok = false;
                                     err_msg = "读取超时";
@@ -787,6 +814,26 @@ void MusicDownloader::worker_loop()
 
                                 written += r;
                                 const int64_t now_us = esp_timer_get_time();
+                                if (now_us >= next_audio_check_us) {
+                                    next_audio_check_us = now_us + 500000;
+                                    const auto music = MusicSession::get_instance().snapshot(false);
+                                    const bool streaming = music.can_pause && music.buffer_capacity &&
+                                        (music.play_url.starts_with("https://") || music.play_url.starts_with("http://")) &&
+                                        (!music.duration_ms || music.elapsed_ms + 8000ULL < music.duration_ms);
+                                    read_chunk = streaming ? 4096 : kHttpReadBufSize;
+                                    const size_t rem_bytes = (total_bytes > written)
+                                        ? static_cast<size_t>(total_bytes - written) : 0;
+                                    if (strong_etag(headers.etag) &&
+                                        audio_priority.sample(music.session_epoch, streaming, music.buffer_bytes,
+                                                              music.buffer_speed_kbps, rem_bytes)) {
+                                        ESP_LOGW(TAG, "MusicDL yielding at %lld B for audio (buf=%u speed=%u kbps)",
+                                                 static_cast<long long>(written),
+                                                 static_cast<unsigned>(music.buffer_bytes),
+                                                 static_cast<unsigned>(music.buffer_speed_kbps));
+                                        yielded = true;
+                                        break;
+                                    }
+                                }
                                 if ((now_us - last_speed_us) >= 600000) {
                                     const int64_t dt_ms = std::max<int64_t>(1, (now_us - last_speed_us) / 1000);
                                     const int inst_kbps = static_cast<int>(((written - last_speed_bytes) * 1000) / (dt_ms * 1024));
@@ -840,6 +887,19 @@ void MusicDownloader::worker_loop()
                                 } else {
                                     s_st.percent = -1;
                                 }
+                            } else if (!canceled && !paused && yielded && io_ok && flushed_ok && closed_ok &&
+                                       written > resume_offset && strong_etag(headers.etag) &&
+                                       (total_bytes == 0 || written < total_bytes)) {
+                                resume_offset = written;
+                                resume_etag = headers.etag;
+                                can_retry_resume = true;
+                                std::lock_guard<std::mutex> lock(s_mu);
+                                s_st.downloaded_bytes = written;
+                                s_st.speed_kbps = 0;
+                                if (total_bytes > 0) {
+                                    s_st.percent = std::clamp<int>(static_cast<int>((written * 100) / total_bytes), 0, 99);
+                                }
+                                s_st.message = "优先缓冲音乐...";
                             } else if (!canceled && !paused && io_ok && written > (via_proxy || signed_offline ? 4096 : 0) &&
                                        (total_bytes == 0 || written == total_bytes) &&
                                        esp_http_client_is_complete_data_received(client)) {
@@ -904,6 +964,9 @@ void MusicDownloader::worker_loop()
 
             if (!can_retry_resume) {
                 break;
+            }
+            if (!yielded) {
+                ++err_tries;
             }
         }
 

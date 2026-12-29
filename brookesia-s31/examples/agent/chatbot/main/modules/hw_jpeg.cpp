@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: CC0-1.0
  */
 #include "modules/hw_jpeg.hpp"
+#include "modules/media_resample.hpp"
 #include "modules/storage/storage_manager.hpp"
 #include <string_view>
 
@@ -98,7 +99,7 @@ inline int align_up(int v, int a)
 }
 
 void copy_or_scale_rgb565(const uint16_t *src, int src_w, int src_h, int src_stride_px,
-                          uint16_t *dst, int max_w, int max_h, int *out_w, int *out_h)
+                          uint16_t *dst, int max_w, int max_h, int *out_w, int *out_h, bool photo_view)
 {
     if (src_w <= max_w && src_h <= max_h) {
         for (int y = 0; y < src_h; ++y) {
@@ -111,15 +112,13 @@ void copy_or_scale_rgb565(const uint16_t *src, int src_w, int src_h, int src_str
         return;
     }
 
-    // Preserve aspect ratio within max_w x max_h
-    int dw = max_w;
-    int dh = (src_h * max_w) / src_w;
-    if (dh > max_h) {
-        dh = max_h;
-        dw = (src_w * max_h) / src_h;
+    const auto [dw, dh] = media_resample::fit(src_w, src_h, max_w, max_h);
+    if (photo_view) {
+        media_resample::photo(src, src_w, src_h, src_stride_px, dst, dw, dh);
+        *out_w = dw;
+        *out_h = dh;
+        return;
     }
-    if (dw < 1) dw = 1;
-    if (dh < 1) dh = 1;
 
     /* Fast path: exact 2x downscale (e.g. 720x720 -> 360x360) with zero division. */
     if (src_w == dw * 2 && src_h == dh * 2) {
@@ -199,7 +198,7 @@ bool sw_encode_fallback(const uint16_t *rgb565, int width, int height, int quali
 
 bool sw_decode_fallback(const uint8_t *jpeg_data, size_t jpeg_size,
                         uint16_t *dst_rgb565, int max_w, int max_h,
-                        int *out_w, int *out_h)
+                        int *out_w, int *out_h, bool photo_view)
 {
     jpeg_dec_config_t cfg = {};
     cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
@@ -235,7 +234,7 @@ bool sw_decode_fallback(const uint8_t *jpeg_data, size_t jpeg_size,
                 io.outbuf = reinterpret_cast<uint8_t *>(tmp);
                 io.out_size = w * h * 2;
                 if (jpeg_dec_process(dec, &io) == JPEG_ERR_OK) {
-                    copy_or_scale_rgb565(tmp, w, h, w, dst_rgb565, max_w, max_h, out_w, out_h);
+                    copy_or_scale_rgb565(tmp, w, h, w, dst_rgb565, max_w, max_h, out_w, out_h, photo_view);
                     ok = true;
                 }
                 heap_caps_free(tmp);
@@ -288,8 +287,12 @@ bool encode_rgb565(const uint16_t *rgb565, int width, int height, int quality,
                 hw_in = hw_in_owned;
             }
         }
-        const size_t out_req = in_bytes / 2 + 65536;
+        const size_t full_out_req = in_bytes / 2 + 65536;
+        const size_t out_req = std::min<size_t>(full_out_req, 512 * 1024);
         uint8_t *hw_out = static_cast<uint8_t *>(jpeg_alloc_encoder_mem(out_req, &out_mem_cfg, &out_alloc));
+        if (hw_out == nullptr && out_req > 384 * 1024) {
+            hw_out = static_cast<uint8_t *>(jpeg_alloc_encoder_mem(384 * 1024, &out_mem_cfg, &out_alloc));
+        }
 
         if (hw_in != nullptr && hw_out != nullptr) {
             jpeg_encode_cfg_t cfg = {};
@@ -439,7 +442,7 @@ bool decode_to_rgb565(const uint8_t *jpeg_data, size_t jpeg_size,
 
 bool decode_to_rgb565_ex(const uint8_t *jpeg_data, size_t jpeg_size,
                          uint16_t *dst_rgb565, int max_w, int max_h,
-                         int *out_w, int *out_h, bool quiet)
+                         int *out_w, int *out_h, bool quiet, bool photo_view)
 {
     if (jpeg_data == nullptr || jpeg_size == 0 || dst_rgb565 == nullptr ||
         out_w == nullptr || out_h == nullptr || max_w <= 0 || max_h <= 0) {
@@ -448,10 +451,11 @@ bool decode_to_rgb565_ex(const uint8_t *jpeg_data, size_t jpeg_size,
 
     const auto lock = codec_lock();
     if (xSemaphoreTake(lock, pdMS_TO_TICKS(500)) != pdTRUE) {
-        return sw_decode_fallback(jpeg_data, jpeg_size, dst_rgb565, max_w, max_h, out_w, out_h);
+        return sw_decode_fallback(jpeg_data, jpeg_size, dst_rgb565, max_w, max_h, out_w, out_h, photo_view);
     }
 
     bool hw_ok = false;
+    bool released = false;
     if (ensure_decoder()) {
         const int64_t t0 = esp_timer_get_time();
         jpeg_decode_picture_info_t info = {};
@@ -510,8 +514,10 @@ bool decode_to_rgb565_ex(const uint8_t *jpeg_data, size_t jpeg_size,
                         *out_w = w;
                         *out_h = h;
                     } else {
+                        xSemaphoreGive(lock);
+                        released = true;
                         copy_or_scale_rgb565(reinterpret_cast<const uint16_t *>(hw_out),
-                                             w, h, pad_w, dst_rgb565, max_w, max_h, out_w, out_h);
+                                             w, h, pad_w, dst_rgb565, max_w, max_h, out_w, out_h, photo_view);
                     }
                     hw_ok = true;
                     if (!quiet) {
@@ -528,15 +534,15 @@ bool decode_to_rgb565_ex(const uint8_t *jpeg_data, size_t jpeg_size,
         }
     }
 
-    xSemaphoreGive(lock);
+    if (!released) xSemaphoreGive(lock);
     if (hw_ok) {
         return true;
     }
-    return sw_decode_fallback(jpeg_data, jpeg_size, dst_rgb565, max_w, max_h, out_w, out_h);
+    return sw_decode_fallback(jpeg_data, jpeg_size, dst_rgb565, max_w, max_h, out_w, out_h, photo_view);
 }
 
 bool decode_file_to_rgb565(const char *path, size_t max_bytes, uint16_t *dst_rgb565,
-                           int max_w, int max_h, int *out_w, int *out_h)
+                           int max_w, int max_h, int *out_w, int *out_h, bool photo_view)
 {
     const bool on_sd = path && std::string_view(path).starts_with("/sdcard/");
     storage::SdAccess sd(on_sd);
@@ -552,7 +558,9 @@ bool decode_file_to_rgb565(const char *path, size_t max_bytes, uint16_t *dst_rgb
     auto *data = static_cast<uint8_t *>(heap_caps_aligned_alloc(64, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     const bool complete = data != nullptr && fread(data, 1, size, file) == size;
     fclose(file);
-    const bool decoded = complete && decode_to_rgb565(data, size, dst_rgb565, max_w, max_h, out_w, out_h);
+    sd.reset(); // PSRAM now owns the input, let storage clients proceed during resampling.
+    const bool decoded = complete && decode_to_rgb565_ex(data, size, dst_rgb565, max_w, max_h, out_w, out_h,
+                                                         false, photo_view);
     heap_caps_free(data);
     return decoded;
 }

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: CC0-1.0
  */
 #include "alarm_manager.hpp"
+#include "modules/hardware/status_led.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +18,11 @@
 #include "lvgl.h"
 #include "nvs.h"
 
-#include "brookesia/service_helper.hpp"
+#include "brookesia/hal_interface.hpp"
+#include "brookesia/hal_adaptor/audio/device.hpp"
+#include "decoder/impl/esp_mp3_dec.h"
+#include "modules/audio/media_focus.hpp"
+#include "private/detached_task.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/screens/ambient_bg.hpp"
@@ -34,55 +39,14 @@ namespace watch_alarm {
 namespace {
 
 using namespace esp_brookesia;
-using AudioHelper = service::helper::Audio;
-using AudioPlaybackHelper = service::helper::AudioPlayback;
-
+using watch_audio::AudioOwner;
 constexpr const char *TAG = "AlarmMgr";
 constexpr const char *kNvsNamespace = "watch_alarm";
 constexpr const char *kNvsBlobKey = "items_v1";
 constexpr size_t kMaxNotifications = 8;
-constexpr char kAlarmTone[] = "/littlefs/xiaozhi/vocat_alarm.mp3";
-constexpr char kTemporaryTone[] = "/littlefs/xiaozhi/.vocat_alarm.tmp";
-constexpr char kAlarmRingPath[] = "/littlefs/xiaozhi/vocat_alarm_ring_v1.mp3";
-constexpr char kAlarmRingUrl[] = "file://littlefs/xiaozhi/vocat_alarm_ring_v1.mp3";
-constexpr char kTemporaryRing[] = "/littlefs/xiaozhi/.vocat_alarm_ring.tmp";
 constexpr size_t kAlarmRepetitions = 15;
 extern const uint8_t alarm_tone_start[] asm("_binary_vocat_alarm_mp3_start");
 extern const uint8_t alarm_tone_end[] asm("_binary_vocat_alarm_mp3_end");
-std::atomic_bool s_alarm_tone_ready{false};
-std::atomic_bool s_alarm_ring_ready{false};
-
-bool prepare_alarm_ring(size_t clip_size)
-{
-    // The embedded MP3 starts with ID3v2 and has no Xing/Info duration header.
-    constexpr size_t tag_header = 10;
-    if (clip_size <= tag_header || std::memcmp(alarm_tone_start, "ID3", 3) != 0) return false;
-    size_t tag_size = 0;
-    for (size_t i = 6; i < tag_header; ++i) {
-        if (alarm_tone_start[i] & 0x80) return false;
-        tag_size = (tag_size << 7) | alarm_tone_start[i];
-    }
-    const size_t frame_offset = tag_header + tag_size;
-    if (frame_offset + 5 > clip_size || alarm_tone_start[frame_offset] != 0xFF ||
-            (alarm_tone_start[frame_offset + 1] & 0xE0) != 0xE0) return false;
-    const size_t audio_size = clip_size - frame_offset;
-    if (FILE *existing = fopen(kAlarmRingPath, "rb")) {
-        const bool complete = fseek(existing, 0, SEEK_END) == 0 &&
-            ftell(existing) == static_cast<long>(frame_offset + audio_size * kAlarmRepetitions);
-        fclose(existing);
-        if (complete) return true;
-    }
-    FILE *output = fopen(kTemporaryRing, "wb");
-    if (!output) return false;
-    bool written = fwrite(alarm_tone_start, 1, frame_offset, output) == frame_offset;
-    for (size_t i = 0; written && i < kAlarmRepetitions; ++i) {
-        written = fwrite(alarm_tone_start + frame_offset, 1, audio_size, output) == audio_size;
-    }
-    const bool closed = fclose(output) == 0;
-    if (written && closed && rename(kTemporaryRing, kAlarmRingPath) == 0) return true;
-    remove(kTemporaryRing);
-    return false;
-}
 
 #pragma pack(push, 1)
 struct PackedAlarm {
@@ -133,6 +97,7 @@ constexpr uint32_t kBlobMagic = 0x414C4D31; /* "ALM1" */
 std::mutex s_mu;
 std::vector<AlarmItem> s_alarms;
 std::vector<NotificationItem> s_notifications;
+void (*s_new_notice)() = nullptr;
 std::vector<ActivityProgress> s_activities;
 uint32_t s_next_notify_id = 1;
 bool s_initialized = false;
@@ -144,6 +109,141 @@ AlarmItem s_ringing_item{};
 int64_t s_last_fired_epoch_min = -1;
 int64_t s_snooze_target_epoch_sec = 0;
 AlarmItem s_snooze_item{};
+
+// The alert owns the DAC, never the music playlist. Dismissal is asynchronous:
+// retain focus through the last write, even when the next alarm is already due.
+bool s_tone_busy = false;
+bool s_tone_pending = false;
+std::atomic<uint32_t> s_tone_epoch{0};
+bool can_beep()
+{
+    const auto &focus = watch_audio::playback_focus;
+    return !focus.communication() && !focus.has(AudioOwner::Alarm) && !focus.has(AudioOwner::Recording) &&
+           !focus.has(AudioOwner::Voice) && !GeneralServices::get_instance().is_muted();
+}
+
+bool stream_tone(hal::audio::CodecPlayerIface &player, uint32_t epoch, bool alarm)
+{
+    struct Buffers {
+        int16_t pcm[2304];
+        int32_t stereo[192 * 6];
+    };
+    auto *buf = static_cast<Buffers *>(heap_caps_malloc(sizeof(Buffers), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!buf) return false;
+    const auto live = [=]() { return epoch == s_tone_epoch.load() && (alarm || can_beep()); };
+    int32_t previous = 0;
+    const auto write = [&](const int16_t *pcm, unsigned count) {
+        while (count && live()) {
+            const unsigned take = std::min(192U, count);
+            unsigned j = 0;
+            for (unsigned i = 0; i < take; ++i) {
+                const int32_t target = static_cast<int32_t>(*pcm++) * 49152;
+                const auto step = (static_cast<int64_t>(target) - previous) / 3;
+                for (int n = 1; n <= 3; ++n) {
+                    buf->stereo[j++] = previous + step * n;
+                    buf->stereo[j++] = previous + step * n;
+                }
+                previous = target;
+            }
+            player.set_playback_silenced(false);
+            if (!player.write_data(reinterpret_cast<const uint8_t *>(buf->stereo), j * sizeof(int32_t))) return false;
+            count -= take;
+        }
+        return true;
+    };
+    const size_t size = alarm_tone_end - alarm_tone_start;
+    size_t skip = 0;
+    if (size >= 10 && !memcmp(alarm_tone_start, "ID3", 3)) {
+        for (int i = 6; i < 10; ++i) skip = (skip << 7) | (alarm_tone_start[i] & 127);
+        skip += 10;
+    }
+    bool ok = true;
+    for (unsigned rep = 0; live() && ok && rep < (alarm ? kAlarmRepetitions : 1); ++rep) {
+        void *dec = nullptr;
+        unsigned samples = 0;
+        if (skip < size && esp_mp3_dec_open(nullptr, 0, &dec) == ESP_AUDIO_ERR_OK) {
+            esp_audio_dec_in_raw_t data{};
+            data.buffer = const_cast<uint8_t *>(alarm_tone_start + skip);
+            data.len = size - skip;
+            esp_audio_dec_info_t info{};
+            while (live() && data.len > 0) {
+                esp_audio_dec_out_frame_t out{};
+                out.buffer = reinterpret_cast<uint8_t *>(buf->pcm);
+                out.len = sizeof(buf->pcm);
+                data.consumed = 0;
+                const auto rc = esp_mp3_dec_decode(dec, &data, &out, &info);
+                if (rc != ESP_AUDIO_ERR_OK || !data.consumed || data.consumed > data.len) break;
+                data.buffer += data.consumed;
+                data.len -= data.consumed;
+                if (!out.decoded_size) continue;
+                if (info.sample_rate != 16000 || info.channel != 1 || info.bits_per_sample != 16 ||
+                        out.decoded_size > sizeof(buf->pcm)) break;
+                if (!(ok = write(buf->pcm, out.decoded_size / 2))) break;
+                samples += out.decoded_size / 2;
+            }
+            esp_mp3_dec_close(dec);
+        }
+        if (ok && live() && samples < 16000) {
+            // Keep time-critical alerts audible if the decoder could not start.
+            ESP_LOGW(TAG, "Using fallback chime");
+            for (int i = 0; i < 400 && ok && live(); ++i) {
+                for (int j = 0; j < 192; ++j)
+                    buf->pcm[j] = (i % 50 < 18) ? ((j % 24 < 12 ? j % 24 : 24 - j % 24) - 6) * 1200 : 0;
+                ok = write(buf->pcm, 192);
+            }
+        }
+    }
+    heap_caps_free(buf);
+    return ok;
+}
+
+void start_tone_locked(bool alarm);
+void tone_worker(void *arg)
+{
+    const bool alarm = arg != nullptr;
+    uint32_t epoch;
+    {
+        std::lock_guard lock(s_mu);
+        epoch = s_tone_epoch.load();
+        if (alarm && s_ringing) s_tone_pending = false;
+    }
+    bool ok = true;
+    if (alarm ? AlarmManager::get_instance().is_ringing() : can_beep()) {
+        auto player = hal::acquire_first_interface<hal::audio::CodecPlayerIface>();
+        ok = player && watch_audio::sync_focus() && player->open({32, 2, 48000});
+        if (ok) {
+            if (alarm) {
+                watch_audio::set_owner(AudioOwner::Bell, true);
+                ok = watch_audio::sync_focus();
+            }
+            if (ok) ok = stream_tone(*player.operator->(), epoch, alarm);
+            player->close();
+        }
+    }
+    std::lock_guard lock(s_mu);
+    if (alarm) watch_audio::set_owner(AudioOwner::Bell, false);
+    else watch_audio::set_owner(AudioOwner::Timer, false);
+    s_tone_busy = false;
+    if (!s_ringing) watch_audio::set_owner(AudioOwner::Alarm, false);
+    else if (s_tone_pending) start_tone_locked(true);
+    else if (!ok) s_tone_pending = true; // retry on next tick, never spin on a failing DAC
+}
+
+void start_tone_locked(bool alarm)
+{
+    if (s_tone_busy) return;
+    if (!alarm) watch_audio::set_owner(AudioOwner::Timer, true);
+    s_tone_busy = watch_tasks::start_detached(tone_worker, "alert_tone", 16384, alarm ? &s_ringing : nullptr,
+                                            6, 1) == pdPASS;
+    if (!s_tone_busy && !alarm) watch_audio::set_owner(AudioOwner::Timer, false);
+}
+
+void stop_alarm_locked()
+{
+    s_ringing = s_tone_pending = false;
+    ++s_tone_epoch;
+    if (!s_tone_busy) watch_audio::set_owner(AudioOwner::Alarm, false);
+}
 
 lv_obj_t *s_ring_overlay = nullptr;
 bool s_ring_was_emote = false;
@@ -231,7 +331,7 @@ void AlarmManager::init()
 
 void AlarmManager::prepare_sound()
 {
-    s_alarm_tone_ready.store(watch_config::run_on_internal_stack([] {
+    (void)watch_config::run_on_internal_stack([] {
         // Remove obsolete XiaoZhi digit/activation voice clips on OTA-upgraded watches.
         remove("/littlefs/xiaozhi/activation.mp3");
         for (int i = 0; i <= 9; ++i) {
@@ -240,42 +340,15 @@ void AlarmManager::prepare_sound()
             remove(legacy);
         }
 
-        const auto size = static_cast<size_t>(alarm_tone_end - alarm_tone_start);
-        if (FILE *old = fopen(kAlarmTone, "rb")) {
-            fseek(old, 0, SEEK_END);
-            const auto length = ftell(old);
-            bool same = (length == static_cast<long>(size));
-            if (same) {
-                fseek(old, 0, SEEK_SET);
-                uint8_t chunk[256];
-                size_t pos = 0;
-                while (pos < size) {
-                    const size_t want = std::min(sizeof(chunk), size - pos);
-                    if (fread(chunk, 1, want, old) != want || std::memcmp(chunk, alarm_tone_start + pos, want) != 0) {
-                        same = false;
-                        break;
-                    }
-                    pos += want;
-                }
-            }
-            fclose(old);
-            if (same) {
-                s_alarm_ring_ready.store(prepare_alarm_ring(size));
-                return true;
-            }
-        }
-        FILE *file = fopen(kTemporaryTone, "wb");
-        if (!file) return false;
-        const bool written = fwrite(alarm_tone_start, 1, size, file) == size;
-        const bool closed = fclose(file) == 0;
-        if (written && closed && rename(kTemporaryTone, kAlarmTone) == 0) {
-            s_alarm_ring_ready.store(prepare_alarm_ring(size));
-            return true;
-        }
-        remove(kTemporaryTone);
-        return false;
-    }));
-    if (!s_alarm_ring_ready.load()) ESP_LOGW(TAG, "Alarm continuous tone unavailable, using single clip");
+        return true;
+    });
+}
+
+void AlarmManager::play_timer_tone()
+{
+    std::lock_guard lock(s_mu);
+    if (s_ringing || s_tone_busy || !can_beep()) return;
+    start_tone_locked(false);
 }
 
 void AlarmManager::load_from_nvs()
@@ -344,7 +417,12 @@ uint8_t AlarmManager::upsert_alarm(AlarmItem item)
     if (item.label.empty()) {
         item.label = "闹钟";
     } else if (item.label.size() > 24) {
-        item.label.resize(24);
+        size_t lim = 24;
+        while (lim > 0 && (static_cast<unsigned char>(item.label[lim]) & 0xC0) == 0x80) {
+            --lim;
+        }
+        item.label.resize(lim);
+        if (item.label.empty()) item.label = "闹钟";
     }
 
     std::lock_guard<std::mutex> lock(s_mu);
@@ -495,6 +573,7 @@ void AlarmManager::check_tick()
     bool should_fire = false;
     {
         std::lock_guard<std::mutex> lock(s_mu);
+        if (s_ringing && s_tone_pending && !s_tone_busy) start_tone_locked(true);
         const int64_t minute = static_cast<int64_t>(now) / 60;
         const auto previous_minute = s_last_fired_epoch_min;
         const auto previous_snooze = s_snooze_target_epoch_sec;
@@ -545,23 +624,16 @@ void AlarmManager::trigger_alarm_ring(const AlarmItem &item)
 {
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        s_ringing = true;
+        s_ringing = s_tone_pending = true;
+        ++s_tone_epoch;
+        watch_audio::set_owner(AudioOwner::Alarm, true);
+        start_tone_locked(true);
         s_ringing_item = item;
     }
     ESP_LOGI(TAG, "Alarm ringing: %02u:%02u (%s)", item.hour, item.minute, item.label.c_str());
 
-    /* Override mute mode so alarms always ring audibly (restored on dismiss). */
-    GeneralServices::get_instance().set_alarm_audio_override(true, 70);
-
-    if (AudioPlaybackHelper::is_running()) {
-        AudioHelper::PlayUrlConfig cfg{};
-        cfg.interrupt = true;
-        AudioPlaybackHelper::call_function_async(
-            AudioPlaybackHelper::FunctionId::Play,
-            std::string(s_alarm_ring_ready.load() ? kAlarmRingUrl : "file://littlefs/xiaozhi/vocat_alarm.mp3"),
-            BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object());
-    }
-
+    status_led::set(status_led::Source::AlarmRinging, true);
+    Display::get_instance().wake_screen("alarm");
     show_ring_overlay(item);
 }
 
@@ -672,12 +744,9 @@ bool AlarmManager::dismiss_ringing()
             s_due.insert(s_due.begin(), s_ringing_item);
             return false;
         }
-        s_ringing = false;
+        stop_alarm_locked();
     }
-    if (AudioPlaybackHelper::is_running()) {
-        AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Stop);
-    }
-    GeneralServices::get_instance().set_alarm_audio_override(false);
+    status_led::set(status_led::Source::AlarmRinging, false);
     Display::get_instance().send_display_task([this]() {
         hide_ring_overlay();
     });
@@ -708,12 +777,9 @@ bool AlarmManager::snooze_ringing(int snooze_minutes)
             s_snooze_target_epoch_sec = previous_time;
             return false;
         }
-        s_ringing = false;
+        stop_alarm_locked();
     }
-    if (AudioPlaybackHelper::is_running()) {
-        AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Stop);
-    }
-    GeneralServices::get_instance().set_alarm_audio_override(false);
+    status_led::set(status_led::Source::AlarmRinging, false);
     Display::get_instance().send_display_task([this]() {
         hide_ring_overlay();
     });
@@ -722,7 +788,7 @@ bool AlarmManager::snooze_ringing(int snooze_minutes)
 
 uint32_t AlarmManager::push_notification(const std::string &title, const std::string &body, const std::string &source)
 {
-    std::lock_guard<std::mutex> lock(s_mu);
+    std::unique_lock<std::mutex> lock(s_mu);
     NotificationItem n{};
     n.id = s_next_notify_id++;
     n.title = title.empty() ? "通知" : title;
@@ -742,7 +808,25 @@ uint32_t AlarmManager::push_notification(const std::string &title, const std::st
     if (s_notifications.size() > kMaxNotifications) {
         s_notifications.resize(kMaxNotifications);
     }
-    return s_notifications.front().id;
+    const auto id = s_notifications.front().id;
+    auto notify = s_new_notice;
+    lock.unlock();
+    if (notify) notify();
+    return id;
+}
+
+void AlarmManager::set_notification_callback(void (*callback)())
+{
+    std::lock_guard lock(s_mu);
+    s_new_notice = callback;
+}
+
+std::optional<NotificationItem> AlarmManager::recent_notification() const
+{
+    std::lock_guard lock(s_mu);
+    if (s_notifications.empty() || esp_timer_get_time() - s_notifications.front().created_us >= 8000000)
+        return std::nullopt;
+    return s_notifications.front();
 }
 
 std::vector<NotificationItem> AlarmManager::list_notifications() const

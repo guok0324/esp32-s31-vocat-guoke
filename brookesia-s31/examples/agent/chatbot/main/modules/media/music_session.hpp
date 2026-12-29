@@ -85,6 +85,7 @@ struct MusicSnapshot {
     int64_t netease_song_id = 0;
     bool netease_liked = false;
     std::string current_lyric;
+    uint32_t current_lyric_duration_ms = 0;
     std::string last_error;
     DownloadStatus download{};
 };
@@ -149,6 +150,12 @@ public:
     /* Unified playback control: "toggle", "pause", "resume", "play", "stop", "next", "previous". */
     PlayCommandResult control(const std::string &action, uint32_t expected_epoch = 0);
 
+    // One device-side timer shared by both watch players. Zero cancels.
+    void set_sleep_timer(unsigned minutes);
+    unsigned sleep_remaining_seconds() const;
+    // Invalidate older asynchronous playback requests on manual or timed stop.
+    uint32_t playback_stop_generation() const;
+
     /* Start or report download for a validated online track_id (or current/last online track if empty). */
     DownloadJobResult download_track(const std::string &track_id = "");
     DownloadJobResult job_status(uint32_t request_id = 0);
@@ -164,7 +171,8 @@ public:
                        const std::string &title, const std::string &artist,
                        const std::string &album, uint32_t duration_ms, uint32_t elapsed_ms);
     void note_user_action();
-    void note_netease_meta(int64_t song_id, bool liked, const std::string &lyric_line);
+    void note_netease_meta(int64_t song_id, bool liked, const std::string &lyric_line,
+                           uint32_t lyric_duration_ms = 0);
     void set_netease_controller(std::function<bool(const std::string &action)> fn);
 
     std::optional<TrackItem> find_track_by_id(const std::string &track_id) const;
@@ -172,6 +180,10 @@ public:
 
 private:
     MusicSession() = default;
+    static bool tick_sleep_timer();
+    static bool stop_watch_session(uint32_t epoch, const std::string *timer_url = nullptr);
+    PlayCommandResult play_track_impl(const std::string &track_id, bool open_ui,
+                                      std::vector<std::string> local_queue, uint32_t keep_queue_epoch);
     void remember_track_locked(const TrackItem &item);
     PlayCommandResult step_local_track(int delta, bool from_saved = false);
 };

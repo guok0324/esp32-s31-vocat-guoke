@@ -35,7 +35,7 @@ constexpr int kRowH = 56;
 void style_card(lv_obj_t *obj, uint32_t color, int radius)
 {
     watch_ui::style_card(obj, color, radius, 0);
-    watch_ui::attach_press_style(obj);
+    watch_ui::attach_press_style(obj, watch_ui::theme().surface_hi);
 }
 
 lv_obj_t *make_section_header(lv_obj_t *parent, const char *text)
@@ -96,6 +96,29 @@ bool ScreenWifiList::on_enter(const std::string &, const std::string &)
     }
     if (root_ != nullptr) {
         watch_ui::apply_screen_bg(root_);
+        const auto &t = watch_ui::theme();
+        if (styled_theme_ != static_cast<uint8_t>(t.id)) {
+            // This screen is cached: refresh it in place without a new scan or pool.
+            styled_theme_ = static_cast<uint8_t>(t.id);
+            for (auto *icon : {back_icon_, scan_icon_}) {
+                lv_obj_set_style_bg_color(lv_obj_get_parent(icon), lv_color_hex(t.surface), 0);
+                watch_ui::attach_press_style(lv_obj_get_parent(icon), t.surface_hi);
+            }
+            lv_obj_set_style_text_color(back_icon_, lv_color_hex(t.text), 0);
+            lv_obj_set_style_text_color(scan_icon_, lv_color_hex(t.accent), 0);
+            lv_obj_set_style_text_color(title_, lv_color_hex(t.text), 0);
+            for (auto *label : {saved_header_, nearby_header_, status_label_}) {
+                lv_obj_set_style_text_color(label, lv_color_hex(t.text_sub), 0);
+            }
+            for (auto &slot : rows_) {
+                watch_ui::attach_press_style(slot.row, t.surface_hi);
+                lv_obj_set_style_text_color(slot.name_label, lv_color_hex(t.text), 0);
+                lv_obj_set_style_bg_color(slot.more_btn, lv_color_hex(t.surface_hi), 0);
+                lv_obj_set_style_bg_color(slot.more_btn, lv_color_hex(t.accent), LV_STATE_PRESSED);
+                lv_obj_set_style_text_color(lv_obj_get_child(slot.more_btn, 0), lv_color_hex(t.text_sub), 0);
+                if (!slot.ssid.empty()) update_row_slot(slot);
+            }
+        }
         if (!Display::get_instance().set_active_source_role(Display::DrawSource::Lvgl)) {
             ESP_LOGE(TAG, "Failed to activate LVGL display source");
         }
@@ -128,6 +151,7 @@ bool ScreenWifiList::on_exit(const std::string &, const std::string &)
 void ScreenWifiList::build_ui()
 {
     const auto &t = watch_ui::theme();
+    styled_theme_ = static_cast<uint8_t>(t.id);
     root_ = lv_obj_create(nullptr);
     lv_obj_remove_style_all(root_);
     lv_obj_set_size(root_, LV_HOR_RES, LV_VER_RES);
@@ -139,41 +163,43 @@ void ScreenWifiList::build_ui()
     lv_obj_t *back = lv_obj_create(root_);
     style_card(back, t.surface, LV_RADIUS_CIRCLE);
     lv_obj_set_size(back, 38, 38);
-    lv_obj_set_pos(back, 88, 38);
+    lv_obj_set_ext_click_area(back, 5);
+    lv_obj_set_pos(back, 88, 37);
     lv_obj_add_event_cb(back, [](lv_event_t *) {
         if (Display::get_instance().is_click_allowed()) {
             Display::get_instance().trigger_ui_action("ScrollRight");
         }
     }, LV_EVENT_SHORT_CLICKED, nullptr);
-    lv_obj_t *back_icon = lv_label_create(back);
-    lv_obj_set_style_text_font(back_icon, &font_icons, 0);
-    lv_obj_set_style_text_color(back_icon, lv_color_hex(t.text), 0);
-    lv_label_set_text(back_icon, WI_BACK);
-    lv_obj_center(back_icon);
+    back_icon_ = lv_label_create(back);
+    lv_obj_set_style_text_font(back_icon_, &font_icons, 0);
+    lv_obj_set_style_text_color(back_icon_, lv_color_hex(t.text), 0);
+    lv_label_set_text(back_icon_, WI_BACK);
+    lv_obj_center(back_icon_);
 
     /* Rescan */
     lv_obj_t *scan = lv_obj_create(root_);
     style_card(scan, t.surface, LV_RADIUS_CIRCLE);
     lv_obj_set_size(scan, 38, 38);
-    lv_obj_align(scan, LV_ALIGN_TOP_RIGHT, -88, 38);
+    lv_obj_set_ext_click_area(scan, 5);
+    lv_obj_align(scan, LV_ALIGN_TOP_RIGHT, -88, 37);
     lv_obj_add_event_cb(scan, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenWifiList *>(lv_event_get_user_data(e))) {
             self->request_scan(true);
         }
     }, LV_EVENT_SHORT_CLICKED, this);
-    lv_obj_t *scan_icon = lv_label_create(scan);
-    lv_obj_set_style_text_font(scan_icon, &font_icons, 0);
-    lv_obj_set_style_text_color(scan_icon, lv_color_hex(t.accent), 0);
-    lv_label_set_text(scan_icon, WI_REFRESH);
-    lv_obj_center(scan_icon);
+    scan_icon_ = lv_label_create(scan);
+    lv_obj_set_style_text_font(scan_icon_, &font_icons, 0);
+    lv_obj_set_style_text_color(scan_icon_, lv_color_hex(t.accent), 0);
+    lv_label_set_text(scan_icon_, WI_REFRESH);
+    lv_obj_center(scan_icon_);
 
     /* Title */
-    lv_obj_t *title = lv_label_create(root_);
-    lv_obj_set_style_text_font(title, &font_ui_20, 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(t.text), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 44);
-    lv_label_set_text(title, "WLAN");
+    title_ = lv_label_create(root_);
+    lv_obj_set_style_text_font(title_, &font_ui_20, 0);
+    lv_obj_set_style_text_color(title_, lv_color_hex(t.text), 0);
+    lv_obj_align(title_, LV_ALIGN_TOP_MID, 0, 44);
+    lv_label_set_text(title_, "WLAN");
 
     /* Scrollable list container */
     list_container_ = lv_obj_create(root_);
@@ -226,6 +252,7 @@ void ScreenWifiList::build_ui()
         slot.more_btn = lv_obj_create(slot.row);
         lv_obj_remove_style_all(slot.more_btn);
         lv_obj_set_size(slot.more_btn, 40, 40);
+        lv_obj_set_ext_click_area(slot.more_btn, 4);
         lv_obj_set_style_radius(slot.more_btn, 20, 0);
         lv_obj_set_style_bg_color(slot.more_btn, lv_color_hex(t.surface_hi), 0);
         lv_obj_set_style_bg_color(slot.more_btn, lv_color_hex(t.accent), LV_STATE_PRESSED);
@@ -347,6 +374,7 @@ void ScreenWifiList::destroy_ui()
         lv_obj_delete(root_);
     }
     root_ = list_container_ = status_label_ = saved_header_ = nearby_header_ = nullptr;
+    back_icon_ = scan_icon_ = title_ = nullptr;
     for (auto &slot : rows_) {
         slot.row = slot.name_label = slot.info_label = slot.more_btn = nullptr;
         slot.ssid.clear();

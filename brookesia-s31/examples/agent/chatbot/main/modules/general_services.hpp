@@ -40,8 +40,6 @@ public:
     bool is_muted() const;
     void set_muted(bool muted);
     void toggle_mute();
-    /* Temporarily bypass mute (e.g. for an active alarm) and restore afterwards. */
-    void set_alarm_audio_override(bool active, int min_volume = 65);
 
     struct PlaybackStatus {
         std::string url;
@@ -66,9 +64,6 @@ private:
     std::atomic<int> user_volume_{-1};
     std::atomic<int> last_nonzero_volume_{30};
     std::atomic<bool> user_muted_{false};
-    bool alarm_override_active_ = false;
-    bool alarm_saved_muted_ = false;
-    int alarm_saved_volume_ = 30;
     esp_brookesia::service::EventRegistry::SignalConnection audio_volume_connection_;
     esp_brookesia::service::EventRegistry::SignalConnection audio_mute_connection_;
     esp_brookesia::service::EventRegistry::SignalConnection bt_connection_;

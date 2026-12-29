@@ -109,6 +109,10 @@ public:
     }
 
     static void set_touch_collection_owner(TouchCollectionOwner owner);
+    // Temporarily blank the physical output, keeping user power/brightness intact.
+    bool mask_first_frame(uint32_t output_id, bool masked);
+    bool set_screen_sleep(uint32_t output_id, bool sleep);
+    bool set_brightness_limit(uint8_t percent);
     // Call before starting the service to keep the panel dark until the app presents its first frame.
     void set_start_with_backlight_off() { start_with_backlight_off_ = true; }
     static TouchCollectionOwner touch_collection_owner();
@@ -261,6 +265,8 @@ private:
         hal::InterfaceHandle<hal::display::BacklightIface> backlight;
         uint8_t backlight_brightness = 0;
         bool backlight_on = false;
+        bool frame_masked = false;
+        bool screen_sleeping = false;
         bool render_scheduled = false;
         uint32_t inflight_frame_id = 0;
         bool dynamic_output = false;
@@ -498,6 +504,7 @@ private:
     bool emit_backlight_on_off_changed(uint32_t output_id, const std::string &output_name, bool on);
     static uint8_t map_percentage_to_hardware(uint8_t percentage, uint8_t min, uint8_t max);
 
+    uint8_t brightness_limit_ = 100;
     mutable std::mutex mutex_;
     std::map<uint32_t, OutputContext> outputs_;
     std::map<uint32_t, SourceContext> sources_;

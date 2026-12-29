@@ -138,6 +138,18 @@ bool ScreenWifi::on_enter(const std::string &from_state, const std::string &acti
         build_ui();
     }
     watch_ui::apply_screen_bg(root_);
+    const auto &t = watch_ui::theme();
+    lv_obj_set_style_bg_color(lv_obj_get_parent(back_label_), lv_color_hex(t.surface), 0);
+    lv_obj_set_style_bg_color(lv_obj_get_parent(back_label_), lv_color_hex(t.surface_press), LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(back_label_, lv_color_hex(t.text), 0);
+    lv_obj_set_style_bg_color(lv_obj_get_parent(ssid_label_), lv_color_hex(t.surface), 0);
+    lv_obj_set_style_text_color(ssid_label_, lv_color_hex(t.text), 0);
+    lv_obj_set_style_bg_color(field_box_, lv_color_hex(t.surface), 0);
+    lv_obj_set_style_border_color(field_box_, lv_color_hex(t.accent), 0);
+    lv_obj_set_style_bg_color(info_container_, lv_color_hex(t.surface), 0);
+    lv_obj_set_style_text_color(info_lines_, lv_color_hex(t.text), 0);
+    lv_obj_set_style_bg_color(info_pw_btn_, lv_color_hex(t.surface), 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(info_pw_btn_, 0), lv_color_hex(t.text), 0);
     keyboard_.restyle();
     keyboard_.set_mode(watch_ui::RoundKeyboard::Mode::Lower, true);
     lv_screen_load(root_);
@@ -197,10 +209,11 @@ void ScreenWifi::build_ui()
     lv_obj_align(title_label_, LV_ALIGN_TOP_MID, 0, 18);
     lv_label_set_text(title_label_, "连接 Wi-Fi");
 
-    /* Back + SSID pill (y=44..74, x=76..284, r_corner = 171.2 <= 172) */
+    /* Back and SSID: keep the 48 px back target above the password field. */
     lv_obj_t *back = lv_button_create(root_);
-    lv_obj_set_pos(back, 76, 44);
-    lv_obj_set_size(back, 34, 30);
+    lv_obj_set_pos(back, 76, 39);
+    lv_obj_set_size(back, 30, 30);
+    lv_obj_set_ext_click_area(back, 9);
     lv_obj_set_style_radius(back, 15, 0);
     lv_obj_set_style_bg_color(back, lv_color_hex(t.surface), 0);
     lv_obj_set_style_bg_color(back, lv_color_hex(t.surface_press), LV_STATE_PRESSED);
@@ -212,15 +225,15 @@ void ScreenWifi::build_ui()
             Display::get_instance().trigger_ui_action("ScrollRight");
         }
     }, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *back_label = lv_label_create(back);
-    lv_label_set_text(back_label, WI_BACK);
-    lv_obj_set_style_text_font(back_label, &font_icons, 0);
-    lv_obj_set_style_text_color(back_label, lv_color_hex(t.text), 0);
-    lv_obj_center(back_label);
+    back_label_ = lv_label_create(back);
+    lv_label_set_text(back_label_, WI_BACK);
+    lv_obj_set_style_text_font(back_label_, &font_icons, 0);
+    lv_obj_set_style_text_color(back_label_, lv_color_hex(t.text), 0);
+    lv_obj_center(back_label_);
 
     lv_obj_t *ssid_card = lv_obj_create(root_);
     lv_obj_remove_style_all(ssid_card);
-    lv_obj_set_pos(ssid_card, 116, 44);
+    lv_obj_set_pos(ssid_card, 116, 39);
     lv_obj_set_size(ssid_card, 168, 30);
     lv_obj_set_style_radius(ssid_card, 15, 0);
     lv_obj_set_style_bg_color(ssid_card, lv_color_hex(t.surface), 0);
@@ -321,16 +334,16 @@ void ScreenWifi::build_ui()
     lv_obj_set_style_text_line_space(info_lines_, 8, 0);
     lv_obj_set_width(info_lines_, 224);
 
-    /* Info action buttons container (y=216..306) */
+    /* Two 48 px rows with a 4 px gap. */
     info_actions_ = lv_obj_create(root_);
     lv_obj_remove_style_all(info_actions_);
-    lv_obj_set_pos(info_actions_, 0, 216);
-    lv_obj_set_size(info_actions_, kScreen, 94);
+    lv_obj_set_pos(info_actions_, 0, 212);
+    lv_obj_set_size(info_actions_, kScreen, 100);
     lv_obj_remove_flag(info_actions_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(info_actions_, LV_OBJ_FLAG_HIDDEN);
 
-    /* Row 1: [断开连接 / 连接网络] + [修改密码] (2x 118x40, gap 8 -> x=58..302) */
-    info_primary_btn_ = watch_ui::create_solid_pill(info_actions_, "断开连接", t.surface, t.text, 118, 40, &info_primary_lbl_);
+    /* Row 1: [断开连接 / 连接网络] + [修改密码] (2x 118x48, gap 8 -> x=58..302) */
+    info_primary_btn_ = watch_ui::create_solid_pill(info_actions_, "断开连接", t.surface, t.text, 118, 48, &info_primary_lbl_);
     lv_obj_set_pos(info_primary_btn_, 58, 0);
     lv_obj_add_flag(info_primary_btn_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(info_primary_btn_, [](lv_event_t *e) {
@@ -341,7 +354,7 @@ void ScreenWifi::build_ui()
         else self->connect_saved_now();
     }, LV_EVENT_CLICKED, this);
 
-    info_pw_btn_ = watch_ui::create_solid_pill(info_actions_, "修改密码", t.surface, t.text, 118, 40);
+    info_pw_btn_ = watch_ui::create_solid_pill(info_actions_, "修改密码", t.surface, t.text, 118, 48);
     lv_obj_set_pos(info_pw_btn_, 184, 0);
     lv_obj_add_flag(info_pw_btn_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(info_pw_btn_, [](lv_event_t *e) {
@@ -350,9 +363,9 @@ void ScreenWifi::build_ui()
         if (self && !self->busy_) self->switch_to_password_mode();
     }, LV_EVENT_CLICKED, this);
 
-    /* Row 2: [删除此 Wi-Fi] (164x38 centered at y=48 -> abs y=264..302, r <= 150) */
-    info_del_btn_ = watch_ui::create_solid_pill(info_actions_, "删除此 Wi-Fi", t.danger, 0xFFFFFF, 164, 38);
-    lv_obj_set_pos(info_del_btn_, (kScreen - 164) / 2, 48);
+    /* Row 2: [删除此 Wi-Fi] (164x48, y=264..312) */
+    info_del_btn_ = watch_ui::create_solid_pill(info_actions_, "删除此 Wi-Fi", 0xAD1842, 0xFFFFFF, 164, 48);
+    lv_obj_set_pos(info_del_btn_, (kScreen - 164) / 2, 52);
     lv_obj_add_flag(info_del_btn_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(info_del_btn_, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
@@ -376,7 +389,7 @@ void ScreenWifi::destroy_ui()
         lv_obj_delete(root_);
     }
     root_ = nullptr;
-    title_label_ = ssid_label_ = nullptr;
+    back_label_ = title_label_ = ssid_label_ = nullptr;
     field_box_ = field_label_ = eye_btn_ = eye_outline_ = eye_pupil_ = eye_slash_ = nullptr;
     info_container_ = info_lines_ = info_actions_ = nullptr;
     info_primary_btn_ = info_primary_lbl_ = info_pw_btn_ = info_del_btn_ = nullptr;

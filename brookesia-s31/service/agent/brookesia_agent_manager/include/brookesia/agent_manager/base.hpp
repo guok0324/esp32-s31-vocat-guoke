@@ -293,6 +293,7 @@ protected:
     void trigger_general_event(GeneralEvent event);
 
     bool feed_audio_decoder_data(const uint8_t *data, size_t data_size);
+    bool feed_audio_decoder_data(const uint8_t *data, size_t data_size, bool &submitted);
 
     bool is_general_action_running(GeneralAction action);
 

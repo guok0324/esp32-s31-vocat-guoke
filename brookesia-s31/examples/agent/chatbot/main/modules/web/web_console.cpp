@@ -40,6 +40,7 @@
 
 #include "brookesia/service_helper.hpp"
 #include "modules/camera_capture.hpp"
+#include "modules/power/clock_sync.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/alarm/alarm_manager.hpp"
 #include "modules/weather/weather_service.hpp"
@@ -67,7 +68,6 @@ constexpr size_t kChunkBytes = 64 * 1024;
 constexpr size_t kUploadChunkBytes = 64 * 1024;
 constexpr size_t kMaxJsonBodyBytes = 4096;
 constexpr size_t kMaxListEntries = 128;
-constexpr uint64_t kUploadFreeMarginBytes = 4ULL * 1024ULL * 1024ULL; // 4 MB safety reserve
 
 std::mutex s_srv_mu;
 httpd_handle_t s_ctrl_srv = nullptr;
@@ -424,7 +424,7 @@ async function submitCode(code){
   setStatus('正在验证配对码...');
   try{
     const r=await fetch('/api/local/session',{method:'POST',mode:'same-origin',
-      headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({code,epoch_ms:Date.now()})});
     if(r.ok){
       grid.classList.add('ok');
       setStatus('配对成功，正在进入控制台...','ok');
@@ -560,6 +560,9 @@ esp_err_t handle_pair(httpd_req_t *req)
     if (!read_json_body(req, &body, error)) return send_error_json(req, "400 Bad Request", error);
     const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "code"));
     const std::string code = value ? value : "";
+    const cJSON *j_epoch_ms = cJSON_GetObjectItemCaseSensitive(body, "epoch_ms");
+    const std::time_t browser_epoch = cJSON_IsNumber(j_epoch_ms)
+        ? static_cast<std::time_t>(j_epoch_ms->valuedouble / 1000.0) : 0;
     cJSON_Delete(body);
 
     std::string cookie;
@@ -583,6 +586,9 @@ esp_err_t handle_pair(httpd_req_t *req)
         cookie = "vocat_lan=" + s_session_token + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" +
                  std::to_string(kSessionSeconds);
     }
+    if (browser_epoch > 0) {
+        watch_clock::apply_time(browser_epoch, watch_clock::Source::LocalWeb, false);
+    }
     httpd_resp_set_hdr(req, "Set-Cookie", cookie.c_str());
     cJSON *result = cJSON_CreateObject();
     cJSON_AddBoolToObject(result, "ok", true);
@@ -601,10 +607,39 @@ esp_err_t require_session(httpd_req_t *req)
     return route->handler(req);
 }
 
+esp_err_t handle_time_sync(httpd_req_t *req)
+{
+    cJSON *body = nullptr;
+    std::string error;
+    if (!read_json_body(req, &body, error)) return send_error_json(req, "400 Bad Request", error);
+    const cJSON *j_ms = cJSON_GetObjectItemCaseSensitive(body, "epoch_ms");
+    const cJSON *j_sec = cJSON_GetObjectItemCaseSensitive(body, "epoch");
+    const bool force = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(body, "force"));
+    std::time_t epoch = 0;
+    if (cJSON_IsNumber(j_ms) && j_ms->valuedouble > 0) {
+        epoch = static_cast<std::time_t>(j_ms->valuedouble / 1000.0);
+    } else if (cJSON_IsNumber(j_sec) && j_sec->valuedouble > 0) {
+        epoch = static_cast<std::time_t>(j_sec->valuedouble);
+    }
+    cJSON_Delete(body);
+    if (!watch_clock::valid_epoch(static_cast<int64_t>(epoch))) {
+        return send_error_json(req, "400 Bad Request", "无效时间戳");
+    }
+    const bool applied = watch_clock::apply_time(epoch, watch_clock::Source::LocalWeb, force);
+    cJSON *resp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(resp, "ok", true);
+    cJSON_AddBoolToObject(resp, "applied", applied);
+    cJSON_AddBoolToObject(resp, "clock_calibrated", watch_clock::is_calibrated());
+    cJSON_AddStringToObject(resp, "clock_source", watch_clock::source_label());
+    return send_json(req, resp);
+}
+
 esp_err_t handle_status(httpd_req_t *req)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddBoolToObject(root, "clock_calibrated", watch_clock::is_calibrated());
+    cJSON_AddStringToObject(root, "clock_source", watch_clock::source_label());
     cJSON_AddStringToObject(root, "ip", WebConsole::current_ip().c_str());
     cJSON_AddStringToObject(root, "wifi_phy", WebConsole::negotiated_phy_mode().c_str());
 
@@ -631,6 +666,7 @@ esp_err_t handle_status(httpd_req_t *req)
     const bool sd_ok = storage::sd_ready();
     cJSON *jsd = cJSON_CreateObject();
     cJSON_AddBoolToObject(jsd, "mounted", sd_ok);
+    if (!sd_ok) cJSON_AddStringToObject(jsd, "message", storage::sd_unavailable_message());
     cJSON_AddNumberToObject(jsd, "free_mb", sd_ok ? (static_cast<double>(storage::free_kb()) / 1024.0) : 0.0);
     cJSON_AddNumberToObject(jsd, "total_mb", sd_ok ? (static_cast<double>(storage::total_kb()) / 1024.0) : 0.0);
     cJSON_AddItemToObject(root, "sd", jsd);
@@ -834,7 +870,7 @@ esp_err_t handle_control(httpd_req_t *req)
         storage::SdAccess sd;
         if (!sd) {
             ok = false;
-            err = "SD卡未挂载";
+            err = storage::sd_unavailable_message();
         } else if (!camera_capture::acquire(camera_capture::Lease::Snapshot)) {
             ok = false;
             err = "摄像头启动失败";
@@ -849,8 +885,12 @@ esp_err_t handle_control(httpd_req_t *req)
             } else {
                 std::string path;
                 ok = storage::save_photo(jpg.data(), jpg.size(), path);
-                if (ok) msg = "已保存 " + path;
-                else err = "保存照片失败";
+                if (ok) {
+                    Display::get_instance().refresh_storage_screens(true);
+                    msg = "已保存 " + path;
+                } else {
+                    err = "保存照片失败";
+                }
             }
         }
     } else if (action == "reboot") {
@@ -942,6 +982,7 @@ esp_err_t handle_music_tracks(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "ok", true);
     cJSON *sd_arr = cJSON_AddArrayToObject(root, "sd_tracks");
     cJSON *bi_arr = cJSON_AddArrayToObject(root, "builtin_tracks");
+    if (!storage::sd_ready()) cJSON_AddStringToObject(root, "sd_message", storage::sd_unavailable_message());
     for (const auto &t : tracks) {
         cJSON *it = cJSON_CreateObject();
         cJSON_AddStringToObject(it, "track_id", t.track_id.c_str());
@@ -1379,7 +1420,7 @@ esp_err_t handle_files_list(httpd_req_t *req)
     storage::mount();
     storage::SdAccess sd;
     if (!sd) {
-        return send_error_json(req, "503 Service Unavailable", "SD卡未挂载");
+        return send_error_json(req, "503 Service Unavailable", storage::sd_unavailable_message());
     }
     std::string raw_dir = "/sdcard";
     get_query_param(req, "dir", raw_dir);
@@ -1390,42 +1431,38 @@ esp_err_t handle_files_list(httpd_req_t *req)
         return send_error_json(req, "400 Bad Request", "非法路径，仅允许访问 /sdcard");
     }
 
-    DIR *dir = opendir(dir_path.c_str());
-    if (!dir) {
-        return send_error_json(req, "404 Not Found", "目录不存在");
-    }
-
-    struct Entry {
-        std::string name;
-        bool is_dir = false;
-        size_t size = 0;
+    size_t offset = 0;
+    const auto generation = storage::sd_generation();
+    size_t requested_generation = generation;
+    const auto query_number = [&](const char *key, size_t &number) {
+        std::string text;
+        if (!get_query_param(req, key, text)) return true;
+        const auto *end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, number);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
     };
-    std::vector<Entry> entries;
-    while (const auto *ent = readdir(dir)) {
-        if (ent->d_name[0] == '.') continue;
-        Entry e;
-        e.name = ent->d_name;
-        const std::string full = dir_path + "/" + e.name;
-        struct stat st{};
-        if (stat(full.c_str(), &st) == 0) {
-            e.is_dir = S_ISDIR(st.st_mode);
-            e.size = e.is_dir ? 0 : static_cast<size_t>(st.st_size);
-        }
-        entries.push_back(std::move(e));
-        if (entries.size() >= kMaxListEntries) break;
+    if (!query_number("offset", offset) || !query_number("generation", requested_generation)) {
+        return send_error_json(req, "400 Bad Request", "无效的目录分页参数");
     }
-    closedir(dir);
-
-    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
-        if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
-        return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
-    });
+    if (requested_generation != generation) {
+        return send_error_json(req, "409 Conflict", "SD 卡已更换，请刷新目录");
+    }
+    storage::DirectoryPage page;
+    const int status = storage::list_user_dir(dir_path, offset, kMaxListEntries, page);
+    if (status == 404) return send_error_json(req, "404 Not Found", "目录不存在");
+    if (status == 503) return send_error_json(req, "503 Service Unavailable", storage::sd_unavailable_message());
+    if (status != 200) return send_error_json(req, "500 Internal Server Error", "目录读取失败");
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);
     cJSON_AddStringToObject(root, "dir", dir_path.c_str());
+    cJSON_AddNumberToObject(root, "generation", generation);
+    cJSON_AddNumberToObject(root, "offset", offset);
+    cJSON_AddNumberToObject(root, "page_size", kMaxListEntries);
+    cJSON_AddNumberToObject(root, "next_offset", page.next_offset);
+    cJSON_AddBoolToObject(root, "has_more", page.has_more);
     cJSON *arr = cJSON_AddArrayToObject(root, "entries");
-    for (const auto &e : entries) {
+    for (const auto &e : page.entries) {
         cJSON *it = cJSON_CreateObject();
         cJSON_AddStringToObject(it, "name", e.name.c_str());
         cJSON_AddBoolToObject(it, "is_dir", e.is_dir);
@@ -1470,7 +1507,7 @@ esp_err_t handle_files_raw(httpd_req_t *req)
     storage::mount();
     storage::SdAccess sd;
     if (!sd) {
-        return send_error_json(req, "503 Service Unavailable", "SD卡未挂载");
+        return send_error_json(req, "503 Service Unavailable", storage::sd_unavailable_message());
     }
     std::string raw_path;
     if (!get_query_param(req, "path", raw_path)) {
@@ -1611,34 +1648,36 @@ esp_err_t handle_files_upload(httpd_req_t *req)
     storage::mount();
     storage::SdAccess sd;
     if (!sd) {
-        return send_error_json(req, "503 Service Unavailable", "SD卡未挂载");
+        return send_error_json(req, "503 Service Unavailable", storage::sd_unavailable_message());
     }
     std::string raw_dir, name;
     if (!get_query_param(req, "dir", raw_dir) || !get_query_param(req, "name", name)) {
         return send_error_json(req, "400 Bad Request", "Missing dir or name");
     }
-    std::string dir_path;
-    if (!normalize_user_sd_path(raw_dir, dir_path) || !is_valid_filename(name)) {
+    std::string dir_path, target;
+    if (!normalize_user_sd_path(raw_dir, dir_path) || !is_valid_filename(name) ||
+        !normalize_user_sd_path(dir_path + "/" + name, target)) {
         return send_error_json(req, "400 Bad Request", "非法目录或文件名");
     }
     if (req->content_len <= 0) {
         return send_error_json(req, "400 Bad Request", "空文件不支持上传");
     }
 
-    const uint64_t free_bytes = static_cast<uint64_t>(storage::free_kb()) * 1024ULL;
-    if (free_bytes < static_cast<uint64_t>(req->content_len) + kUploadFreeMarginBytes) {
-        return send_error_json(req, "507 Insufficient Storage", "SD卡剩余空间不足（需保留至少4MB余量）");
+    auto space = storage::check_sd_space(req->content_len);
+    if (space != storage::SdSpace::Ready) {
+        return space == storage::SdSpace::Insufficient ?
+            send_error_json(req, "507 Insufficient Storage", "SD 卡空间不足，上传后需保留 4 MiB") :
+            send_error_json(req, "503 Service Unavailable", storage::sd_space_message(space));
     }
 
     mkdir(dir_path.c_str(), 0777);
-    const std::string target = dir_path + "/" + name;
     struct stat existing{};
     if (stat(target.c_str(), &existing) == 0) {
         return send_error_json(req, "409 Conflict", "目标文件已存在");
     }
-    const std::string part = dir_path + "/." + name + ".upload.part";
+    const std::string part = storage::kLanUploadTemp;
 
-    const int fd = open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    const int fd = open(part.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) {
         return send_error_json(req, "500 Internal Server Error", "无法创建临时写入文件");
     }
@@ -1650,7 +1689,7 @@ esp_err_t handle_files_upload(httpd_req_t *req)
     }
     if (!buf) {
         close(fd);
-        unlink(part.c_str());
+        if (storage::sd_ready()) unlink(part.c_str());
         return send_error_json(req, "500 Internal Server Error", "OOM");
     }
 
@@ -1740,16 +1779,27 @@ esp_err_t handle_files_upload(httpd_req_t *req)
                  prepared_us / 1000, receive_us / 1000, write_us / 1000, (now - finish_started_us) / 1000,
                  chunk_bytes, has_rssi ? ap.rssi : 0, free_min, largest_min);
     };
-    if (!ok || close_rc != 0) {
-        unlink(part.c_str());
+    if (!storage::sd_ready()) {
+        ok = false;
+        err = storage::sd_unavailable_message();
+    }
+    // A concurrent capture or upload can have consumed the reserve since preflight.
+    if (ok && close_rc == 0) {
+        space = storage::check_sd_space(0);
+        if (space != storage::SdSpace::Ready) err = storage::sd_space_message(space);
+    }
+    if (!ok || close_rc != 0 || space != storage::SdSpace::Ready) {
+        if (storage::sd_ready()) unlink(part.c_str());
         am.push_notification("局域网上传失败", name + " · " + (err.empty() ? "写入失败" : err), "局域网");
         log_transfer(err.empty() ? "close_failed" : err.c_str());
+        if (space == storage::SdSpace::Insufficient) return send_error_json(req, "507 Insufficient Storage", err);
+        if (space != storage::SdSpace::Ready) return send_error_json(req, "503 Service Unavailable", err);
         return send_error_json(req, "500 Internal Server Error", err.empty() ? "文件关闭刷盘失败" : err);
     }
 
     const auto commit = storage::publish_new_file(part, target, req->content_len);
     if (commit != storage::PublishResult::Saved) {
-        unlink(part.c_str());
+        if (storage::sd_ready()) unlink(part.c_str());
         log_transfer(commit == storage::PublishResult::Exists ? "exists" : "commit_failed");
         if (commit == storage::PublishResult::Exists) {
             return send_error_json(req, "409 Conflict", "目标文件已存在");
@@ -1778,7 +1828,7 @@ esp_err_t handle_files_mkdir(httpd_req_t *req)
     storage::mount();
     storage::SdAccess sd;
     if (!sd) {
-        return send_error_json(req, "503 Service Unavailable", "SD卡未挂载");
+        return send_error_json(req, "503 Service Unavailable", storage::sd_unavailable_message());
     }
     cJSON *body = nullptr;
     std::string err;
@@ -1791,11 +1841,11 @@ esp_err_t handle_files_mkdir(httpd_req_t *req)
     const std::string name = (cJSON_IsString(jn) && jn->valuestring) ? jn->valuestring : "";
     cJSON_Delete(body);
 
-    std::string dir_path;
-    if (!normalize_user_sd_path(raw_dir, dir_path) || !is_valid_filename(name)) {
+    std::string dir_path, full;
+    if (!normalize_user_sd_path(raw_dir, dir_path) || !is_valid_filename(name) ||
+        !normalize_user_sd_path(dir_path + "/" + name, full)) {
         return send_error_json(req, "400 Bad Request", "非法目录名");
     }
-    const std::string full = dir_path + "/" + name;
     if (mkdir(full.c_str(), 0777) != 0) {
         return send_error_json(req, "400 Bad Request", "创建目录失败（可能已存在）");
     }
@@ -1810,7 +1860,7 @@ esp_err_t handle_files_delete(httpd_req_t *req)
     storage::mount();
     storage::SdAccess sd;
     if (!sd) {
-        return send_error_json(req, "503 Service Unavailable", "SD卡未挂载");
+        return send_error_json(req, "503 Service Unavailable", storage::sd_unavailable_message());
     }
     cJSON *body = nullptr;
     std::string err;
@@ -2012,7 +2062,7 @@ bool WebConsole::start()
         cfg.ctrl_port = ESP_HTTPD_DEF_CTRL_PORT;
         cfg.max_open_sockets = 4;
         cfg.lru_purge_enable = true;
-        cfg.max_uri_handlers = 28;
+        cfg.max_uri_handlers = 30;
         cfg.stack_size = 8192;
         cfg.task_priority = 4;
         cfg.core_id = 0;
@@ -2031,6 +2081,7 @@ bool WebConsole::start()
             {"/api/local/pairing-prompt", HTTP_POST, handle_pairing_prompt, nullptr},
             {"/",                    HTTP_GET,  handle_index,           nullptr},
             {"/api/status",          HTTP_GET,  handle_status,          nullptr},
+            {"/api/time",            HTTP_POST, handle_time_sync,       nullptr},
             {"/api/config",          HTTP_GET,  handle_get_config,      nullptr},
             {"/api/config",          HTTP_POST, handle_post_config,     nullptr},
             {"/api/control",         HTTP_POST, handle_control,         nullptr},

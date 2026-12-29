@@ -409,6 +409,52 @@ void Display::bind_backlights_to_outputs_locked(
     }
 }
 
+bool Display::mask_first_frame(uint32_t output_id, bool masked)
+{
+    std::lock_guard lock(mutex_);
+    auto it = outputs_.find(output_id);
+    if (it == outputs_.end() || !it->second.backlight) return false;
+    auto &output = it->second;
+    if (output.frame_masked == masked) return true;
+    output.frame_masked = masked;
+    if (apply_backlight_state_to_hal(output)) return true;
+    // Never leave a logical mask active if the driver refuses the command.
+    output.frame_masked = false;
+    return apply_backlight_state_to_hal(output) && !masked;
+}
+
+bool Display::set_screen_sleep(uint32_t output_id, bool sleep)
+{
+    std::lock_guard lock(mutex_);
+    auto it = outputs_.find(output_id);
+    if (it == outputs_.end() || !it->second.backlight) return false;
+    auto &output = it->second;
+    if (output.screen_sleeping == sleep) return true;
+    output.screen_sleeping = sleep;
+    if (apply_backlight_state_to_hal(output)) return true;
+    output.screen_sleeping = false;
+    return apply_backlight_state_to_hal(output) && !sleep;
+}
+
+bool Display::set_brightness_limit(uint8_t percent)
+{
+    if (!percent || percent > 100) return false;
+    std::lock_guard lock(mutex_);
+    if (brightness_limit_ == percent) return true;
+    const auto previous = brightness_limit_;
+    brightness_limit_ = percent;
+    for (auto &[id, output] : outputs_) {
+        if (output.backlight && output.backlight_on && !apply_backlight_state_to_hal(output)) {
+            brightness_limit_ = previous;
+            for (auto &[key, active] : outputs_) {
+                if (active.backlight && active.backlight_on) apply_backlight_state_to_hal(active);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Display::apply_backlight_state_to_hal(OutputContext &output)
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
@@ -418,11 +464,11 @@ bool Display::apply_backlight_state_to_hal(OutputContext &output)
     }
 
     const auto hw_value = map_percentage_to_hardware(
-                              output.backlight_brightness,
+                              std::min(output.backlight_brightness, brightness_limit_),
                               BROOKESIA_SERVICE_DISPLAY_BACKLIGHT_BRIGHTNESS_MIN,
                               BROOKESIA_SERVICE_DISPLAY_BACKLIGHT_BRIGHTNESS_MAX
                           );
-    if (output.backlight_on) {
+    if (output.backlight_on && !output.frame_masked && !output.screen_sleeping) {
         if (!output.backlight->set_brightness(hw_value)) {
             BROOKESIA_LOGW("Failed to set backlight brightness to %1% for output %2%", hw_value, output.info.name);
             return false;

@@ -128,6 +128,7 @@ public:
         LoadData,
         ResetData,
         GetPlaybackStatus,
+        SyncPlaybackFocus,
         Max,
     };
 
@@ -353,6 +354,11 @@ private:
                     .type = FunctionValueType::Object,
                     .description = "Object containing url, state and elapsed_ms.",
                 },
+            },
+            {
+                .name = "SyncPlaybackFocus",
+                .description = "Reconcile system audio owners on the playback worker.",
+                .parameters = EMPTY_PARAMETERS,
             },
         }
     };
@@ -802,7 +808,7 @@ BROOKESIA_DESCRIBE_STRUCT(Audio::SourceInfo, (), (id, name, role, preferred_outp
 BROOKESIA_DESCRIBE_STRUCT(Audio::StreamConfig, (), (type, general, queue_size_bytes, queue_policy));
 BROOKESIA_DESCRIBE_ENUM(
     Audio::PlaybackFunctionId, Play, PlayUrls, Pause, Resume, Stop, Seek, SetVolume, GetVolume, SetMute, GetMute,
-    LoadData, ResetData, GetPlaybackStatus, Max
+    LoadData, ResetData, GetPlaybackStatus, SyncPlaybackFocus, Max
 );
 BROOKESIA_DESCRIBE_ENUM(Audio::PlaybackEventId, PlayStateChanged, VolumeChanged, MuteChanged, Max);
 BROOKESIA_DESCRIBE_ENUM(

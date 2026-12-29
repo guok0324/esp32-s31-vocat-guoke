@@ -1,3 +1,4 @@
+#include "modules/audio/media_focus.hpp"
 #include "files.hpp"
 #include "modules/general_services.hpp"
 #include "esp_timer.h"
@@ -16,6 +17,7 @@
 
 #include "private/utils.hpp"
 #include "brookesia/service_helper.hpp"
+#include "modules/ai_agents.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
 #include "modules/hw_jpeg.hpp"
@@ -44,6 +46,7 @@ constexpr uint32_t kText = 0xF5F5F7;
 constexpr uint32_t kSub = 0x8E8E93;
 constexpr uint32_t kAccent = 0x0A84FF;
 
+constexpr size_t kDirectoryPage = 64;
 constexpr size_t kMaxPhotoBytes = 2 * 1024 * 1024;
 
 inline lv_color_t col(uint32_t hex) { return lv_color_hex(hex); }
@@ -96,30 +99,6 @@ lv_obj_t *make_circle_btn(lv_obj_t *parent, int x, int y, int sz, const char *tx
     lv_obj_center(l);
     if (lbl_out) *lbl_out = l;
     return b;
-}
-
-bool delete_path_recursive(const std::string &path, int depth = 0)
-{
-    if (path.empty() || path == "/sdcard" || path.rfind("/sdcard/", 0) != 0 || depth > 12) {
-        return false;
-    }
-    struct stat st{};
-    if (stat(path.c_str(), &st) != 0) return false;
-    if (!S_ISDIR(st.st_mode)) {
-        return unlink(path.c_str()) == 0;
-    }
-    DIR *dir = opendir(path.c_str());
-    if (!dir) return false;
-    std::vector<std::string> children;
-    while (struct dirent *ent = readdir(dir)) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        children.push_back(path + "/" + ent->d_name);
-    }
-    closedir(dir);
-    for (const auto &child : children) {
-        if (!delete_path_recursive(child, depth + 1)) return false;
-    }
-    return rmdir(path.c_str()) == 0;
 }
 
 bool is_valid_rename_target(const std::string &name)
@@ -255,6 +234,23 @@ void ScreenFiles::build_ui()
     lv_obj_set_flex_align(file_list_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(file_list_, 8, 0);
     lv_obj_set_style_pad_bottom(file_list_, 48, 0);
+
+    const auto turn_page = [](lv_event_t *event) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto *self = static_cast<ScreenFiles *>(lv_event_get_user_data(event));
+        if (!self || self->entries_.empty()) return;
+        if (self->entries_.front().card_generation != storage::sd_generation()) {
+            self->load_dir("/sdcard");
+            return;
+        }
+        const bool next = lv_event_get_current_target(event) == self->next_page_;
+        const auto at = self->dir_offset_;
+        self->load_dir(self->current_dir_, next ? at + kDirectoryPage : at - std::min(at, kDirectoryPage));
+    };
+    prev_page_ = make_circle_btn(browser_view_, 126, 280, 40, "上页", kCard, kText, &font_ui_14, turn_page, this);
+    next_page_ = make_circle_btn(browser_view_, 194, 280, 40, "下页", kCard, kText, &font_ui_14, turn_page, this);
+    lv_obj_add_flag(prev_page_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(next_page_, LV_OBJ_FLAG_HIDDEN);
 
     /* ---- 2. Photo / Video Media View (Adaptive Circular Viewport) ---- */
     media_view_ = lv_obj_create(panel_);
@@ -656,7 +652,7 @@ void ScreenFiles::destroy_ui()
         lv_obj_delete(root_);
         root_ = nullptr;
     }
-    panel_ = browser_view_ = dir_title_ = dir_info_ = file_list_ = nullptr;
+    panel_ = browser_view_ = dir_title_ = dir_info_ = file_list_ = prev_page_ = next_page_ = nullptr;
     media_view_ = media_img_ = media_hud_ = media_title_ = nullptr;
     media_vid_hud_ = media_vid_bar_ = media_vid_time_ = nullptr;
     media_back_btn_ = media_play_btn_ = media_play_lbl_ = media_fit_btn_ = media_fit_lbl_ = nullptr;
@@ -706,12 +702,6 @@ void ScreenFiles::close_media()
         video_player_->stop();
         video_player_.reset();
     }
-    if (video_audio_started_) {
-        video_audio_started_ = false;
-        if (AudioPlaybackHelper::is_running()) {
-            AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Stop);
-        }
-    }
     if (media_img_) lv_image_set_src(media_img_, nullptr);
     lv_image_cache_drop(&frame_dsc_);
     video_pixels_.reset();
@@ -723,9 +713,10 @@ void ScreenFiles::close_media()
         audio_timer_ = nullptr;
     }
     video_paused_ = false;
+
 }
 
-void ScreenFiles::load_dir(const std::string &dir_path)
+void ScreenFiles::load_dir(const std::string &dir_path, size_t offset)
 {
     cancel_dir_load();
     current_dir_ = dir_path;
@@ -742,84 +733,94 @@ void ScreenFiles::load_dir(const std::string &dir_path)
         }
     }
 
-    if (file_list_) lv_obj_clean(file_list_);
+    if (file_list_) {
+        lv_obj_clean(file_list_);
+        lv_obj_scroll_to_y(file_list_, 0, LV_ANIM_OFF);
+    }
+    if (prev_page_) lv_obj_add_flag(prev_page_, LV_OBJ_FLAG_HIDDEN);
+    if (next_page_) lv_obj_add_flag(next_page_, LV_OBJ_FLAG_HIDDEN);
+    const auto expected_card = storage::sd_generation();
 
     if (dir_info_) lv_label_set_text(dir_info_, "正在读取");
     auto generation = dir_request_;
     const uint32_t request = generation->load();
-    if (!Display::get_instance().send_storage_task([this, dir_path, generation, request]() {
+    if (!Display::get_instance().send_storage_task([this, dir_path, generation, request, offset, expected_card]() {
         if (generation->load() != request) return;
         storage::mount();
         storage::SdAccess sd;
         if (!sd) {
             Display::get_instance().send_display_task([this, generation, request]() {
-                if (generation->load() == request && dir_info_) lv_label_set_text(dir_info_, "未检测到SD卡");
+                if (generation->load() == request && dir_info_) lv_label_set_text(dir_info_, storage::sd_unavailable_message());
             });
             return;
         }
+        const auto card_generation = storage::sd_generation();
+        storage::DirectoryPage page;
+        const bool opened = (!offset || card_generation == expected_card) &&
+            storage::list_user_dir(dir_path, offset, kDirectoryPage, page, true, generation.get(), request) == 200;
+        if (generation->load() != request) return;
         std::vector<Entry> entries;
-        DIR *dir = opendir(dir_path.c_str());
-        if (dir) {
-            while (struct dirent *ent = readdir(dir)) {
-                if (generation->load() != request) break;
-                if (ent->d_name[0] == '.' || ends_with_ci(ent->d_name, ".part")) continue;
-                Entry e{};
-                e.name = ent->d_name;
-                e.full_path = dir_path + "/" + e.name;
-                struct stat st{};
-                if (stat(e.full_path.c_str(), &st) == 0) {
-                    if (S_ISDIR(st.st_mode)) {
-                        e.kind = FileKind::Dir;
-                    } else {
-                        e.size_bytes = static_cast<uint64_t>(st.st_size);
-                        if (ends_with_ci(e.name.c_str(), ".mp3") || ends_with_ci(e.name.c_str(), ".wav") ||
-                            ends_with_ci(e.name.c_str(), ".flac") || ends_with_ci(e.name.c_str(), ".aac") ||
-                            ends_with_ci(e.name.c_str(), ".ogg") || ends_with_ci(e.name.c_str(), ".m4a")) {
-                            e.kind = FileKind::Audio;
-                        } else if (ends_with_ci(e.name.c_str(), ".jpg") || ends_with_ci(e.name.c_str(), ".jpeg")) {
-                            e.kind = FileKind::Image;
-                        } else if (ends_with_ci(e.name.c_str(), ".mjpg") || ends_with_ci(e.name.c_str(), ".mjpeg")) {
-                            e.kind = FileKind::VideoMjpg;
-                        } else if (ends_with_ci(e.name.c_str(), ".mp4") || ends_with_ci(e.name.c_str(), ".m4v") ||
-                                   ends_with_ci(e.name.c_str(), ".mov")) {
-                            e.kind = FileKind::VideoMp4;
-                        } else if (ends_with_ci(e.name.c_str(), ".txt") || ends_with_ci(e.name.c_str(), ".log") ||
-                                   ends_with_ci(e.name.c_str(), ".json") || ends_with_ci(e.name.c_str(), ".md")) {
-                            e.kind = FileKind::Text;
-                        } else {
-                            e.kind = FileKind::Other;
-                        }
-                    }
-                    entries.push_back(std::move(e));
-                    if (entries.size() >= 64) break;
+        entries.reserve(page.entries.size());
+        for (auto &item : page.entries) {
+            Entry e{};
+            e.card_generation = card_generation;
+            e.name = std::move(item.name);
+            e.full_path = dir_path + "/" + e.name;
+            if (item.is_dir) {
+                e.kind = FileKind::Dir;
+            } else {
+                e.size_bytes = item.size;
+                if (ends_with_ci(e.name.c_str(), ".mp3") || ends_with_ci(e.name.c_str(), ".wav") ||
+                    ends_with_ci(e.name.c_str(), ".flac") || ends_with_ci(e.name.c_str(), ".aac") ||
+                    ends_with_ci(e.name.c_str(), ".ogg") || ends_with_ci(e.name.c_str(), ".m4a")) {
+                    e.kind = FileKind::Audio;
+                } else if (ends_with_ci(e.name.c_str(), ".jpg") || ends_with_ci(e.name.c_str(), ".jpeg")) {
+                    e.kind = FileKind::Image;
+                } else if (ends_with_ci(e.name.c_str(), ".mjpg") || ends_with_ci(e.name.c_str(), ".mjpeg")) {
+                    e.kind = FileKind::VideoMjpg;
+                } else if (ends_with_ci(e.name.c_str(), ".mp4") || ends_with_ci(e.name.c_str(), ".m4v") ||
+                           ends_with_ci(e.name.c_str(), ".mov")) {
+                    e.kind = FileKind::VideoMp4;
+                } else if (ends_with_ci(e.name.c_str(), ".txt") || ends_with_ci(e.name.c_str(), ".log") ||
+                           ends_with_ci(e.name.c_str(), ".json") || ends_with_ci(e.name.c_str(), ".md")) {
+                    e.kind = FileKind::Text;
+                } else {
+                    e.kind = FileKind::Other;
                 }
             }
-            closedir(dir);
+            entries.push_back(std::move(e));
         }
 
-        std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
-            if ((a.kind == FileKind::Dir) != (b.kind == FileKind::Dir)) {
-                return a.kind == FileKind::Dir;
-            }
-            return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
-        });
-
-
-        if (generation->load() != request) return;
-        const auto free_kb = storage::free_kb();
-        const bool opened = dir != nullptr;
+        uint64_t free = 0;
+        const auto capacity = storage::check_sd_space(0, 0, &free);
         Display::get_instance().send_display_task(
-            [this, generation, request, opened, entries = std::move(entries), free_kb]() mutable {
+            [this, generation, request, opened, entries = std::move(entries), capacity, free, card_generation,
+             offset, more = page.has_more]() mutable {
                 if (generation->load() != request) return;
-                if (!opened) {
-                    if (dir_info_) lv_label_set_text(dir_info_, "无法读取");
+                if (!opened || !storage::sd_ready() || card_generation != storage::sd_generation()) {
+                    if (dir_info_) lv_label_set_text(dir_info_, storage::sd_ready() ? "无法读取" : storage::sd_unavailable_message());
+                    return;
+                }
+                if (offset && entries.empty()) {
+                    load_dir(current_dir_); // Directory shrank while browsing.
                     return;
                 }
                 entries_ = std::move(entries);
+                dir_offset_ = offset;
+                lv_obj_set_flag(prev_page_, LV_OBJ_FLAG_HIDDEN, !offset);
+                lv_obj_set_flag(next_page_, LV_OBJ_FLAG_HIDDEN, !more);
                 if (dir_info_) {
-                    char buf[48];
-                    const double gb = static_cast<double>(free_kb) / (1024.0 * 1024.0);
-                    snprintf(buf, sizeof(buf), "%u 项 / 可用 %.1fGB", static_cast<unsigned>(entries_.size()), gb);
+                    char buf[64], detail[32];
+                    if (capacity == storage::SdSpace::Ready) {
+                        snprintf(detail, sizeof(detail), "可用 %.1fGB", static_cast<double>(free) / (1024 * 1024 * 1024));
+                    } else {
+                        snprintf(detail, sizeof(detail), "%s", storage::sd_space_message(capacity));
+                    }
+                    if (offset || more) {
+                        snprintf(buf, sizeof(buf), "第 %u 页 / %s", static_cast<unsigned>(offset / kDirectoryPage + 1), detail);
+                    } else {
+                        snprintf(buf, sizeof(buf), "%u 项 / %s", static_cast<unsigned>(entries_.size()), detail);
+                    }
                     lv_label_set_text(dir_info_, buf);
                 }
                 render_dir_rows();
@@ -993,6 +994,10 @@ void ScreenFiles::render_dir_rows()
 
 void ScreenFiles::open_entry(const Entry &e)
 {
+    if (!storage::sd_ready()) {
+        if (dir_info_) lv_label_set_text(dir_info_, storage::sd_unavailable_message());
+        return;
+    }
     switch (e.kind) {
     case FileKind::Dir:
         load_dir(e.full_path);
@@ -1028,11 +1033,11 @@ void ScreenFiles::open_photo(const std::string &path, const std::string &name)
         auto *buffer = static_cast<uint16_t *>(heap_caps_aligned_alloc(64, 360 * 360 * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
         const std::shared_ptr<uint16_t> pixels(buffer, heap_caps_free);
         int w = 0, h = 0;
-        const bool ok = buffer && hw_jpeg::decode_file_to_rgb565(path.c_str(), kMaxPhotoBytes, buffer, 360, 360, &w, &h);
+        const bool ok = buffer && hw_jpeg::decode_file_to_rgb565(path.c_str(), kMaxPhotoBytes, buffer, 360, 360, &w, &h, true);
         Display::get_instance().send_display_task([this, name, generation, request, pixels, ok, w, h]() {
             if (generation->load() != request) return;
             if (!ok) {
-                if (media_title_) lv_label_set_text(media_title_, "无法读取照片");
+                if (media_title_) lv_label_set_text(media_title_, storage::sd_ready() ? "无法读取照片" : storage::sd_unavailable_message());
                 return;
             }
             photo_pixels_ = pixels;
@@ -1117,16 +1122,18 @@ void ScreenFiles::execute_delete_selected()
     close_action_modals();
     if (dir_info_) lv_label_set_text(dir_info_, "正在删除...");
     if (!Display::get_instance().send_storage_task([this, victim, reload_dir, generation, request]() {
+        if (generation->load() != request) return;
         storage::SdAccess sd;
-        const bool ok = sd && delete_path_recursive(victim.full_path);
-        if (ok && (victim.kind == FileKind::Audio || victim.kind == FileKind::Dir ||
-                   victim.full_path.rfind("/sdcard/music", 0) == 0)) {
-            media::MusicSession::get_instance().scan_local_tracks();
+        std::string err;
+        if (!sd) err = storage::sd_unavailable_message();
+        else if (victim.card_generation != storage::sd_generation()) err = "SD 卡已更换，请刷新";
+        else if (generation->load() == request) {
+            storage::delete_user_path(victim.full_path, err, victim.kind == FileKind::Dir);
         }
-        Display::get_instance().send_display_task([this, ok, reload_dir, generation, request]() {
+        Display::get_instance().send_display_task([this, err, reload_dir, generation, request]() {
             if (generation->load() != request || !is_active_.load() || view_ != View::Browser) return;
-            load_dir(reload_dir);
-            if (!ok && dir_info_) lv_label_set_text(dir_info_, "删除失败");
+            if (err.empty()) load_dir(reload_dir);
+            else if (dir_info_) lv_label_set_text(dir_info_, err.c_str());
         });
     }) && dir_info_) {
         lv_label_set_text(dir_info_, "文件管理忙，请重试");
@@ -1175,31 +1182,23 @@ void ScreenFiles::execute_rename_selected(const std::string &new_name)
     }
     const Entry target = selected_entry_;
     const std::string reload_dir = current_dir_;
-    const std::string dst_path = reload_dir + "/" + new_name;
     const auto generation = dir_request_;
     const auto request = generation->load();
     close_action_modals();
     if (dir_info_) lv_label_set_text(dir_info_, "正在重命名...");
-    if (!Display::get_instance().send_storage_task([this, target, dst_path, reload_dir, generation, request]() {
+    if (!Display::get_instance().send_storage_task([this, target, new_name, reload_dir, generation, request]() {
+        if (generation->load() != request) return;
         storage::SdAccess sd;
-        struct stat st{};
-        bool ok = false;
-        const char *err = "重命名失败";
-        if (sd) {
-            if (stat(dst_path.c_str(), &st) == 0) {
-                err = "同名文件已存在";
-            } else if (rename(target.full_path.c_str(), dst_path.c_str()) == 0) {
-                ok = true;
-                if (target.kind == FileKind::Audio || target.kind == FileKind::Dir ||
-                        reload_dir.rfind("/sdcard/music", 0) == 0) {
-                    media::MusicSession::get_instance().scan_local_tracks();
-                }
-            }
+        std::string err;
+        if (!sd) err = storage::sd_unavailable_message();
+        else if (target.card_generation != storage::sd_generation()) err = "SD 卡已更换，请刷新";
+        else if (generation->load() == request) {
+            storage::rename_user_path(target.full_path, new_name, err);
         }
-        Display::get_instance().send_display_task([this, ok, err, reload_dir, generation, request]() {
+        Display::get_instance().send_display_task([this, err, reload_dir, generation, request]() {
             if (generation->load() != request || !is_active_.load() || view_ != View::Browser) return;
-            if (ok) load_dir(reload_dir);
-            else if (dir_info_) lv_label_set_text(dir_info_, err);
+            if (err.empty()) load_dir(reload_dir);
+            else if (dir_info_) lv_label_set_text(dir_info_, err.c_str());
         });
     }) && dir_info_) {
         lv_label_set_text(dir_info_, "文件管理忙，请重试");
@@ -1302,7 +1301,8 @@ void ScreenFiles::open_video(const std::string &path, const std::string &name)
                 open_audio(path, name, true);
                 return;
             }
-            if (media_title_) lv_label_set_text(media_title_, err.empty() ? "无法播放视频" : err.c_str());
+            if (media_title_) lv_label_set_text(media_title_, !storage::sd_ready() ? storage::sd_unavailable_message() :
+                                                (err.empty() ? "无法播放视频" : err.c_str()));
             if (media_vid_time_) lv_label_set_text(media_vid_time_, "播放失败");
             if (media_hud_) lv_obj_remove_flag(media_hud_, LV_OBJ_FLAG_HIDDEN);
         });
@@ -1347,7 +1347,8 @@ void ScreenFiles::toggle_audio()
 {
     const auto url = audio_url_;
     GeneralServices::get_playback_status([this, url](const GeneralServices::PlaybackStatus &status) {
-        if (view_ != View::Audio || audio_url_ != url || !is_active_.load(std::memory_order_acquire)) return;
+        if (view_ != View::Audio || audio_url_ != url || !is_active_.load(std::memory_order_acquire) ||
+                !watch_audio::can_start_music()) return;
         if (status.url == url && status.state == "Playing") {
             AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Pause);
         } else if (status.url == url && status.state == "Paused") {
@@ -1376,7 +1377,8 @@ void ScreenFiles::open_audio(const std::string &path, const std::string &name, b
     lv_slider_set_value(audio_vol_slider_, GeneralServices::get_instance().user_volume(0), LV_ANIM_OFF);
     set_view(View::Audio);
     GeneralServices::get_playback_status([this, url](const GeneralServices::PlaybackStatus &status) {
-        if (view_ != View::Audio || audio_url_ != url || !is_active_.load(std::memory_order_acquire)) return;
+        if (view_ != View::Audio || audio_url_ != url || !is_active_.load(std::memory_order_acquire) ||
+                !watch_audio::can_start_music()) return;
         if (status.url != url || status.state == "Idle") {
             AudioHelper::PlayUrlConfig cfg{};
             cfg.interrupt = true;
@@ -1399,6 +1401,7 @@ void ScreenFiles::open_text(const std::string &path, const std::string &name)
     storage::SdAccess sd;
     FILE *fp = sd ? fopen(path.c_str(), "rb") : nullptr;
     std::string content;
+    bool read_ok = false;
     if (fp) {
         char buf[512];
         size_t r = 0;
@@ -1406,6 +1409,7 @@ void ScreenFiles::open_text(const std::string &path, const std::string &name)
             content.append(buf, r);
             if (content.size() >= 3072) break;
         }
+        read_ok = !ferror(fp);
         fclose(fp);
     }
     if (text_title_) {
@@ -1414,7 +1418,8 @@ void ScreenFiles::open_text(const std::string &path, const std::string &name)
     }
     if (text_body_) {
         const std::string clean = watch_ui::sanitize_text(content, &font_ui_14);
-        lv_label_set_text(text_body_, !clean.empty() ? clean.c_str() : "(空文档)");
+        lv_label_set_text(text_body_, read_ok ? (clean.empty() ? "(空文档)" : clean.c_str()) :
+                          (storage::sd_ready() ? "无法读取" : storage::sd_unavailable_message()));
     }
     set_view(View::Text);
 }

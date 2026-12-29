@@ -16,6 +16,9 @@ logs/
 **/*.local.hpp
 *.local.hpp
 
+# ---- cloud web/server (deployed separately, never pushed to firmware GitHub repo) ----
+/cloud/
+
 # ---- misc ----
 __pycache__/
 *.pyc

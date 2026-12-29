@@ -45,6 +45,12 @@ struct DisplaySourceConfig {
     bool use_psram = false;
     // Called on the LVGL task. completed is true for the synchronous handover strip.
     void (*on_spi_flush)(bool completed) = nullptr;
+    // Optional, dedicated DMA-capable storage for SPI panels. Caller owns
+    // memory until panel transfers have drained, including on source changes.
+    uint8_t *spi_staging = nullptr;
+    uint32_t spi_staging_bytes = 0;
+    // Optional single pending strip. Requires a double-buffered SPI display.
+    int spi_transfer_core = -1;
 };
 
 class DisplaySourceImpl;

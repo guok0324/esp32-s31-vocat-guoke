@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include "esp_chip_info.h"
 #include "esp_heap_caps.h"
@@ -29,12 +30,11 @@
 #include "modules/web/web_console.hpp"
 
 using namespace esp_brookesia;
-using AudioHelper = service::helper::Audio;
-using AudioPlaybackHelper = service::helper::AudioPlayback;
 
 extern lv_font_t font_ui_14;
 extern lv_font_t font_ui_20;
 extern lv_font_t font_ui_28;
+extern lv_font_t font_weather_56;
 extern lv_font_t font_icons;
 
 namespace {
@@ -68,46 +68,486 @@ lv_obj_t *make_pill_btn(lv_obj_t *parent, int x, int y, int w, int h, const char
     return btn;
 }
 
-lv_obj_t *make_watch_header(lv_obj_t *parent, const char *title_str, lv_obj_t **back_btn_out = nullptr)
-{
-    /* Symmetrical round-screen header: 36x36 back button at (100, 26) and dead-center
-     * title at TOP_MID (0, 32) share the exact horizontal centerline y=44 inside R_safe=172. */
-    lv_obj_t *back = make_pill_btn(parent, 100, 26, 36, 36, WI_BACK, watch_ui::theme().surface, &font_icons, [](lv_event_t *) {
-        if (Display::get_instance().is_click_allowed()) {
-            Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher));
-        }
-    }, nullptr);
-    if (back_btn_out) *back_btn_out = back;
-
-    lv_obj_t *title = lv_label_create(parent);
-    lv_obj_set_style_text_font(title, &font_ui_20, 0);
-    lv_obj_set_style_text_color(title, col(watch_ui::theme().text), 0);
-    lv_label_set_text(title, title_str);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 32);
-    return title;
-}
 
 }  // namespace
 
 /* ============================================================================
- * ScreenTimer (Huawei Watch Style Dial Stopwatch & Countdown)
+ * ScreenStopwatch (Chrono Instrument Dial + 20-Lap Fastest/Slowest List)
  * ========================================================================== */
 
 namespace {
-constexpr int kPresetsSec[] = {60, 180, 300, 600};
-constexpr const char *kPresetNames[] = {"1分钟", "3分钟", "5分钟", "10分钟"};
+constexpr uint32_t kStopwatchAmber = 0xF5A814;
+constexpr uint32_t kStopwatchInk = 0x161205;
+constexpr uint32_t kTimerGold = 0xF7BC1E;
+constexpr uint32_t kPomoFocusColor = 0xFF6B4A;
+
+lv_obj_t *make_round_ctrl_btn(lv_obj_t *parent, int x, int y, int d, const char *txt,
+                              uint32_t bg, uint32_t fg, lv_event_cb_t cb, void *ud,
+                              lv_obj_t **lbl_out = nullptr)
+{
+    lv_obj_t *btn = lv_obj_create(parent);
+    watch_ui::style_card(btn, bg, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_set_size(btn, d, d);
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    if (cb) lv_obj_add_event_cb(btn, cb, LV_EVENT_SHORT_CLICKED, ud);
+    lv_obj_t *l = lv_label_create(btn);
+    lv_obj_set_style_text_font(l, &font_ui_14, 0);
+    lv_obj_set_style_text_color(l, col(fg), 0);
+    lv_label_set_text(l, txt);
+    lv_obj_center(l);
+    if (lbl_out) *lbl_out = l;
+    return btn;
+}
+
+lv_obj_t *make_colon_dot(lv_obj_t *parent, uint32_t color_hex)
+{
+    lv_obj_t *d = lv_obj_create(parent);
+    lv_obj_remove_style_all(d);
+    lv_obj_set_size(d, 5, 5);
+    lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(d, col(color_hex), 0);
+    lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(d, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    return d;
+}
+
+void style_timer_roller(lv_obj_t *r)
+{
+    const auto &t = watch_ui::theme();
+    lv_obj_set_style_bg_color(r, col(t.surface), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(r, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(r, 14, LV_PART_MAIN);
+    lv_obj_set_style_text_font(r, &font_ui_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(r, col(t.text_sub), LV_PART_MAIN);
+    lv_obj_set_style_text_line_space(r, 8, LV_PART_MAIN);
+
+    lv_obj_set_style_bg_color(r, col(t.surface_hi), LV_PART_SELECTED);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, LV_PART_SELECTED);
+    lv_obj_set_style_radius(r, 10, LV_PART_SELECTED);
+    lv_obj_set_style_text_font(r, &font_ui_20, LV_PART_SELECTED);
+    lv_obj_set_style_text_color(r, col(t.text), LV_PART_SELECTED);
+}
+
+const char *opts_00_23()
+{
+    static const char *k =
+        "00\n01\n02\n03\n04\n05\n06\n07\n08\n09\n10\n11\n"
+        "12\n13\n14\n15\n16\n17\n18\n19\n20\n21\n22\n23";
+    return k;
+}
+
+const char *opts_00_59()
+{
+    static const char *k =
+        "00\n01\n02\n03\n04\n05\n06\n07\n08\n09\n"
+        "10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n"
+        "20\n21\n22\n23\n24\n25\n26\n27\n28\n29\n"
+        "30\n31\n32\n33\n34\n35\n36\n37\n38\n39\n"
+        "40\n41\n42\n43\n44\n45\n46\n47\n48\n49\n"
+        "50\n51\n52\n53\n54\n55\n56\n57\n58\n59";
+    return k;
+}
+
+constexpr uint32_t kPomoFocusChoices[] = {5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 90};
+constexpr const char *kPomoFocusOpts = "5\n10\n15\n20\n25\n30\n35\n40\n45\n50\n60\n90";
+constexpr uint32_t kPomoBreakChoices[] = {1, 2, 3, 5, 8, 10, 15, 20, 30};
+constexpr const char *kPomoBreakOpts = "1\n2\n3\n5\n8\n10\n15\n20\n30";
+constexpr uint8_t kPomoRoundChoices[] = {1, 2, 3, 4, 5, 6, 8};
+constexpr const char *kPomoRoundOpts = "1\n2\n3\n4\n5\n6\n8";
+} // namespace
+
+ScreenStopwatch::ScreenStopwatch()
+    : StateBase(BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Stopwatch))
+{
+    init_screen_ = lv_screen_active();
+    build_ui();
+    theme_listener_ = watch_ui::add_theme_listener([this]() {
+        if (root_) watch_ui::apply_screen_bg(root_);
+        rebuild_laps();
+        update_ui(true);
+    });
+}
+
+ScreenStopwatch::~ScreenStopwatch()
+{
+    watch_ui::remove_theme_listener(theme_listener_);
+    theme_listener_ = 0;
+    if (timer_ != nullptr) {
+        lv_timer_delete(timer_);
+        timer_ = nullptr;
+    }
+    destroy_ui();
+}
+
+void ScreenStopwatch::build_ui()
+{
+    const auto &t = watch_ui::theme();
+    root_ = lv_obj_create(nullptr);
+    lv_obj_remove_style_all(root_);
+    lv_obj_set_size(root_, round_ui::kScreenSize, round_ui::kScreenSize);
+    watch_ui::apply_screen_bg(root_);
+    lv_obj_remove_flag(root_, LV_OBJ_FLAG_SCROLLABLE);
+
+    panel_ = lv_obj_create(root_);
+    lv_obj_remove_style_all(panel_);
+    lv_obj_set_size(panel_, round_ui::kScreenSize, round_ui::kScreenSize);
+    lv_obj_set_style_bg_opa(panel_, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
+
+    orbital_ring_.attach(panel_, 348, 4);
+
+    lv_obj_t *badge = lv_obj_create(panel_);
+    watch_ui::style_card(badge, t.surface, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_size(badge, 76, 26);
+    lv_obj_align(badge, LV_ALIGN_TOP_MID, 0, 26);
+    lv_obj_t *bl = lv_label_create(badge);
+    lv_obj_set_style_text_font(bl, &font_ui_14, 0);
+    lv_obj_set_style_text_color(bl, col(kStopwatchAmber), 0);
+    lv_label_set_text(bl, "秒表");
+    lv_obj_center(bl);
+
+    /* Giant Chrono Dial: font_weather_56 MM + twin amber dots + SS + .cs */
+    lv_obj_t *dial = lv_obj_create(panel_);
+    lv_obj_remove_style_all(dial);
+    lv_obj_set_size(dial, LV_SIZE_CONTENT, 68);
+    lv_obj_set_flex_flow(dial, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(dial, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(dial, 4, 0);
+    lv_obj_remove_flag(dial, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_align(dial, LV_ALIGN_TOP_MID, 6, 62);
+
+    min_label_ = lv_label_create(dial);
+    lv_obj_set_style_text_font(min_label_, &font_weather_56, 0);
+    lv_obj_set_style_text_color(min_label_, col(t.text), 0);
+    lv_label_set_text(min_label_, "00");
+
+    lv_obj_t *colon_col = lv_obj_create(dial);
+    lv_obj_remove_style_all(colon_col);
+    lv_obj_set_size(colon_col, 8, 24);
+    lv_obj_set_flex_flow(colon_col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(colon_col, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(colon_col, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    make_colon_dot(colon_col, kStopwatchAmber);
+    make_colon_dot(colon_col, kStopwatchAmber);
+
+    sec_label_ = lv_label_create(dial);
+    lv_obj_set_style_text_font(sec_label_, &font_weather_56, 0);
+    lv_obj_set_style_text_color(sec_label_, col(t.text), 0);
+    lv_label_set_text(sec_label_, "00");
+
+    cs_label_ = lv_label_create(dial);
+    lv_obj_set_style_text_font(cs_label_, &font_ui_20, 0);
+    lv_obj_set_style_text_color(cs_label_, col(kStopwatchAmber), 0);
+    lv_obj_set_style_pad_top(cs_label_, 18, 0);
+    lv_label_set_text(cs_label_, ".00");
+
+    sub_label_ = lv_label_create(panel_);
+    lv_obj_set_style_text_font(sub_label_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(sub_label_, col(t.text_sub), 0);
+    lv_label_set_text(sub_label_, "准备就绪");
+    lv_obj_align(sub_label_, LV_ALIGN_TOP_MID, 0, 134);
+
+    /* Scrollable Lap List (up to 20 laps with fastest green / slowest coral badges) */
+    lap_list_ = lv_obj_create(panel_);
+    lv_obj_remove_style_all(lap_list_);
+    lv_obj_set_size(lap_list_, 238, 78);
+    lv_obj_align(lap_list_, LV_ALIGN_TOP_MID, 0, 160);
+    lv_obj_set_flex_flow(lap_list_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(lap_list_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(lap_list_, 5, 0);
+    lv_obj_add_flag(lap_list_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(lap_list_, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(lap_list_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_event_cb(lap_list_, [](lv_event_t *) {
+        Display::get_instance().notify_scroll_activity();
+    }, LV_EVENT_SCROLL, nullptr);
+
+    /* Symmetrical Bottom Twin Circular Controls (56x56 inside R_safe <= 168) */
+    aux_btn_ = make_round_ctrl_btn(panel_, 110, 248, 56, "重置", t.surface, t.text, [](lv_event_t *e) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        if (auto *self = static_cast<ScreenStopwatch *>(lv_event_get_user_data(e))) self->lap_or_reset();
+    }, this, &aux_label_);
+
+    start_btn_ = make_round_ctrl_btn(panel_, 194, 248, 56, "开始", kStopwatchAmber, kStopwatchInk, [](lv_event_t *e) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        if (auto *self = static_cast<ScreenStopwatch *>(lv_event_get_user_data(e))) self->toggle_running();
+    }, this, &start_label_);
+}
+
+void ScreenStopwatch::destroy_ui()
+{
+    orbital_ring_.destroy();
+    if (root_) {
+        lv_obj_delete(root_);
+        root_ = nullptr;
+    }
+    panel_ = min_label_ = sec_label_ = cs_label_ = sub_label_ = lap_list_ = nullptr;
+    start_btn_ = start_label_ = aux_btn_ = aux_label_ = nullptr;
+}
+
+void ScreenStopwatch::toggle_running()
+{
+    if (is_running_) {
+        tick();
+        is_running_ = false;
+    } else {
+        is_running_ = true;
+        last_tick_us_ = esp_timer_get_time();
+    }
+    update_ui(true);
+}
+
+void ScreenStopwatch::lap_or_reset()
+{
+    if (is_running_) {
+        tick();
+        ++lap_count_;
+        const uint64_t split = elapsed_ms_ >= last_lap_ms_ ? (elapsed_ms_ - last_lap_ms_) : 0;
+        last_lap_ms_ = elapsed_ms_;
+        laps_.insert(laps_.begin(), LapEntry{lap_count_, split, elapsed_ms_});
+        if (laps_.size() > 20) laps_.pop_back();
+        rebuild_laps();
+        update_ui(true);
+        return;
+    }
+    elapsed_ms_ = 0;
+    last_lap_ms_ = 0;
+    lap_count_ = 0;
+    laps_.clear();
+    rebuild_laps();
+    update_ui(true);
+}
+
+bool ScreenStopwatch::control(const std::string &action)
+{
+    if (action == "start" || action == "resume") {
+        if (!is_running_) toggle_running();
+        return true;
+    }
+    if (action == "pause") {
+        if (is_running_) toggle_running();
+        return true;
+    }
+    if (action == "lap") {
+        if (!is_running_) return false;
+        lap_or_reset();
+        return true;
+    }
+    if (action == "reset") {
+        if (is_running_) toggle_running();
+        lap_or_reset();
+        return true;
+    }
+    return false;
+}
+
+ScreenStopwatch::Snapshot ScreenStopwatch::snapshot() const
+{
+    uint64_t elapsed = elapsed_ms_;
+    if (is_running_ && last_tick_us_ > 0) {
+        const int64_t now = esp_timer_get_time();
+        if (now > last_tick_us_) {
+            elapsed += static_cast<uint64_t>((now - last_tick_us_) / 1000);
+        }
+    }
+    return Snapshot{is_running_, elapsed, lap_count_};
+}
+
+void ScreenStopwatch::rebuild_laps()
+{
+    if (!lap_list_) return;
+    lv_obj_clean(lap_list_);
+    if (laps_.empty()) return;
+
+    const auto &t = watch_ui::theme();
+    uint64_t min_split = UINT64_MAX;
+    uint64_t max_split = 0;
+    if (laps_.size() >= 2) {
+        for (const auto &lp : laps_) {
+            min_split = std::min(min_split, lp.split_ms);
+            max_split = std::max(max_split, lp.split_ms);
+        }
+    }
+
+    auto fmt_ms = [](uint64_t ms, char *out, size_t n) {
+        const uint32_t cs = static_cast<uint32_t>((ms / 10) % 100);
+        const uint32_t sec = static_cast<uint32_t>((ms / 1000) % 60);
+        const uint32_t min = static_cast<uint32_t>(ms / 60000);
+        std::snprintf(out, n, "%02u:%02u.%02u", (unsigned)min, (unsigned)sec, (unsigned)cs);
+    };
+
+    for (const auto &lp : laps_) {
+        const bool is_fast = (laps_.size() >= 2 && lp.split_ms == min_split && min_split != max_split);
+        const bool is_slow = (laps_.size() >= 2 && lp.split_ms == max_split && min_split != max_split);
+        lv_obj_t *row = lv_obj_create(lap_list_);
+        watch_ui::apply_theme_card(row, is_fast || is_slow, 10);
+        lv_obj_set_size(row, 232, 26);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_SCROLL_CHAIN);
+
+        char b1[20], b2[20];
+        std::snprintf(b1, sizeof(b1), "#%02u", (unsigned)lp.idx);
+        lv_obj_t *l1 = lv_label_create(row);
+        lv_obj_set_style_text_font(l1, &font_ui_14, 0);
+        lv_obj_set_style_text_color(l1, col(is_fast ? watch_ui::C_GREEN : (is_slow ? watch_ui::C_CORAL : t.text_sub)), 0);
+        lv_label_set_text(l1, b1);
+        lv_obj_align(l1, LV_ALIGN_LEFT_MID, 10, 0);
+
+        if (is_fast || is_slow) {
+            lv_obj_t *tag = lv_label_create(row);
+            lv_obj_set_style_text_font(tag, &font_ui_14, 0);
+            lv_obj_set_style_text_color(tag, col(is_fast ? watch_ui::C_GREEN : watch_ui::C_CORAL), 0);
+            lv_label_set_text(tag, is_fast ? "最快" : "最慢");
+            lv_obj_align(tag, LV_ALIGN_LEFT_MID, 46, 0);
+        }
+
+        fmt_ms(lp.split_ms, b2, sizeof(b2));
+        lv_obj_t *l2 = lv_label_create(row);
+        lv_obj_set_style_text_font(l2, &font_ui_14, 0);
+        lv_obj_set_style_text_color(l2, col(is_fast ? watch_ui::C_GREEN : (is_slow ? watch_ui::C_CORAL : t.text)), 0);
+        lv_label_set_text(l2, b2);
+        lv_obj_align(l2, LV_ALIGN_RIGHT_MID, -10, 0);
+    }
+}
+
+void ScreenStopwatch::tick()
+{
+    if (!is_running_) return;
+    const int64_t now = esp_timer_get_time();
+    if (last_tick_us_ > 0 && now > last_tick_us_) {
+        const auto delta_ms = (now - last_tick_us_) / 1000;
+        elapsed_ms_ += static_cast<uint64_t>(delta_ms);
+        last_tick_us_ += delta_ms * 1000;
+    }
+    if (is_active_.load(std::memory_order_acquire)) update_ui(false);
+}
+
+void ScreenStopwatch::update_ui(bool update_controls)
+{
+    const auto &t = watch_ui::theme();
+    if (update_controls && start_btn_ && start_label_) {
+        lv_obj_set_style_bg_color(start_btn_, col(is_running_ ? 0xF97316 : kStopwatchAmber), 0);
+        lv_label_set_text(start_label_, is_running_ ? "暂停" : "开始");
+        lv_obj_set_style_text_color(start_label_, col(kStopwatchInk), 0);
+    }
+    if (update_controls && aux_btn_ && aux_label_) {
+        lv_obj_set_style_bg_color(aux_btn_, col(t.surface), 0);
+        lv_label_set_text(aux_label_, is_running_ ? "计次" : "重置");
+        lv_obj_set_style_text_color(aux_label_, col(t.text), 0);
+    }
+    if (update_controls && sub_label_) {
+        char sbuf[32];
+        if (lap_count_ > 0) {
+            std::snprintf(sbuf, sizeof(sbuf), "%s · 共 %u 圈",
+                          is_running_ ? "计时中" : "已暂停", (unsigned)lap_count_);
+            lv_label_set_text(sub_label_, sbuf);
+        } else {
+            lv_label_set_text(sub_label_, is_running_ ? "计时中" : (elapsed_ms_ > 0 ? "已暂停" : "准备就绪"));
+        }
+        lv_obj_set_style_text_color(sub_label_, col(is_running_ ? kStopwatchAmber : t.text_sub), 0);
+    }
+    const uint32_t cs = static_cast<uint32_t>((elapsed_ms_ / 10) % 100);
+    const uint32_t sec = static_cast<uint32_t>((elapsed_ms_ / 1000) % 60);
+    const uint32_t min = static_cast<uint32_t>((elapsed_ms_ / 60000) % 100);
+    char mb[8], sb[8], cb[8];
+    std::snprintf(mb, sizeof(mb), "%02u", (unsigned)min);
+    std::snprintf(sb, sizeof(sb), "%02u", (unsigned)sec);
+    std::snprintf(cb, sizeof(cb), ".%02u", (unsigned)cs);
+    if (min_label_ && std::strcmp(lv_label_get_text(min_label_), mb) != 0) lv_label_set_text(min_label_, mb);
+    if (sec_label_ && std::strcmp(lv_label_get_text(sec_label_), sb) != 0) lv_label_set_text(sec_label_, sb);
+    if (cs_label_ && std::strcmp(lv_label_get_text(cs_label_), cb) != 0) lv_label_set_text(cs_label_, cb);
+    const int arc_pct = static_cast<int>((elapsed_ms_ % 60000) * 100 / 60000);
+    orbital_ring_.set_progress(arc_pct, kStopwatchAmber);
+}
+
+bool ScreenStopwatch::on_enter(const std::string &, const std::string &)
+{
+    is_active_.store(true, std::memory_order_release);
+    if (root_ == nullptr) {
+        init_screen_ = lv_screen_active();
+        build_ui();
+    }
+    if (root_) watch_ui::apply_screen_bg(root_);
+    lv_screen_load(root_);
+    tick();
+    update_ui(true);
+
+    if (timer_ == nullptr) {
+        timer_ = lv_timer_create([](lv_timer_t *t) {
+            auto *self = static_cast<ScreenStopwatch *>(lv_timer_get_user_data(t));
+            if (self != nullptr && self->is_active_.load(std::memory_order_acquire)) {
+                self->tick();
+            }
+        }, 50, this);
+    }
+
+    BROOKESIA_CHECK_FALSE_RETURN(
+        Display::get_instance().set_active_source_role(Display::DrawSource::Lvgl, [this]() {
+            if (!is_active_.load(std::memory_order_acquire) || !root_) return;
+            lv_obj_invalidate(root_);
+            if (auto *r = lv_display_get_refr_timer(lv_obj_get_display(root_))) lv_timer_ready(r);
+        }), false, "Failed to activate LVGL display source"
+    );
+    return true;
+}
+
+bool ScreenStopwatch::on_exit(const std::string &, const std::string &)
+{
+    is_active_.store(false, std::memory_order_release);
+    if (timer_ != nullptr) {
+        lv_timer_delete(timer_);
+        timer_ = nullptr;
+    }
+    if (init_screen_) lv_screen_load(init_screen_);
+    return true;
+}
+
+/* ============================================================================
+ * ScreenTimer (Chrono Instrument Countdown + Pomodoro + Compact 3-Roller Custom)
+ * ========================================================================== */
+
+namespace {
+// One timer per display. Only the UI task touches the ScreenTimer instance;
+// keep background status readers independent of LVGL and of the page lifetime.
+std::mutex s_timer_snapshot_mu;
+ScreenTimer::TimerSnapshot s_timer_view;
+int64_t s_timer_anchor_us = 0;
+
+struct CdPreset {
+    uint32_t sec;
+    const char *label;
+};
+constexpr CdPreset kCdPresets[] = {
+    {30,   "30秒"},
+    {60,   "1分"},
+    {180,  "3分"},
+    {300,  "5分"},
+    {600,  "10分"},
+    {900,  "15分"},
+    {1200, "20分"},
+    {1800, "30分"},
+    {3600, "1小时"},
+};
+constexpr int kCdPresetCount = sizeof(kCdPresets) / sizeof(kCdPresets[0]);
+
 struct PomoPreset {
     uint32_t focus_sec;
     uint32_t break_sec;
+    uint8_t rounds;
     const char *label;
 };
 constexpr PomoPreset kPomoPresets[] = {
-    {25 * 60, 5 * 60,  "25/5 分钟"},
-    {45 * 60, 10 * 60, "45/10 分钟"},
-    {15 * 60, 3 * 60,  "15/3 分钟"},
+    {25 * 60, 5 * 60,  4, "25/5"},
+    {45 * 60, 10 * 60, 4, "45/10"},
+    {50 * 60, 10 * 60, 4, "50/10"},
+    {15 * 60, 3 * 60,  4, "15/3"},
+    {90 * 60, 20 * 60, 2, "90/20"},
 };
-constexpr uint32_t kPomoFocusColor = 0xFF6B4A;
-}
+constexpr int kPomoPresetCount = sizeof(kPomoPresets) / sizeof(kPomoPresets[0]);
+} // namespace
 
 extern void ai_agents_refresh_bt_emote_banner();
 
@@ -116,10 +556,27 @@ ScreenTimer::ScreenTimer()
 {
     init_screen_ = lv_screen_active();
     build_ui();
+    publish_snapshot();
+    theme_listener_ = watch_ui::add_theme_listener([this]() {
+        if (root_) watch_ui::apply_screen_bg(root_);
+        if (picker_view_) watch_ui::apply_screen_bg(picker_view_);
+        for (int i = 0; i < 3; ++i) {
+            if (picker_rollers_[i]) style_timer_roller(picker_rollers_[i]);
+        }
+        rebuild_presets();
+        update_ui(true);
+    });
 }
 
 ScreenTimer::~ScreenTimer()
 {
+    {
+        std::lock_guard lock(s_timer_snapshot_mu);
+        s_timer_view = {};
+        s_timer_anchor_us = 0;
+    }
+    watch_ui::remove_theme_listener(theme_listener_);
+    theme_listener_ = 0;
     cancel_alarm();
     stop_emote_sync_timer();
     if (emote_sync_timer_ != nullptr) {
@@ -148,59 +605,183 @@ void ScreenTimer::build_ui()
     lv_obj_set_style_bg_opa(panel_, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Full-perimeter OrbitalRing maps countdown / stopwatch / pomodoro progress onto the watch rim */
-    orbital_ring_.attach(panel_, 344, 4);
+    main_view_ = lv_obj_create(panel_);
+    lv_obj_remove_style_all(main_view_);
+    lv_obj_set_size(main_view_, round_ui::kScreenSize, round_ui::kScreenSize);
+    lv_obj_remove_flag(main_view_, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Top solid 3-way segmented pill: 秒表 | 倒计 | 番茄 (196x34 @ y=44 -> r_corner=167.6 <= 172) */
-    lv_obj_t *seg = lv_obj_create(panel_);
+    orbital_ring_.attach(main_view_, 348, 4);
+
+    /* Top 2-way Segmented Pill: 倒计时 | 番茄钟 */
+    lv_obj_t *seg = lv_obj_create(main_view_);
     watch_ui::style_card(seg, t.surface, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_size(seg, 196, 34);
-    lv_obj_align(seg, LV_ALIGN_TOP_MID, 0, 44);
+    lv_obj_set_size(seg, 166, 32);
+    lv_obj_align(seg, LV_ALIGN_TOP_MID, 0, 26);
     lv_obj_set_style_pad_all(seg, 3, 0);
-    lv_obj_set_style_pad_column(seg, 3, 0);
+    lv_obj_set_style_pad_column(seg, 4, 0);
     lv_obj_set_flex_flow(seg, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(seg, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    tab_sw_ = make_pill_btn(seg, 0, 0, 61, 28, "秒表", t.accent, &font_ui_14, [](lv_event_t *e) {
-        if (!Display::get_instance().is_click_allowed()) return;
-        if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->set_mode(Mode::Stopwatch);
-    }, this);
-    tab_cd_ = make_pill_btn(seg, 0, 0, 61, 28, "倒计", t.surface, &font_ui_14, [](lv_event_t *e) {
+    tab_cd_ = make_pill_btn(seg, 0, 0, 78, 26, "倒计时", kTimerGold, &font_ui_14, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->set_mode(Mode::Countdown);
     }, this);
-    tab_pomo_ = make_pill_btn(seg, 0, 0, 61, 28, "番茄", t.surface, &font_ui_14, [](lv_event_t *e) {
+    tab_pomo_ = make_pill_btn(seg, 0, 0, 78, 26, "番茄钟", t.surface, &font_ui_14, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->set_mode(Mode::Pomodoro);
     }, this);
 
-    time_label_ = lv_label_create(panel_);
-    lv_obj_set_style_text_font(time_label_, &font_ui_28, 0);
-    lv_obj_set_style_text_color(time_label_, col(t.text), 0);
-    lv_label_set_text(time_label_, "00:00.0");
-    lv_obj_align(time_label_, LV_ALIGN_TOP_MID, 0, 118);
+    /* Giant MM:SS Readout (font_weather_56 + twin colon dots) */
+    mm_ss_row_ = lv_obj_create(main_view_);
+    lv_obj_remove_style_all(mm_ss_row_);
+    lv_obj_set_size(mm_ss_row_, LV_SIZE_CONTENT, 68);
+    lv_obj_set_flex_flow(mm_ss_row_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(mm_ss_row_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(mm_ss_row_, 5, 0);
+    lv_obj_remove_flag(mm_ss_row_, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_align(mm_ss_row_, LV_ALIGN_TOP_MID, 0, 66);
 
-    sub_label_ = lv_label_create(panel_);
+    min_label_ = lv_label_create(mm_ss_row_);
+    lv_obj_set_style_text_font(min_label_, &font_weather_56, 0);
+    lv_obj_set_style_text_color(min_label_, col(t.text), 0);
+    lv_label_set_text(min_label_, "03");
+
+    lv_obj_t *ccol = lv_obj_create(mm_ss_row_);
+    lv_obj_remove_style_all(ccol);
+    lv_obj_set_size(ccol, 8, 26);
+    lv_obj_set_flex_flow(ccol, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(ccol, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(ccol, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    colon_dot1_ = make_colon_dot(ccol, kTimerGold);
+    colon_dot2_ = make_colon_dot(ccol, kTimerGold);
+
+    sec_label_ = lv_label_create(mm_ss_row_);
+    lv_obj_set_style_text_font(sec_label_, &font_weather_56, 0);
+    lv_obj_set_style_text_color(sec_label_, col(t.text), 0);
+    lv_label_set_text(sec_label_, "00");
+
+    /* Fallback HH:MM:SS readout for >= 1 hour durations */
+    hms_label_ = lv_label_create(main_view_);
+    lv_obj_set_style_text_font(hms_label_, &font_ui_28, 0);
+    lv_obj_set_style_text_color(hms_label_, col(t.text), 0);
+    lv_label_set_text(hms_label_, "01:00:00");
+    lv_obj_align(hms_label_, LV_ALIGN_TOP_MID, 0, 84);
+    lv_obj_add_flag(hms_label_, LV_OBJ_FLAG_HIDDEN);
+
+    sub_label_ = lv_label_create(main_view_);
     lv_obj_set_style_text_font(sub_label_, &font_ui_14, 0);
     lv_obj_set_style_text_color(sub_label_, col(t.text_sub), 0);
     lv_label_set_text(sub_label_, "准备就绪");
-    lv_obj_align(sub_label_, LV_ALIGN_TOP_MID, 0, 162);
+    lv_obj_align(sub_label_, LV_ALIGN_TOP_MID, 0, 140);
 
-    preset_btn_ = make_pill_btn(panel_, 118, 196, 124, 34, "3分钟", t.surface, &font_ui_14, [](lv_event_t *e) {
+    /* Pomodoro Round Progress Dots (up to 8 dots) */
+    pomo_dots_row_ = lv_obj_create(main_view_);
+    lv_obj_remove_style_all(pomo_dots_row_);
+    lv_obj_set_size(pomo_dots_row_, LV_SIZE_CONTENT, 12);
+    lv_obj_set_flex_flow(pomo_dots_row_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(pomo_dots_row_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(pomo_dots_row_, 7, 0);
+    lv_obj_remove_flag(pomo_dots_row_, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_align(pomo_dots_row_, LV_ALIGN_TOP_MID, 0, 162);
+    for (int i = 0; i < 8; ++i) {
+        pomo_dots_[i] = make_colon_dot(pomo_dots_row_, t.rim);
+        lv_obj_set_size(pomo_dots_[i], 7, 7);
+    }
+    lv_obj_add_flag(pomo_dots_row_, LV_OBJ_FLAG_HIDDEN);
+
+    /* Horizontal Scrollable Preset Strip (9 Countdown or 5 Pomodoro + 自定义) */
+    preset_strip_ = lv_obj_create(main_view_);
+    lv_obj_remove_style_all(preset_strip_);
+    lv_obj_set_size(preset_strip_, 276, 36);
+    lv_obj_align(preset_strip_, LV_ALIGN_TOP_MID, 0, 186);
+    lv_obj_set_flex_flow(preset_strip_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(preset_strip_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_hor(preset_strip_, 12, 0);
+    lv_obj_set_style_pad_column(preset_strip_, 6, 0);
+    lv_obj_add_flag(preset_strip_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(preset_strip_, LV_DIR_HOR);
+    lv_obj_set_scrollbar_mode(preset_strip_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_event_cb(preset_strip_, [](lv_event_t *) {
+        Display::get_instance().notify_scroll_activity();
+    }, LV_EVENT_SCROLL, nullptr);
+
+    /* Skip Phase Button (shown only during active Pomodoro cycle) */
+    skip_btn_ = watch_ui::create_solid_pill(main_view_, "跳过本段", t.surface_hi, t.text, 108, 30);
+    lv_obj_align(skip_btn_, LV_ALIGN_TOP_MID, 0, 189);
+    lv_obj_add_flag(skip_btn_, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN));
+    lv_obj_add_event_cb(skip_btn_, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
-        if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->cycle_preset();
-    }, this, &preset_label_);
-    lv_obj_add_flag(preset_btn_, LV_OBJ_FLAG_HIDDEN);
+        if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->skip_pomo_phase();
+    }, LV_EVENT_SHORT_CLICKED, this);
 
-    start_btn_ = make_pill_btn(panel_, 82, 252, 94, 44, "开始", t.accent, &font_ui_20, [](lv_event_t *e) {
+    /* Symmetrical Bottom Twin Circular Controls (56x56 inside R_safe <= 168) */
+    reset_btn_ = make_round_ctrl_btn(main_view_, 110, 246, 56, "重置", t.surface, t.text, [](lv_event_t *e) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->set_mode(self->mode_);
+    }, this);
+
+    start_btn_ = make_round_ctrl_btn(main_view_, 194, 246, 56, "开始", kTimerGold, kStopwatchInk, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->toggle_running();
     }, this, &start_label_);
 
-    reset_btn_ = make_pill_btn(panel_, 186, 252, 92, 44, "重置", t.surface, &font_ui_20, [](lv_event_t *e) {
+    /* ---------------- Compact Custom Picker Sub-View (Zero Wrapping!) ---------------- */
+    picker_view_ = lv_obj_create(panel_);
+    lv_obj_remove_style_all(picker_view_);
+    lv_obj_set_size(picker_view_, 360, 360);
+    watch_ui::apply_screen_bg(picker_view_);
+    lv_obj_remove_flag(picker_view_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(picker_view_, LV_OBJ_FLAG_HIDDEN);
+
+    picker_title_ = lv_label_create(picker_view_);
+    lv_obj_set_style_text_font(picker_title_, &font_ui_20, 0);
+    lv_obj_set_style_text_color(picker_title_, col(t.text), 0);
+    lv_obj_set_height(picker_title_, lv_font_get_line_height(&font_ui_20));
+    lv_label_set_text(picker_title_, "自定义时长");
+    lv_obj_align(picker_title_, LV_ALIGN_TOP_MID, 0, 24);
+
+    constexpr int kRW = 68;
+    constexpr int kRGap = 8;
+    constexpr int kRX0 = (360 - (3 * kRW + 2 * kRGap)) / 2;
+    for (int i = 0; i < 3; ++i) {
+        const int x = kRX0 + i * (kRW + kRGap);
+        lv_obj_t *cl = lv_label_create(picker_view_);
+        lv_obj_set_style_text_font(cl, &font_ui_14, 0);
+        lv_obj_set_style_text_color(cl, col(t.text_sub), 0);
+        lv_obj_set_width(cl, kRW);
+        lv_obj_set_style_text_align(cl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(cl, i == 0 ? "时" : (i == 1 ? "分" : "秒"));
+        lv_obj_set_pos(cl, x, 54);
+        picker_col_lbls_[i] = cl;
+
+        lv_obj_t *r = lv_roller_create(picker_view_);
+        lv_roller_set_visible_row_count(r, 3);
+        lv_obj_set_size(r, kRW, 118);
+        lv_obj_set_pos(r, x, 78);
+        style_timer_roller(r);
+        lv_obj_add_event_cb(r, [](lv_event_t *) {
+            Display::get_instance().notify_scroll_activity();
+        }, LV_EVENT_SCROLL, nullptr);
+        picker_rollers_[i] = r;
+    }
+
+    lv_obj_t *p_cancel = watch_ui::create_solid_pill(picker_view_, "取消", t.surface, t.text, 82, 38);
+    lv_obj_set_pos(p_cancel, 90, 246);
+    lv_obj_add_flag(p_cancel, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(p_cancel, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
-        if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->set_mode(self->mode_);
-    }, this);
+        if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->open_picker(false);
+    }, LV_EVENT_SHORT_CLICKED, this);
+
+    picker_ok_btn_ = watch_ui::create_solid_pill(picker_view_, "确定", kTimerGold, kStopwatchInk, 90, 38, &picker_ok_lbl_);
+    lv_obj_set_pos(picker_ok_btn_, 180, 246);
+    lv_obj_add_flag(picker_ok_btn_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(picker_ok_btn_, [](lv_event_t *e) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->apply_picker();
+    }, LV_EVENT_SHORT_CLICKED, this);
+
+    rebuild_presets();
 }
 
 void ScreenTimer::destroy_ui()
@@ -210,7 +791,220 @@ void ScreenTimer::destroy_ui()
         lv_obj_delete(root_);
         root_ = nullptr;
     }
-    panel_ = arc_ = tab_sw_ = tab_cd_ = tab_pomo_ = time_label_ = sub_label_ = preset_btn_ = preset_label_ = start_btn_ = start_label_ = reset_btn_ = nullptr;
+    panel_ = main_view_ = tab_cd_ = tab_pomo_ = mm_ss_row_ = min_label_ = sec_label_ = nullptr;
+    colon_dot1_ = colon_dot2_ = hms_label_ = sub_label_ = pomo_dots_row_ = nullptr;
+    for (int i = 0; i < 8; ++i) pomo_dots_[i] = nullptr;
+    preset_strip_ = skip_btn_ = start_btn_ = start_label_ = reset_btn_ = nullptr;
+    picker_view_ = picker_title_ = picker_ok_btn_ = picker_ok_lbl_ = nullptr;
+    for (int i = 0; i < 3; ++i) {
+        picker_col_lbls_[i] = nullptr;
+        picker_rollers_[i] = nullptr;
+    }
+}
+
+void ScreenTimer::handle_back()
+{
+    if (picker_open_) open_picker(false);
+}
+
+void ScreenTimer::open_picker(bool open)
+{
+    picker_open_ = open;
+    if (!picker_view_) return;
+    if (!open) {
+        lv_obj_add_flag(picker_view_, LV_OBJ_FLAG_HIDDEN);
+        if (main_view_) lv_obj_remove_flag(main_view_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    if (is_running_) toggle_running();
+    const auto &t = watch_ui::theme();
+    if (mode_ == Mode::Countdown) {
+        if (picker_title_) lv_label_set_text(picker_title_, "自定义时长");
+        const char *hdr[3] = {"时", "分", "秒"};
+        for (int i = 0; i < 3; ++i) {
+            if (picker_col_lbls_[i]) lv_label_set_text(picker_col_lbls_[i], hdr[i]);
+        }
+        const uint32_t tot = static_cast<uint32_t>(target_ms_ / 1000ULL);
+        const uint32_t hh = std::min<uint32_t>(23, tot / 3600);
+        const uint32_t mm = (tot / 60) % 60;
+        const uint32_t ss = tot % 60;
+        lv_roller_set_options(picker_rollers_[0], opts_00_23(), LV_ROLLER_MODE_INFINITE);
+        lv_roller_set_options(picker_rollers_[1], opts_00_59(), LV_ROLLER_MODE_INFINITE);
+        lv_roller_set_options(picker_rollers_[2], opts_00_59(), LV_ROLLER_MODE_INFINITE);
+        lv_roller_set_selected(picker_rollers_[0], hh, LV_ANIM_OFF);
+        lv_roller_set_selected(picker_rollers_[1], mm, LV_ANIM_OFF);
+        lv_roller_set_selected(picker_rollers_[2], ss, LV_ANIM_OFF);
+        if (picker_ok_btn_) lv_obj_set_style_bg_color(picker_ok_btn_, col(kTimerGold), 0);
+        if (picker_ok_lbl_) lv_obj_set_style_text_color(picker_ok_lbl_, col(kStopwatchInk), 0);
+    } else {
+        if (picker_title_) lv_label_set_text(picker_title_, "自定义番茄");
+        const char *hdr[3] = {"专注", "休息", "轮数"};
+        for (int i = 0; i < 3; ++i) {
+            if (picker_col_lbls_[i]) lv_label_set_text(picker_col_lbls_[i], hdr[i]);
+        }
+        lv_roller_set_options(picker_rollers_[0], kPomoFocusOpts, LV_ROLLER_MODE_NORMAL);
+        lv_roller_set_options(picker_rollers_[1], kPomoBreakOpts, LV_ROLLER_MODE_NORMAL);
+        lv_roller_set_options(picker_rollers_[2], kPomoRoundOpts, LV_ROLLER_MODE_NORMAL);
+        auto find_idx = [](const auto *arr, size_t n, uint32_t val) -> uint32_t {
+            uint32_t best = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (arr[i] == val) return static_cast<uint32_t>(i);
+            }
+            return best;
+        };
+        lv_roller_set_selected(picker_rollers_[0],
+                               find_idx(kPomoFocusChoices, sizeof(kPomoFocusChoices) / sizeof(kPomoFocusChoices[0]),
+                                        pomo_focus_sec_ / 60), LV_ANIM_OFF);
+        lv_roller_set_selected(picker_rollers_[1],
+                               find_idx(kPomoBreakChoices, sizeof(kPomoBreakChoices) / sizeof(kPomoBreakChoices[0]),
+                                        pomo_break_sec_ / 60), LV_ANIM_OFF);
+        lv_roller_set_selected(picker_rollers_[2],
+                               find_idx(kPomoRoundChoices, sizeof(kPomoRoundChoices) / sizeof(kPomoRoundChoices[0]),
+                                        pomo_total_rounds_), LV_ANIM_OFF);
+        if (picker_ok_btn_) lv_obj_set_style_bg_color(picker_ok_btn_, col(kPomoFocusColor), 0);
+        if (picker_ok_lbl_) lv_obj_set_style_text_color(picker_ok_lbl_, col(0xFFFFFF), 0);
+    }
+    watch_ui::apply_screen_bg(picker_view_);
+    for (int i = 0; i < 3; ++i) {
+        if (picker_col_lbls_[i]) lv_obj_set_style_text_color(picker_col_lbls_[i], col(t.text_sub), 0);
+        if (picker_rollers_[i]) style_timer_roller(picker_rollers_[i]);
+    }
+    if (main_view_) lv_obj_add_flag(main_view_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(picker_view_, LV_OBJ_FLAG_HIDDEN);
+    watch_ui::slide_in_y(picker_view_, 14, 140);
+}
+
+void ScreenTimer::apply_picker()
+{
+    if (mode_ == Mode::Countdown) {
+        const uint32_t hh = lv_roller_get_selected(picker_rollers_[0]) % 24;
+        const uint32_t mm = lv_roller_get_selected(picker_rollers_[1]) % 60;
+        const uint32_t ss = lv_roller_get_selected(picker_rollers_[2]) % 60;
+        uint32_t total = hh * 3600 + mm * 60 + ss;
+        if (total < 5) total = 10;
+        select_countdown_sec(total, -1);
+    } else {
+        const uint32_t fi = std::min<uint32_t>(lv_roller_get_selected(picker_rollers_[0]),
+                                               sizeof(kPomoFocusChoices) / sizeof(kPomoFocusChoices[0]) - 1);
+        const uint32_t bi = std::min<uint32_t>(lv_roller_get_selected(picker_rollers_[1]),
+                                               sizeof(kPomoBreakChoices) / sizeof(kPomoBreakChoices[0]) - 1);
+        const uint32_t ri = std::min<uint32_t>(lv_roller_get_selected(picker_rollers_[2]),
+                                               sizeof(kPomoRoundChoices) / sizeof(kPomoRoundChoices[0]) - 1);
+        select_pomodoro_cfg(kPomoFocusChoices[fi] * 60, kPomoBreakChoices[bi] * 60, kPomoRoundChoices[ri], -1);
+    }
+    open_picker(false);
+}
+
+void ScreenTimer::select_countdown_sec(uint32_t sec, int preset_idx)
+{
+    cancel_alarm();
+    stop_emote_sync_timer();
+    is_running_ = false;
+    finished_ = false;
+    elapsed_ms_ = 0;
+    preset_idx_ = preset_idx;
+    target_ms_ = static_cast<uint64_t>(sec) * 1000ULL;
+    rebuild_presets();
+    update_ui(true);
+    ai_agents_refresh_bt_emote_banner();
+}
+
+void ScreenTimer::select_pomodoro_cfg(uint32_t focus_sec, uint32_t break_sec, uint8_t rounds, int preset_idx)
+{
+    cancel_alarm();
+    stop_emote_sync_timer();
+    is_running_ = false;
+    finished_ = false;
+    elapsed_ms_ = 0;
+    pomo_is_break_ = false;
+    pomo_round_ = 1;
+    pomo_focus_sec_ = focus_sec;
+    pomo_break_sec_ = break_sec;
+    pomo_total_rounds_ = std::clamp<uint8_t>(rounds, 1, 8);
+    pomo_preset_idx_ = preset_idx;
+    target_ms_ = static_cast<uint64_t>(pomo_focus_sec_) * 1000ULL;
+    rebuild_presets();
+    update_ui(true);
+    ai_agents_refresh_bt_emote_banner();
+}
+
+void ScreenTimer::rebuild_presets()
+{
+    if (!preset_strip_) return;
+    lv_obj_clean(preset_strip_);
+    const auto &t = watch_ui::theme();
+    const uint32_t accent = (mode_ == Mode::Pomodoro) ? kPomoFocusColor : kTimerGold;
+    const uint32_t accent_fg = (mode_ == Mode::Pomodoro) ? 0xFFFFFF : kStopwatchInk;
+
+    auto add_chip = [&](const char *txt, bool active, intptr_t tag, lv_event_cb_t cb) {
+        lv_obj_t *b = lv_obj_create(preset_strip_);
+        watch_ui::style_card(b, active ? accent : t.surface, 15, 0);
+        lv_obj_set_size(b, LV_SIZE_CONTENT, 30);
+        lv_obj_set_style_pad_hor(b, 12, 0);
+        lv_obj_add_flag(b, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLL_CHAIN));
+        lv_obj_set_user_data(b, reinterpret_cast<void *>(tag));
+        lv_obj_add_event_cb(b, cb, LV_EVENT_SHORT_CLICKED, this);
+        lv_obj_t *l = lv_label_create(b);
+        lv_obj_set_style_text_font(l, &font_ui_14, 0);
+        lv_obj_set_style_text_color(l, col(active ? accent_fg : t.text), 0);
+        lv_label_set_text(l, txt);
+        lv_obj_center(l);
+    };
+
+    if (mode_ == Mode::Countdown) {
+        for (int i = 0; i < kCdPresetCount; ++i) {
+            add_chip(kCdPresets[i].label, preset_idx_ == i, i, [](lv_event_t *e) {
+                if (!Display::get_instance().is_click_allowed()) return;
+                auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e));
+                auto *btn = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+                if (!self || !btn) return;
+                const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(btn)));
+                if (idx >= 0 && idx < kCdPresetCount) self->select_countdown_sec(kCdPresets[idx].sec, idx);
+            });
+        }
+        add_chip("自定义", preset_idx_ < 0, -1, [](lv_event_t *e) {
+            if (!Display::get_instance().is_click_allowed()) return;
+            if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->open_picker(true);
+        });
+    } else {
+        for (int i = 0; i < kPomoPresetCount; ++i) {
+            add_chip(kPomoPresets[i].label, pomo_preset_idx_ == i, i, [](lv_event_t *e) {
+                if (!Display::get_instance().is_click_allowed()) return;
+                auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e));
+                auto *btn = static_cast<lv_obj_t *>(lv_event_get_current_target(e));
+                if (!self || !btn) return;
+                const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(btn)));
+                if (idx >= 0 && idx < kPomoPresetCount) {
+                    const auto &p = kPomoPresets[idx];
+                    self->select_pomodoro_cfg(p.focus_sec, p.break_sec, p.rounds, idx);
+                }
+            });
+        }
+        add_chip("自定义", pomo_preset_idx_ < 0, -1, [](lv_event_t *e) {
+            if (!Display::get_instance().is_click_allowed()) return;
+            if (auto *self = static_cast<ScreenTimer *>(lv_event_get_user_data(e))) self->open_picker(true);
+        });
+    }
+}
+
+void ScreenTimer::skip_pomo_phase()
+{
+    if (mode_ != Mode::Pomodoro) return;
+    cancel_alarm();
+    stop_emote_sync_timer();
+    is_running_ = false;
+    finished_ = false;
+    elapsed_ms_ = 0;
+    if (!pomo_is_break_) {
+        pomo_is_break_ = true;
+        target_ms_ = static_cast<uint64_t>(pomo_break_sec_) * 1000ULL;
+    } else {
+        pomo_is_break_ = false;
+        pomo_round_ = (pomo_round_ < pomo_total_rounds_) ? static_cast<uint8_t>(pomo_round_ + 1) : 1;
+        target_ms_ = static_cast<uint64_t>(pomo_focus_sec_) * 1000ULL;
+    }
+    update_ui(true);
+    ai_agents_refresh_bt_emote_banner();
 }
 
 void ScreenTimer::start_emote_sync_timer()
@@ -218,9 +1012,7 @@ void ScreenTimer::start_emote_sync_timer()
     if (emote_sync_timer_ == nullptr) {
         esp_timer_create_args_t args{};
         args.callback = [](void *) {
-            if (Display::get_instance().current_screen_name() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
-                ai_agents_refresh_bt_emote_banner();
-            }
+            ai_agents_refresh_bt_emote_banner();
         };
         args.name = "timer_emote";
         if (esp_timer_create(&args, &emote_sync_timer_) != ESP_OK) {
@@ -242,6 +1034,7 @@ void ScreenTimer::stop_emote_sync_timer()
 
 void ScreenTimer::set_mode(Mode mode)
 {
+    open_picker(false);
     cancel_alarm();
     stop_emote_sync_timer();
     mode_ = mode;
@@ -251,11 +1044,14 @@ void ScreenTimer::set_mode(Mode mode)
     if (mode_ == Mode::Pomodoro) {
         pomo_is_break_ = false;
         pomo_round_ = 1;
-        target_ms_ = static_cast<uint64_t>(kPomoPresets[pomo_preset_idx_].focus_sec) * 1000ULL;
+        target_ms_ = static_cast<uint64_t>(pomo_focus_sec_) * 1000ULL;
     } else {
-        target_ms_ = static_cast<uint64_t>(kPresetsSec[preset_idx_]) * 1000ULL;
+        if (preset_idx_ >= 0 && preset_idx_ < kCdPresetCount) {
+            target_ms_ = static_cast<uint64_t>(kCdPresets[preset_idx_].sec) * 1000ULL;
+        }
     }
-    update_ui();
+    rebuild_presets();
+    update_ui(true);
     ai_agents_refresh_bt_emote_banner();
 }
 
@@ -263,11 +1059,17 @@ void ScreenTimer::control(const std::string &action, uint32_t seconds)
 {
     if (action == "start") {
         set_mode(Mode::Countdown);
+        preset_idx_ = -1;
+        for (int i = 0; i < kCdPresetCount; ++i) {
+            if (kCdPresets[i].sec == seconds) preset_idx_ = i;
+        }
         target_ms_ = uint64_t(seconds) * 1000ULL;
+        rebuild_presets();
         toggle_running();
     } else if (action == "pomodoro") {
         set_mode(Mode::Pomodoro);
         if (seconds >= 60) {
+            pomo_focus_sec_ = seconds;
             target_ms_ = uint64_t(seconds) * 1000ULL;
         }
         toggle_running();
@@ -276,7 +1078,7 @@ void ScreenTimer::control(const std::string &action, uint32_t seconds)
         pomo_is_break_ = true;
         target_ms_ = (seconds >= 30)
                      ? (uint64_t(seconds) * 1000ULL)
-                     : (static_cast<uint64_t>(kPomoPresets[pomo_preset_idx_].break_sec) * 1000ULL);
+                     : (static_cast<uint64_t>(pomo_break_sec_) * 1000ULL);
         toggle_running();
     } else if (action == "pause" && is_running_) {
         toggle_running();
@@ -288,28 +1090,9 @@ void ScreenTimer::control(const std::string &action, uint32_t seconds)
         set_mode(m);
         if (m == Mode::Countdown) {
             target_ms_ = target;
-            update_ui();
+            update_ui(true);
         }
     }
-}
-
-void ScreenTimer::cycle_preset()
-{
-    if (is_running_) {
-        return;
-    }
-    elapsed_ms_ = 0;
-    finished_ = false;
-    if (mode_ == Mode::Pomodoro) {
-        pomo_preset_idx_ = (pomo_preset_idx_ + 1) % 3;
-        pomo_is_break_ = false;
-        pomo_round_ = 1;
-        target_ms_ = static_cast<uint64_t>(kPomoPresets[pomo_preset_idx_].focus_sec) * 1000ULL;
-    } else {
-        preset_idx_ = (preset_idx_ + 1) % 4;
-        target_ms_ = static_cast<uint64_t>(kPresetsSec[preset_idx_]) * 1000ULL;
-    }
-    update_ui();
 }
 
 void ScreenTimer::cancel_alarm()
@@ -337,14 +1120,13 @@ void ScreenTimer::schedule_alarm()
     }, remaining, &alarm_task_id_, Display::TASK_GROUP_NAME)) {
         is_running_ = false;
         stop_emote_sync_timer();
-        update_ui();
+        update_ui(true);
         ai_agents_refresh_bt_emote_banner();
     }
 }
 
 void ScreenTimer::toggle_running()
 {
-    const bool timed_mode = (mode_ == Mode::Countdown || mode_ == Mode::Pomodoro);
     if (is_running_) {
         tick();
         is_running_ = false;
@@ -355,20 +1137,16 @@ void ScreenTimer::toggle_running()
         finished_ = false;
         is_running_ = true;
         last_tick_us_ = esp_timer_get_time();
-        if (timed_mode) {
-            schedule_alarm();
-            start_emote_sync_timer();
-        }
+        schedule_alarm();
+        start_emote_sync_timer();
     }
-    update_ui();
+    update_ui(true);
     ai_agents_refresh_bt_emote_banner();
 }
 
 void ScreenTimer::tick()
 {
-    if (!is_running_) {
-        return;
-    }
+    if (!is_running_) return;
     const int64_t now = esp_timer_get_time();
     if (last_tick_us_ > 0 && now > last_tick_us_) {
         const auto delta_ms = (now - last_tick_us_) / 1000;
@@ -376,52 +1154,45 @@ void ScreenTimer::tick()
         last_tick_us_ += delta_ms * 1000;
     }
 
-    const bool timed_mode = (mode_ == Mode::Countdown || mode_ == Mode::Pomodoro);
-    if (timed_mode && elapsed_ms_ >= target_ms_) {
+    if (elapsed_ms_ >= target_ms_) {
         is_running_ = false;
         cancel_alarm();
         stop_emote_sync_timer();
-        if (AudioPlaybackHelper::is_running()) {
-            AudioHelper::PlayUrlConfig cfg{};
-            cfg.interrupt = true;
-            AudioPlaybackHelper::call_function_async(
-                AudioPlaybackHelper::FunctionId::Play,
-                std::string("file://littlefs/xiaozhi/vocat_alarm.mp3"),
-                BROOKESIA_DESCRIBE_TO_JSON(cfg).as_object());
-        }
+        watch_alarm::AlarmManager::get_instance().play_timer_tone();
         if (mode_ == Mode::Pomodoro) {
-            const auto &preset = kPomoPresets[pomo_preset_idx_];
             char nbuf[96];
             if (!pomo_is_break_) {
-                std::snprintf(nbuf, sizeof(nbuf), "第 %u 轮专注完成，休息 %lu 分钟",
-                              static_cast<unsigned>(pomo_round_),
-                              static_cast<unsigned long>(preset.break_sec / 60));
+                std::snprintf(nbuf, sizeof(nbuf), "第 %u/%u 轮专注完成，休息 %lu 分钟",
+                              (unsigned)pomo_round_, (unsigned)pomo_total_rounds_,
+                              (unsigned long)(pomo_break_sec_ / 60));
                 watch_alarm::AlarmManager::get_instance().push_notification("番茄专注完成", nbuf, "番茄钟");
                 pomo_is_break_ = true;
                 elapsed_ms_ = 0;
                 finished_ = false;
-                target_ms_ = static_cast<uint64_t>(preset.break_sec) * 1000ULL;
+                target_ms_ = static_cast<uint64_t>(pomo_break_sec_) * 1000ULL;
             } else {
-                if (pomo_round_ < 99) ++pomo_round_;
-                std::snprintf(nbuf, sizeof(nbuf), "休息结束，准备第 %u 轮专注",
-                              static_cast<unsigned>(pomo_round_));
+                if (pomo_round_ < pomo_total_rounds_) ++pomo_round_;
+                else pomo_round_ = 1;
+                std::snprintf(nbuf, sizeof(nbuf), "休息结束，准备第 %u/%u 轮专注",
+                              (unsigned)pomo_round_, (unsigned)pomo_total_rounds_);
                 watch_alarm::AlarmManager::get_instance().push_notification("番茄休息结束", nbuf, "番茄钟");
                 pomo_is_break_ = false;
                 elapsed_ms_ = 0;
                 finished_ = false;
-                target_ms_ = static_cast<uint64_t>(preset.focus_sec) * 1000ULL;
+                target_ms_ = static_cast<uint64_t>(pomo_focus_sec_) * 1000ULL;
             }
         } else {
             elapsed_ms_ = target_ms_;
             finished_ = true;
             watch_alarm::AlarmManager::get_instance().push_notification("计时结束", "倒计时已到达设定时间", "计时器");
         }
+        publish_snapshot(); // Also runs when the alarm finishes off screen.
         ai_agents_refresh_bt_emote_banner();
     }
     if (is_active_.load(std::memory_order_acquire)) update_ui(!is_running_);
 }
 
-ScreenTimer::TimerSnapshot ScreenTimer::snapshot() const
+void ScreenTimer::publish_snapshot() const
 {
     TimerSnapshot s{};
     s.is_countdown = (mode_ == Mode::Countdown);
@@ -431,40 +1202,56 @@ ScreenTimer::TimerSnapshot ScreenTimer::snapshot() const
     s.running = is_running_;
     s.finished = finished_;
     s.target_ms = target_ms_;
-    uint64_t cur_elapsed = elapsed_ms_;
-    if (is_running_ && last_tick_us_ > 0) {
+    s.remaining_ms = elapsed_ms_ < target_ms_ ? target_ms_ - elapsed_ms_ : 0;
+    std::lock_guard lock(s_timer_snapshot_mu);
+    s_timer_view = s;
+    s_timer_anchor_us = last_tick_us_;
+}
+
+ScreenTimer::TimerSnapshot ScreenTimer::snapshot()
+{
+    TimerSnapshot s;
+    int64_t anchor;
+    {
+        std::lock_guard lock(s_timer_snapshot_mu);
+        s = s_timer_view;
+        anchor = s_timer_anchor_us;
+    }
+    if (s.running && anchor > 0) {
         const int64_t now = esp_timer_get_time();
-        if (now > last_tick_us_) {
-            cur_elapsed += static_cast<uint64_t>((now - last_tick_us_) / 1000);
+        if (now > anchor) {
+            const auto delta = static_cast<uint64_t>((now - anchor) / 1000);
+            s.remaining_ms = delta < s.remaining_ms ? s.remaining_ms - delta : 0;
         }
     }
-    const bool timed_mode = (mode_ == Mode::Countdown || mode_ == Mode::Pomodoro);
-    s.remaining_ms = (timed_mode && cur_elapsed < target_ms_) ? (target_ms_ - cur_elapsed) : 0;
     return s;
 }
 
 void ScreenTimer::update_ui(bool update_controls)
 {
+    publish_snapshot();
     const auto &t = watch_ui::theme();
     const uint32_t active_accent = (mode_ == Mode::Pomodoro)
                                    ? (pomo_is_break_ ? t.success : kPomoFocusColor)
-                                   : t.accent;
-    const uint32_t active_fg = (mode_ == Mode::Pomodoro && !pomo_is_break_) ? 0xFFFFFF : t.accent_fg;
-    if (update_controls && tab_sw_ && tab_cd_ && tab_pomo_) {
+                                   : kTimerGold;
+    const uint32_t active_fg = (mode_ == Mode::Pomodoro && !pomo_is_break_) ? 0xFFFFFF : kStopwatchInk;
+
+    if (update_controls && tab_cd_ && tab_pomo_) {
         auto style_tab = [&](lv_obj_t *btn, bool on, uint32_t bg, uint32_t fg) {
             lv_obj_set_style_bg_color(btn, col(on ? bg : t.surface), 0);
             if (lv_obj_t *l = lv_obj_get_child(btn, 0)) {
                 lv_obj_set_style_text_color(l, col(on ? fg : t.text_sub), 0);
             }
         };
-        style_tab(tab_sw_, mode_ == Mode::Stopwatch, t.accent, t.accent_fg);
-        style_tab(tab_cd_, mode_ == Mode::Countdown, t.accent, t.accent_fg);
+        style_tab(tab_cd_, mode_ == Mode::Countdown, kTimerGold, kStopwatchInk);
         style_tab(tab_pomo_, mode_ == Mode::Pomodoro, active_accent, active_fg);
     }
-    if (update_controls && start_btn_) {
-        lv_obj_set_style_bg_color(start_btn_, col(active_accent), 0);
+    if (update_controls && colon_dot1_ && colon_dot2_) {
+        lv_obj_set_style_bg_color(colon_dot1_, col(active_accent), 0);
+        lv_obj_set_style_bg_color(colon_dot2_, col(active_accent), 0);
     }
-    if (update_controls && start_label_) {
+    if (update_controls && start_btn_ && start_label_) {
+        lv_obj_set_style_bg_color(start_btn_, col(active_accent), 0);
         const char *btn_txt = is_running_ ? "暂停"
                               : ((mode_ == Mode::Pomodoro && elapsed_ms_ == 0 && pomo_is_break_) ? "休息" : "开始");
         lv_label_set_text(start_label_, btn_txt);
@@ -473,44 +1260,69 @@ void ScreenTimer::update_ui(bool update_controls)
     if (update_controls && reset_btn_) {
         lv_obj_set_style_bg_color(reset_btn_, col(t.surface), 0);
     }
-    if (update_controls && preset_btn_) {
-        lv_obj_set_style_bg_color(preset_btn_, col(t.surface), 0);
-        if (mode_ == Mode::Countdown || mode_ == Mode::Pomodoro) {
-            lv_obj_remove_flag(preset_btn_, LV_OBJ_FLAG_HIDDEN);
+
+    /* Pomodoro dots + preset strip vs skip button */
+    if (update_controls && pomo_dots_row_) {
+        if (mode_ == Mode::Pomodoro) {
+            lv_obj_remove_flag(pomo_dots_row_, LV_OBJ_FLAG_HIDDEN);
+            for (int i = 0; i < 8; ++i) {
+                if (!pomo_dots_[i]) continue;
+                if (i < pomo_total_rounds_) {
+                    lv_obj_remove_flag(pomo_dots_[i], LV_OBJ_FLAG_HIDDEN);
+                    uint32_t dc = t.rim;
+                    if (i + 1 < pomo_round_) dc = t.success;
+                    else if (i + 1 == pomo_round_) dc = active_accent;
+                    lv_obj_set_style_bg_color(pomo_dots_[i], col(dc), 0);
+                } else {
+                    lv_obj_add_flag(pomo_dots_[i], LV_OBJ_FLAG_HIDDEN);
+                }
+            }
         } else {
-            lv_obj_add_flag(preset_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(pomo_dots_row_, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    if (update_controls && preset_label_) {
-        lv_label_set_text(preset_label_,
-                          (mode_ == Mode::Pomodoro) ? kPomoPresets[pomo_preset_idx_].label : kPresetNames[preset_idx_]);
+    if (update_controls && preset_strip_ && skip_btn_) {
+        const bool show_skip = (mode_ == Mode::Pomodoro) && (is_running_ || elapsed_ms_ > 0 || pomo_is_break_);
+        if (show_skip) {
+            lv_obj_add_flag(preset_strip_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(skip_btn_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(preset_strip_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(skip_btn_, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 
-    char buf[24];
-    int arc_pct = 0;
-    if (mode_ == Mode::Stopwatch) {
-        const uint64_t total_ds = elapsed_ms_ / 100;
-        const uint32_t ds = static_cast<uint32_t>(total_ds % 10);
-        const uint32_t sec = static_cast<uint32_t>((total_ds / 10) % 60);
-        const uint32_t min = static_cast<uint32_t>(total_ds / 600);
-        snprintf(buf, sizeof(buf), "%02u:%02u.%u", (unsigned)min, (unsigned)sec, (unsigned)ds);
-        arc_pct = static_cast<int>((elapsed_ms_ % 60000) * 100 / 60000);
+    const uint64_t rem = (elapsed_ms_ < target_ms_) ? (target_ms_ - elapsed_ms_) : 0;
+    const uint32_t total_sec = static_cast<uint32_t>((rem + 999) / 1000);
+    const int arc_pct = target_ms_ > 0 ? static_cast<int>(rem * 100 / target_ms_) : 0;
+
+    if (total_sec >= 3600) {
+        if (mm_ss_row_) lv_obj_add_flag(mm_ss_row_, LV_OBJ_FLAG_HIDDEN);
+        if (hms_label_) {
+            lv_obj_remove_flag(hms_label_, LV_OBJ_FLAG_HIDDEN);
+            char hbuf[20];
+            std::snprintf(hbuf, sizeof(hbuf), "%02u:%02u:%02u",
+                          (unsigned)(total_sec / 3600), (unsigned)((total_sec / 60) % 60), (unsigned)(total_sec % 60));
+            if (std::strcmp(lv_label_get_text(hms_label_), hbuf) != 0) lv_label_set_text(hms_label_, hbuf);
+        }
     } else {
-        const uint64_t rem = (elapsed_ms_ < target_ms_) ? (target_ms_ - elapsed_ms_) : 0;
-        const uint32_t total_sec = static_cast<uint32_t>((rem + 999) / 1000);
-        snprintf(buf, sizeof(buf), "%02u:%02u", (unsigned)(total_sec / 60), (unsigned)(total_sec % 60));
-        arc_pct = target_ms_ > 0 ? static_cast<int>(rem * 100 / target_ms_) : 0;
-    }
-    if (time_label_ && strcmp(lv_label_get_text(time_label_), buf) != 0) {
-        lv_label_set_text(time_label_, buf);
+        if (hms_label_) lv_obj_add_flag(hms_label_, LV_OBJ_FLAG_HIDDEN);
+        if (mm_ss_row_) lv_obj_remove_flag(mm_ss_row_, LV_OBJ_FLAG_HIDDEN);
+        char mb[8], sb[8];
+        std::snprintf(mb, sizeof(mb), "%02u", (unsigned)(total_sec / 60));
+        std::snprintf(sb, sizeof(sb), "%02u", (unsigned)(total_sec % 60));
+        if (min_label_ && std::strcmp(lv_label_get_text(min_label_), mb) != 0) lv_label_set_text(min_label_, mb);
+        if (sec_label_ && std::strcmp(lv_label_get_text(sec_label_), sb) != 0) lv_label_set_text(sec_label_, sb);
     }
     orbital_ring_.set_progress(arc_pct, finished_ ? t.success : active_accent);
+
     if (update_controls && sub_label_) {
         char sbuf[48];
         if (mode_ == Mode::Pomodoro) {
             const char *phase = pomo_is_break_ ? (is_running_ ? "休息中" : (elapsed_ms_ > 0 ? "休息暂停" : "准备休息"))
                                                : (is_running_ ? "专注中" : (elapsed_ms_ > 0 ? "专注暂停" : "准备专注"));
-            std::snprintf(sbuf, sizeof(sbuf), "第 %u 轮 · %s", static_cast<unsigned>(pomo_round_), phase);
+            std::snprintf(sbuf, sizeof(sbuf), "第 %u/%u 轮 · %s",
+                          (unsigned)pomo_round_, (unsigned)pomo_total_rounds_, phase);
             lv_label_set_text(sub_label_, sbuf);
             lv_obj_set_style_text_color(sub_label_, col(is_running_ ? active_accent : t.text_sub), 0);
         } else {
@@ -529,9 +1341,10 @@ bool ScreenTimer::on_enter(const std::string &, const std::string &)
         build_ui();
     }
     if (root_) watch_ui::apply_screen_bg(root_);
+    open_picker(false);
     lv_screen_load(root_);
     tick();
-    update_ui();
+    update_ui(true);
 
     if (timer_ == nullptr) {
         timer_ = lv_timer_create([](lv_timer_t *t) {
@@ -562,321 +1375,7 @@ bool ScreenTimer::on_exit(const std::string &, const std::string &)
     return true;
 }
 
-/* ============================================================================
- * ScreenGame (2048)
- * ========================================================================== */
-
-namespace {
-uint32_t tile_bg(int v)
-{
-    switch (v) {
-    case 0:    return 0x1B4760;
-    case 2:    return 0x266587;
-    case 4:    return 0x3A86C8;
-    case 8:    return 0xF59E0B;
-    case 16:   return 0xF97316;
-    case 32:   return 0xF43F5E;
-    case 64:   return 0xEF4444;
-    case 128:  return 0xA855F7;
-    case 256:  return 0x7C6BF0;
-    case 512:  return 0x29B6F6;
-    case 1024: return 0x00BCD4;
-    default:   return 0x22C55E;
-    }
-}
-}  // namespace
-
-ScreenGame::ScreenGame()
-    : StateBase(BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Game))
-{
-    init_screen_ = lv_screen_active();
-    build_ui();
-    reset_game();
-}
-
-ScreenGame::~ScreenGame()
-{
-    destroy_ui();
-}
-
-void ScreenGame::build_ui()
-{
-    root_ = lv_obj_create(nullptr);
-    lv_obj_remove_style_all(root_);
-    lv_obj_set_size(root_, round_ui::kScreenSize, round_ui::kScreenSize);
-    lv_obj_set_style_bg_color(root_, col(watch_ui::C_BG), 0);
-    lv_obj_set_style_bg_opa(root_, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(root_, LV_OBJ_FLAG_SCROLLABLE);
-
-    panel_ = lv_obj_create(root_);
-    lv_obj_remove_style_all(panel_);
-    lv_obj_set_size(panel_, round_ui::kScreenSize, round_ui::kScreenSize);
-    lv_obj_set_style_bg_opa(panel_, LV_OPA_TRANSP, 0);
-    lv_obj_remove_flag(panel_, LV_OBJ_FLAG_SCROLLABLE);
-
-    make_pill_btn(panel_, 90, 39, 36, 36, WI_BACK, watch_ui::C_SURFACE, &font_icons, [](lv_event_t *) {
-        if (Display::get_instance().is_click_allowed()) {
-            Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToLauncher));
-        }
-    }, nullptr);
-
-    lv_obj_t *title = lv_label_create(panel_);
-    lv_obj_set_style_text_font(title, &font_ui_20, 0);
-    lv_obj_set_style_text_color(title, col(watch_ui::C_CYAN), 0);
-    lv_label_set_text(title, "2048");
-    lv_obj_set_pos(title, 134, 38);
-
-    lv_obj_t *score_box = lv_obj_create(panel_);
-    watch_ui::style_card(score_box, watch_ui::C_SURFACE, 17, 0);
-    lv_obj_set_size(score_box, 78, 34);
-    lv_obj_set_pos(score_box, 194, 33);
-    score_label_ = lv_label_create(score_box);
-    lv_obj_set_style_text_font(score_label_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(score_label_, col(watch_ui::C_TEXT), 0);
-    lv_label_set_text(score_label_, "分 0");
-    lv_obj_center(score_label_);
-
-    lv_obj_t *board = lv_obj_create(panel_);
-    watch_ui::style_card(board, 0x0F2B3D, 18, 0);
-    lv_obj_set_size(board, 190, 190);
-    lv_obj_set_pos(board, 85, 78);
-
-    constexpr int kCell = 41;
-    constexpr int kGap = 4;
-    constexpr int kPad = 7;
-    for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            lv_obj_t *cell = lv_obj_create(board);
-            lv_obj_remove_style_all(cell);
-            lv_obj_set_size(cell, kCell, kCell);
-            lv_obj_set_pos(cell, kPad + c * (kCell + kGap), kPad + r * (kCell + kGap));
-            lv_obj_set_style_bg_color(cell, col(tile_bg(0)), 0);
-            lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
-            lv_obj_set_style_radius(cell, 10, 0);
-            lv_obj_remove_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
-
-            lv_obj_t *lbl = lv_label_create(cell);
-            lv_obj_set_style_text_font(lbl, &font_ui_14, 0);
-            lv_obj_set_style_text_color(lbl, col(watch_ui::C_TEXT), 0);
-            lv_label_set_text(lbl, "");
-            lv_obj_center(lbl);
-
-            cells_[r][c] = cell;
-            cell_labels_[r][c] = lbl;
-            rendered_board_[r][c] = -1;
-        }
-    }
-    rendered_score_ = -1;
-    rendered_game_over_ = -1;
-
-    status_label_ = lv_label_create(panel_);
-    lv_obj_set_style_text_font(status_label_, &font_ui_14, 0);
-    lv_obj_set_style_text_color(status_label_, col(watch_ui::C_SUB), 0);
-    lv_label_set_text(status_label_, "边缘右滑退出");
-    lv_obj_align(status_label_, LV_ALIGN_TOP_MID, -42, 286);
-
-    make_pill_btn(panel_, 196, 278, 72, 34, "重玩", watch_ui::C_CYAN, &font_ui_14, [](lv_event_t *e) {
-        if (!Display::get_instance().is_click_allowed()) {
-            return;
-        }
-        auto *self = static_cast<ScreenGame *>(lv_event_get_user_data(e));
-        if (self) {
-            self->reset_game();
-        }
-    }, this);
-}
-
-void ScreenGame::destroy_ui()
-{
-    if (root_) {
-        lv_obj_delete(root_);
-        root_ = nullptr;
-    }
-    panel_ = score_label_ = status_label_ = nullptr;
-    for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            cells_[r][c] = nullptr;
-            cell_labels_[r][c] = nullptr;
-        }
-    }
-}
-
-void ScreenGame::reset_game()
-{
-    memset(board_, 0, sizeof(board_));
-    score_ = 0;
-    game_over_ = false;
-    spawn_tile();
-    spawn_tile();
-    render_board();
-}
-
-void ScreenGame::spawn_tile()
-{
-    std::vector<int> empty;
-    empty.reserve(16);
-    for (int i = 0; i < 16; ++i) {
-        if (board_[i / 4][i % 4] == 0) {
-            empty.push_back(i);
-        }
-    }
-    if (empty.empty()) {
-        return;
-    }
-    const int pick = empty[esp_random() % empty.size()];
-    board_[pick / 4][pick % 4] = ((esp_random() % 10) == 0) ? 4 : 2;
-}
-
-bool ScreenGame::slide_board(int dir)
-{
-    bool moved = false;
-    for (int i = 0; i < 4; ++i) {
-        int line[4] = {};
-        for (int j = 0; j < 4; ++j) {
-            if (dir == 0) {
-                line[j] = board_[i][j];
-            } else if (dir == 1) {
-                line[j] = board_[i][3 - j];
-            } else if (dir == 2) {
-                line[j] = board_[j][i];
-            } else {
-                line[j] = board_[3 - j][i];
-            }
-        }
-
-        int out[4] = {};
-        int pos = 0;
-        for (int j = 0; j < 4; ++j) {
-            if (line[j] != 0) {
-                if (pos > 0 && out[pos - 1] == line[j]) {
-                    out[pos - 1] *= 2;
-                    score_ += out[pos - 1];
-                    out[pos++] = -1;
-                } else {
-                    if (pos > 0 && out[pos - 1] == -1) {
-                        out[pos - 1] = line[j];
-                    } else {
-                        out[pos++] = line[j];
-                    }
-                }
-            }
-        }
-        int clean[4] = {};
-        int cpos = 0;
-        for (int j = 0; j < 4; ++j) {
-            if (out[j] > 0) {
-                clean[cpos++] = out[j];
-            }
-        }
-
-        for (int j = 0; j < 4; ++j) {
-            int *dst = (dir == 0) ? &board_[i][j]
-                     : (dir == 1) ? &board_[i][3 - j]
-                     : (dir == 2) ? &board_[j][i]
-                                  : &board_[3 - j][i];
-            if (*dst != clean[j]) {
-                *dst = clean[j];
-                moved = true;
-            }
-        }
-    }
-    return moved;
-}
-
-bool ScreenGame::can_move() const
-{
-    for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            if (board_[r][c] == 0) {
-                return true;
-            }
-            if (r + 1 < 4 && board_[r][c] == board_[r + 1][c]) {
-                return true;
-            }
-            if (c + 1 < 4 && board_[r][c] == board_[r][c + 1]) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-void ScreenGame::move_dir(int dir)
-{
-    if (!is_active_.load(std::memory_order_acquire) || game_over_) {
-        return;
-    }
-    if (slide_board(dir)) {
-        spawn_tile();
-        if (!can_move()) {
-            game_over_ = true;
-        }
-        render_board();
-    }
-}
-
-void ScreenGame::render_board()
-{
-    if (score_label_ != nullptr && rendered_score_ != score_) {
-        rendered_score_ = score_;
-        char buf[24];
-        snprintf(buf, sizeof(buf), "分 %d", score_);
-        lv_label_set_text(score_label_, buf);
-    }
-    const int go = game_over_ ? 1 : 0;
-    if (status_label_ != nullptr && rendered_game_over_ != go) {
-        rendered_game_over_ = go;
-        lv_label_set_text(status_label_, game_over_ ? "游戏结束" : "边缘右滑退出");
-        lv_obj_set_style_text_color(status_label_, col(game_over_ ? watch_ui::C_CORAL : watch_ui::C_SUB), 0);
-    }
-    for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            if (cells_[r][c] == nullptr || cell_labels_[r][c] == nullptr) {
-                continue;
-            }
-            const int v = board_[r][c];
-            if (rendered_board_[r][c] == v) {
-                continue;
-            }
-            rendered_board_[r][c] = v;
-            lv_obj_set_style_bg_color(cells_[r][c], col(tile_bg(v)), 0);
-            if (v == 0) {
-                lv_label_set_text(cell_labels_[r][c], "");
-            } else {
-                char num[12];
-                snprintf(num, sizeof(num), "%d", v);
-                lv_label_set_text(cell_labels_[r][c], num);
-            }
-        }
-    }
-}
-
-bool ScreenGame::on_enter(const std::string &, const std::string &)
-{
-    is_active_.store(true, std::memory_order_release);
-    if (root_ == nullptr) {
-        init_screen_ = lv_screen_active();
-        build_ui();
-        reset_game();
-    }
-    lv_screen_load(root_);
-    render_board();
-
-    BROOKESIA_CHECK_FALSE_RETURN(
-        Display::get_instance().set_active_source_role(Display::DrawSource::Lvgl), false,
-        "Failed to activate LVGL display source"
-    );
-    return true;
-}
-
-bool ScreenGame::on_exit(const std::string &, const std::string &)
-{
-    is_active_.store(false, std::memory_order_release);
-    if (init_screen_ != nullptr) {
-        lv_screen_load(init_screen_);
-    }
-    return true;
-}
+/* ScreenGame (Game Hub + 6 Games + Records) now lives in game_hub.cpp */
 
 /* ============================================================================
  * ScreenAbout (Huawei Watch Style Dual-Arc Telemetry + Accurate SD Capacity)

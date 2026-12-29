@@ -14,6 +14,7 @@
 #include "brookesia/lib_utils/state_base.hpp"
 #include "brookesia/service_manager/event/registry.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
+#include "modules/display/ui/ui_transition.hpp"
 #include "common.hpp"
 
 class ScreenControlCenter : public esp_brookesia::lib_utils::StateBase {
@@ -27,6 +28,9 @@ public:
     /* Follow-the-finger drag support (driven by Display; slides UP from bottom: +360..0). */
     void set_drag_offset(int offset);
     void settle_drag(bool commit, bool dismissing = false);
+    void mirror_live_flush(lv_display_t *display, const lv_area_t &area, bool is_scrolling);
+    bool poll_background_snapshot();
+    void mark_snapshot_dirty() { compositor_.mark_dirty(); }
     bool owns_slider(int x, int y) const;
     bool owns_status_swipe(int x, int y) const;
     bool dismiss_status_at(int x, int y);
@@ -115,6 +119,9 @@ private:
     uint32_t theme_listener_ = 0;
     uint32_t applied_theme_ = 0xFFFFFFFFu;
     bool deferred_enter_refresh_ = false;
+    watch_ui::DialDragCompositor compositor_{};
+    uint64_t last_snapshot_sig_ = 0;
+    bool bg_services_primed_ = false;
     std::atomic<bool> is_active_{false};
     std::atomic<bool> slider_dragging_{false};
 

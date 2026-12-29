@@ -27,6 +27,17 @@ static size_t test_transfer(size_t size)
     for (int i = 0; i < 4; ++i) assert(!audio.sample(2, true, 40000, 31, 131072));
     audio.range_supported = false;
     for (int i = 0; i < 4; ++i) assert(!audio.sample(2, true, 40000, 31, size));
+    for (bool expanded : {true, false}) {
+        assert(layout_accepts("4.3.1", expanded));
+        assert(layout_accepts("4.3.1-beta.1", expanded) != expanded);
+        assert(layout_accepts("4.2.6-beta.7", expanded) != expanded);
+        assert(layout_accepts("v4.3.3-beta.1", expanded) == expanded);
+        assert(layout_accepts("4.3.10", expanded) == expanded);
+        assert(layout_accepts("5.0.0", expanded) == expanded);
+        assert(!layout_accepts("4.3", expanded));
+        assert(!layout_accepts("4.3.3-", expanded));
+        assert(!layout_accepts("4.3.3beta", expanded));
+    }
     assert(valid_release("4.3.2", sha, size));
     assert(valid_release("4.3.3-beta.1", sha, size));
     assert(!valid_release("4.3.3\n", sha, size));

@@ -27,6 +27,7 @@
 #include "modules/general_services.hpp"
 #include "modules/media/music_downloader.hpp"
 #include "modules/power/battery.hpp"
+#include "modules/power/clock_sync.hpp"
 #include "modules/weather/weather_service.hpp"
 
 using namespace esp_brookesia;
@@ -83,6 +84,7 @@ ScreenControlCenter::ScreenControlCenter()
     subscribe_services();
     theme_listener_ = watch_ui::add_theme_listener([this]() {
         apply_theme_styles();
+        compositor_.mark_dirty();
     });
 }
 
@@ -231,7 +233,7 @@ void ScreenControlCenter::build_ui()
         auto *self = static_cast<ScreenControlCenter *>(lv_event_get_user_data(e));
         if (!self || !Display::get_instance().is_click_allowed()) return;
         self->wifi_long_pressed_ = true;
-        Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenWifiList));
+        Display::get_instance().reveal_action(e, DisplayAction::OpenWifiList);
     }, LV_EVENT_LONG_PRESSED, this);
     lv_obj_add_event_cb(wifi_btn_, [](lv_event_t *e) {
         auto *self = static_cast<ScreenControlCenter *>(lv_event_get_user_data(e));
@@ -345,17 +347,17 @@ void ScreenControlCenter::build_ui()
     lv_obj_set_style_text_color(weather_temp_label_, lv_color_white(), 0);
     lv_label_set_text(weather_temp_label_, "天气");
     lv_obj_align(weather_temp_label_, LV_ALIGN_BOTTOM_MID, 0, -8);
-    lv_obj_add_event_cb(weather_btn_, [](lv_event_t *) {
+    lv_obj_add_event_cb(weather_btn_, [](lv_event_t *e) {
         if (Display::get_instance().is_click_allowed()) {
-            Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenWeather));
+            Display::get_instance().reveal_action(e, DisplayAction::OpenWeather);
         }
     }, LV_EVENT_SHORT_CLICKED, nullptr);
 
     /* (2,3) Settings */
     make_circle_tile(kC3X, kR2Y, WI_SETTINGS, &font_icons_28, &settings_btn_, &settings_icon_);
-    lv_obj_add_event_cb(settings_btn_, [](lv_event_t *) {
+    lv_obj_add_event_cb(settings_btn_, [](lv_event_t *e) {
         if (Display::get_instance().is_click_allowed()) {
-            Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::OpenSettings));
+            Display::get_instance().reveal_action(e, DisplayAction::OpenSettings);
         }
     }, LV_EVENT_SHORT_CLICKED, nullptr);
 
@@ -520,6 +522,7 @@ void ScreenControlCenter::build_ui()
 
     apply_theme_styles();
     sync_batt_ring_visibility();
+    compositor_.attach(root_, panel_, bg_emote_img_, watch_ui::DragAxis::Vertical);
 }
 
 void ScreenControlCenter::sync_batt_ring_visibility()
@@ -671,6 +674,7 @@ void ScreenControlCenter::destroy_ui()
 {
     applied_theme_ = 0xFFFFFFFFu;
     deferred_enter_refresh_ = false;
+    compositor_.detach();
     orbital_ring_.destroy();
     if (root_) {
         lv_obj_delete(root_);
@@ -692,10 +696,13 @@ void ScreenControlCenter::subscribe_services()
         connections_.push_back(WifiHelper::subscribe_event(
             WifiHelper::EventId::GeneralEventHappened,
             [this](const std::string &, const std::string &, bool) {
-                if (!is_active_.load(std::memory_order_acquire)) return;
                 Display::get_instance().send_display_task([this]() {
-                    if (!is_active_.load(std::memory_order_acquire)) return;
+                    if (!root_) return;
                     refresh_wifi_state();
+                    if (!is_active_.load(std::memory_order_acquire)) {
+                        compositor_.mark_dirty();
+                        Display::get_instance().notify_status_changed_for_snapshots();
+                    }
                 });
             }));
     }
@@ -703,10 +710,13 @@ void ScreenControlCenter::subscribe_services()
         connections_.push_back(BtSpeakerHelper::subscribe_event(
             BtSpeakerHelper::EventId::StateChanged,
             [this](const std::string &, const boost::json::object &) {
-                if (!is_active_.load(std::memory_order_acquire)) return;
                 Display::get_instance().send_display_task([this]() {
-                    if (!is_active_.load(std::memory_order_acquire)) return;
+                    if (!root_) return;
                     refresh_bt_state();
+                    if (!is_active_.load(std::memory_order_acquire)) {
+                        compositor_.mark_dirty();
+                        Display::get_instance().notify_status_changed_for_snapshots();
+                    }
                 });
             }));
     }
@@ -714,27 +724,34 @@ void ScreenControlCenter::subscribe_services()
         connections_.push_back(AudioPlaybackHelper::subscribe_event(
             AudioPlaybackHelper::EventId::VolumeChanged,
             [this](const std::string &, double vol) {
-                if (!is_active_.load(std::memory_order_acquire) || slider_dragging_.load(std::memory_order_acquire)) return;
+                if (slider_dragging_.load(std::memory_order_acquire)) return;
                 const int v = std::clamp(static_cast<int>(vol + 0.5), kMinVolume, kMaxVolume);
                 Display::get_instance().send_display_task([this, v]() {
-                    if (!is_active_.load(std::memory_order_acquire) || slider_dragging_.load(std::memory_order_acquire)) return;
+                    if (!root_ || slider_dragging_.load(std::memory_order_acquire)) return;
+                    const bool changed = (volume_ != v || muted_ != (v == 0));
                     volume_ = v;
                     muted_ = (v == 0);
                     update_mute_ui();
                     update_volume_ui();
+                    if (changed && !is_active_.load(std::memory_order_acquire)) {
+                        compositor_.mark_dirty();
+                    }
                 });
             }));
         connections_.push_back(AudioPlaybackHelper::subscribe_event(
             AudioPlaybackHelper::EventId::MuteChanged,
             [this](const std::string &, bool muted) {
-                if (!is_active_.load(std::memory_order_acquire) || slider_dragging_.load(std::memory_order_acquire)) return;
+                if (slider_dragging_.load(std::memory_order_acquire)) return;
                 Display::get_instance().send_display_task([this, muted]() {
-                    if (!is_active_.load(std::memory_order_acquire) || slider_dragging_.load(std::memory_order_acquire)) return;
+                    if (!root_ || slider_dragging_.load(std::memory_order_acquire)) return;
                     muted_ = muted;
                     if (muted_) volume_ = 0;
                     else volume_ = GeneralServices::get_instance().user_volume(volume_);
                     update_mute_ui();
                     update_volume_ui();
+                    if (!is_active_.load(std::memory_order_acquire)) {
+                        compositor_.mark_dirty();
+                    }
                 });
             }));
     }
@@ -763,12 +780,16 @@ void ScreenControlCenter::refresh_wifi_state()
                              st == WifiHelper::GeneralState::Connected);
             const bool conn = (st == WifiHelper::GeneralState::Connected);
             Display::get_instance().send_display_task([this, on, conn]() {
-                if (!is_active_.load(std::memory_order_acquire)) return;
+                if (!root_) return;
+                const bool changed = (wifi_on_ != on || wifi_connected_ != conn);
                 wifi_on_ = on;
                 wifi_connected_ = conn;
                 if (!conn) wifi_ssid_.clear();
                 update_wifi_ui();
                 update_status_banner();
+                if (changed && !is_active_.load(std::memory_order_acquire)) {
+                    compositor_.mark_dirty();
+                }
             });
             if (conn) {
                 WifiHelper::call_function_async(
@@ -780,9 +801,13 @@ void ScreenControlCenter::refresh_wifi_state()
                         WifiHelper::ConnectApInfo info{};
                         if (!BROOKESIA_DESCRIBE_FROM_JSON(*obj, info)) return;
                         Display::get_instance().send_display_task([this, ssid = info.ssid]() {
-                            if (!is_active_.load(std::memory_order_acquire)) return;
+                            if (!root_) return;
+                            const bool changed = (wifi_ssid_ != ssid);
                             wifi_ssid_ = ssid;
                             update_status_banner();
+                            if (changed && !is_active_.load(std::memory_order_acquire)) {
+                                compositor_.mark_dirty();
+                            }
                         });
                     });
             }
@@ -814,13 +839,21 @@ void ScreenControlCenter::refresh_bt_state()
             const bool conn = st.is_connected;
             std::string peer = (conn && st.connection.has_value()) ? st.connection->name : std::string{};
             Display::get_instance().send_display_task([this, sup, en, conn, peer]() {
-                if (!is_active_.load(std::memory_order_acquire)) return;
+                if (!root_) return;
+                const bool new_on = sup && en;
+                const bool new_conn = new_on && conn;
+                const std::string new_peer = new_conn ? peer : std::string{};
+                const bool changed = (bt_supported_ != sup || bt_on_ != new_on ||
+                                      bt_connected_ != new_conn || bt_peer_name_ != new_peer);
                 bt_supported_ = sup;
-                bt_on_ = sup && en;
-                bt_connected_ = bt_on_ && conn;
-                bt_peer_name_ = bt_connected_ ? peer : std::string{};
+                bt_on_ = new_on;
+                bt_connected_ = new_conn;
+                bt_peer_name_ = new_peer;
                 update_bt_ui();
                 update_status_banner();
+                if (changed && !is_active_.load(std::memory_order_acquire)) {
+                    compositor_.mark_dirty();
+                }
             });
         });
 }
@@ -840,9 +873,13 @@ void ScreenControlCenter::refresh_brightness()
             if (!v) return;
             const int b = std::clamp(static_cast<int>(*v + 0.5), kMinBrightness, kMaxBrightness);
             Display::get_instance().send_display_task([this, b]() {
-                if (!is_active_.load(std::memory_order_acquire) || brightness_edited_) return;
+                if (!root_ || brightness_edited_) return;
+                const bool changed = (brightness_ != b);
                 brightness_ = b;
                 update_brightness_ui();
+                if (changed && !is_active_.load(std::memory_order_acquire)) {
+                    compositor_.mark_dirty();
+                }
             });
         });
 }
@@ -902,10 +939,10 @@ void ScreenControlCenter::update_status_banner()
         text += "蓝牙: " + (bt_peer_name_.empty() ? std::string("已连接") : watch_ui::sanitize_text(bt_peer_name_, &font_ui_14));
     }
     if (text.empty()) {
-        time_t now = std::time(nullptr);
-        struct tm tm_now{};
-        localtime_r(&now, &tm_now);
-        if (tm_now.tm_year + 1900 >= 2024) {
+        if (watch_clock::is_calibrated()) {
+            time_t now = std::time(nullptr);
+            struct tm tm_now{};
+            localtime_r(&now, &tm_now);
             static constexpr const char *kWday[7] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
             char dbuf[40];
             std::snprintf(dbuf, sizeof(dbuf), "%d月%d日 %s %02d:%02d",
@@ -913,11 +950,14 @@ void ScreenControlCenter::update_status_banner()
                           tm_now.tm_hour, tm_now.tm_min);
             text = dbuf;
         } else {
-            text = "控制中心";
+            text = watch_clock::offline_status_label();
         }
     }
     if (std::strcmp(lv_label_get_text(status_banner_label_), text.c_str()) != 0) {
         lv_label_set_text(status_banner_label_, text.c_str());
+        if (!is_active_.load(std::memory_order_acquire) || compositor_.is_compositing()) {
+            compositor_.pause_live_anims();
+        }
     }
 }
 
@@ -1013,10 +1053,81 @@ void ScreenControlCenter::show_frozen_emote(bool show)
     }
 }
 
+void ScreenControlCenter::mirror_live_flush(lv_display_t *display, const lv_area_t &area, bool is_scrolling)
+{
+    if (!is_active_.load(std::memory_order_acquire) || status_dismissing_ != nullptr) return;
+    compositor_.mirror_live_flush(display, area, is_scrolling);
+}
+
+bool ScreenControlCenter::poll_background_snapshot()
+{
+    if (is_active_.load(std::memory_order_acquire) || !root_ || !panel_) return false;
+    if (!bg_services_primed_) {
+        bg_services_primed_ = true;
+        refresh_wifi_state();
+        refresh_bt_state();
+        refresh_brightness();
+    }
+    const uint32_t theme_id = static_cast<uint32_t>(watch_ui::current_theme_id());
+    const auto batt = battery::get();
+    const int batt_pct = batt.valid ? std::clamp(batt.percent, 0, 100) : 50;
+    const auto ws = watch_weather::WeatherService::get_instance().snapshot();
+    const int vol = GeneralServices::get_instance().user_volume(volume_);
+    const bool muted = GeneralServices::get_instance().is_muted();
+    const auto ota = watch_cloud::CloudClient::get_instance().snapshot();
+    const auto dl = media::MusicDownloader::get_instance().status();
+    const bool ring_on = watch_config::get().cc_batt_ring;
+
+    uint64_t sig = 1469598103934665603ULL;
+    auto mix = [&sig](uint64_t v) { sig ^= v; sig *= 1099511628211ULL; };
+    mix(theme_id);
+    mix((wifi_on_ ? 1u : 0u) | (wifi_connected_ ? 2u : 0u) |
+        (bt_on_ ? 4u : 0u) | (bt_connected_ ? 8u : 0u) |
+        (muted ? 16u : 0u) | (ring_on ? 32u : 0u) |
+        ((batt.valid && batt.charging) ? 64u : 0u));
+    mix(static_cast<uint64_t>(brightness_ & 0xFF) | (static_cast<uint64_t>(vol & 0xFF) << 8) |
+        (static_cast<uint64_t>(batt_pct & 0xFF) << 16));
+    mix(static_cast<uint64_t>(ws.valid ? (ws.temp + 200) : 0) |
+        (static_cast<uint64_t>(static_cast<uint8_t>(ota.ota_stage)) << 16) |
+        (static_cast<uint64_t>(ota.ota_progress & 0xFF) << 24) |
+        (static_cast<uint64_t>(static_cast<uint8_t>(dl.state)) << 32) |
+        (static_cast<uint64_t>(dl.percent & 0xFF) << 40));
+    for (unsigned char c : wifi_ssid_) mix(c);
+    for (unsigned char c : bt_peer_name_) mix(c);
+
+    const bool dirty = compositor_.consume_dirty();
+    if (compositor_.has_snapshot() && !dirty && sig == last_snapshot_sig_) {
+        return false;
+    }
+    if (applied_theme_ != theme_id) {
+        apply_theme_styles();
+    }
+    ota_card_dismissed_ = false;
+    download_card_dismissed_ = false;
+    refresh_volume();
+    sync_batt_ring_visibility();
+    refresh_battery();
+    update_wifi_ui();
+    update_bt_ui();
+    update_brightness_ui();
+    update_weather_tile();
+    update_status_banner();
+    update_background_status();
+    if (compositor_.capture_from_panel()) {
+        last_snapshot_sig_ = sig;
+        return true;
+    }
+    return false;
+}
+
 void ScreenControlCenter::run_deferred_refresh()
 {
     if (!deferred_enter_refresh_) return;
     deferred_enter_refresh_ = false;
+    refresh_volume();
+    sync_batt_ring_visibility();
+    refresh_battery();
+    update_weather_tile();
     refresh_wifi_state();
     refresh_bt_state();
     refresh_brightness();
@@ -1026,17 +1137,12 @@ void ScreenControlCenter::run_deferred_refresh()
 void ScreenControlCenter::set_drag_offset(int offset)
 {
     if (!panel_) return;
-    if (refresh_timer_) lv_timer_pause(refresh_timer_);
-    lv_anim_delete(panel_, nullptr);
-    const int clamped = std::clamp(offset, 0, round_ui::kScreenSize);
-    if (clamped > 0) {
-        if (bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
-            show_frozen_emote(true);
-        }
-    } else {
-        show_frozen_emote(false);
+    if (!refresh_timer_ || !lv_timer_get_paused(refresh_timer_)) {
+        if (refresh_timer_) lv_timer_pause(refresh_timer_);
+        lv_anim_delete(panel_, nullptr);
     }
-    watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Vertical, clamped);
+    const int clamped = std::clamp(offset, 0, round_ui::kScreenSize);
+    compositor_.set_offset(clamped);
 }
 
 void ScreenControlCenter::settle_drag(bool commit, bool dismissing)
@@ -1046,35 +1152,11 @@ void ScreenControlCenter::settle_drag(bool commit, bool dismissing)
         return;
     }
     lv_anim_delete(panel_, nullptr);
-    const int cur = lv_obj_get_style_y(panel_, LV_PART_MAIN);
+    const int cur = compositor_.offset();
     const bool go_emote = dismissing ? commit : !commit;
     const int target = go_emote ? round_ui::kScreenSize : 0;
     const int dist = std::abs(target - cur);
 
-    if (dist <= 2) {
-        lv_obj_set_y(panel_, target);
-        watch_ui::reset_round_dial_drag(panel_, bg_emote_img_);
-        if (go_emote) {
-            /* Keep frozen Emote visible until DrawSource::Emote takes over (zero black flash!) */
-            if (bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
-                show_frozen_emote(true);
-            }
-            Display::get_instance().follow_settling_ = false;
-            Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote));
-            return;
-        }
-        show_frozen_emote(false);
-        Display::get_instance().follow_settling_ = false;
-        run_deferred_refresh();
-        if (refresh_timer_) {
-            lv_timer_resume(refresh_timer_);
-        }
-        return;
-    }
-
-    if (bg_emote_img_ && lv_obj_has_flag(bg_emote_img_, LV_OBJ_FLAG_HIDDEN)) {
-        show_frozen_emote(true);
-    }
     Display::get_instance().begin_transition_sample(false, go_emote);
     lv_anim_t a;
     lv_anim_init(&a);
@@ -1082,45 +1164,38 @@ void ScreenControlCenter::settle_drag(bool commit, bool dismissing)
     lv_anim_set_values(&a, cur, target);
     lv_anim_set_duration(&a, std::clamp(dist * 150 / round_ui::kScreenSize + 45, 70, 175));
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_set_exec_cb(&a, [](void *obj, int32_t v) {
-        auto *p = static_cast<lv_obj_t *>(obj);
-        auto *r = lv_obj_get_parent(p);
-        lv_obj_t *bg = (r && lv_obj_get_child_count(r) > 0) ? lv_obj_get_child(r, 0) : nullptr;
-        watch_ui::apply_round_dial_drag(p, bg, watch_ui::DragAxis::Vertical, v);
-    });
     lv_anim_set_user_data(&a, this);
-    lv_anim_set_completed_cb(&a, [](lv_anim_t *anim) {
+    lv_anim_set_custom_exec_cb(&a, [](lv_anim_t *anim, int32_t v) {
+        auto *self = static_cast<ScreenControlCenter *>(lv_anim_get_user_data(anim));
+        self->compositor_.set_offset(v);
+    });
+    const auto complete = [](lv_anim_t *anim) {
         auto *self = static_cast<ScreenControlCenter *>(anim->user_data);
         auto &disp = Display::get_instance();
         disp.follow_settling_ = false;
-        if (!self || !self->panel_) return;
-        const bool went_emote = (lv_obj_get_style_y(self->panel_, LV_PART_MAIN) >= round_ui::kScreenSize / 2);
+        if (!self || !self->panel_ || !self->is_active_.load(std::memory_order_acquire)) return;
+        const bool went_emote = (self->compositor_.offset() >= round_ui::kScreenSize / 2);
         disp.end_transition_sample(false, went_emote);
-        watch_ui::reset_round_dial_drag(self->panel_, self->bg_emote_img_);
         if (went_emote) {
+            self->compositor_.finish_drag(false);
             /* Keep frozen Emote backdrop displayed while switching DrawSource -> Emote */
             if (disp.trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote))) {
                 return;
             }
-            lv_obj_set_y(self->panel_, 0);
         }
-        self->show_frozen_emote(false);
+        self->compositor_.finish_drag(true);
+        if (self->compositor_.consume_dirty()) {
+            self->deferred_enter_refresh_ = true;
+        }
         self->run_deferred_refresh();
         if (self->refresh_timer_) {
             lv_timer_resume(self->refresh_timer_);
         }
-    });
-    if (lv_anim_start(&a) == nullptr) {
-        lv_obj_set_y(panel_, target);
-        Display::get_instance().follow_settling_ = false;
-        watch_ui::reset_round_dial_drag(panel_, bg_emote_img_);
-        if (go_emote) {
-            Display::get_instance().trigger_ui_action(BROOKESIA_DESCRIBE_TO_STR(DisplayAction::BackToEmote));
-        } else {
-            show_frozen_emote(false);
-            run_deferred_refresh();
-            if (refresh_timer_) lv_timer_resume(refresh_timer_);
-        }
+    };
+    lv_anim_set_completed_cb(&a, complete);
+    if (dist <= 2 || lv_anim_start(&a) == nullptr) {
+        compositor_.set_offset(target);
+        complete(&a);
     }
 }
 
@@ -1141,31 +1216,41 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
     }
     auto &disp = Display::get_instance();
     const bool follow = disp.is_follow_drag();
+    const bool fast_snap = follow && compositor_.has_snapshot();
 
-    refresh_volume();
-    sync_batt_ring_visibility();
-    refresh_battery();
-    update_wifi_ui();
-    update_bt_ui();
-    update_weather_tile();
-    update_status_banner();
-    ota_card_dismissed_ = false;
-    download_card_dismissed_ = false;
-    if (follow) {
+    if (fast_snap) {
+        // Snapshot is already pre-rendered with latest Wi-Fi/BT/brightness/volume/battery.
+        // Skip synchronous widget refreshes on drag start for instant 60 fps first frame.
         deferred_enter_refresh_ = true;
     } else {
-        deferred_enter_refresh_ = false;
-        refresh_wifi_state();
-        refresh_bt_state();
-        refresh_brightness();
-        update_background_status();
+        refresh_volume();
+        sync_batt_ring_visibility();
+        refresh_battery();
+        update_wifi_ui();
+        update_bt_ui();
+        update_weather_tile();
+        update_status_banner();
+        ota_card_dismissed_ = false;
+        download_card_dismissed_ = false;
+        if (follow) {
+            deferred_enter_refresh_ = true;
+        } else {
+            deferred_enter_refresh_ = false;
+            refresh_wifi_state();
+            refresh_bt_state();
+            refresh_brightness();
+            update_background_status();
+        }
     }
 
     const int init_y = follow ? std::clamp(disp.follow_offset(), 0, round_ui::kScreenSize)
                               : (from_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote) ? 48 : 0);
     lv_anim_delete(panel_, nullptr);
-    show_frozen_emote(follow && init_y > 0);
-    watch_ui::apply_round_dial_drag(panel_, bg_emote_img_, watch_ui::DragAxis::Vertical, init_y);
+    if (follow || init_y > 0) {
+        compositor_.set_offset(init_y);
+    } else {
+        compositor_.reset();
+    }
 
     lv_screen_load(root_);
 
@@ -1173,7 +1258,7 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
         refresh_timer_ = lv_timer_create([](lv_timer_t *t) {
             auto *self = static_cast<ScreenControlCenter *>(lv_timer_get_user_data(t));
             if (!self || !self->is_active_.load(std::memory_order_acquire)) return;
-            if (Display::get_instance().is_follow_drag()) return;
+            if (Display::get_instance().is_interaction_busy()) return;
             self->refresh_battery();
             self->update_weather_tile();
             self->update_status_banner();
@@ -1200,21 +1285,22 @@ bool ScreenControlCenter::on_enter(const std::string &from_state, const std::str
                 lv_anim_set_values(&a, init_y, 0);
                 lv_anim_set_duration(&a, 140);
                 lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-                lv_anim_set_exec_cb(&a, [](void *obj, int32_t v) {
-                    auto *p = static_cast<lv_obj_t *>(obj);
-                    auto *r = lv_obj_get_parent(p);
-                    lv_obj_t *bg = (r && lv_obj_get_child_count(r) > 0) ? lv_obj_get_child(r, 0) : nullptr;
-                    watch_ui::apply_round_dial_drag(p, bg, watch_ui::DragAxis::Vertical, v);
+                lv_anim_set_custom_exec_cb(&a, [](lv_anim_t *anim, int32_t v) {
+                    auto *self = static_cast<ScreenControlCenter *>(lv_anim_get_user_data(anim));
+                    self->compositor_.set_offset(v);
                 });
-                lv_anim_set_completed_cb(&a, [](lv_anim_t *anim) {
+                const auto complete = [](lv_anim_t *anim) {
                     auto *self = static_cast<ScreenControlCenter *>(anim->user_data);
                     if (self) {
-                        watch_ui::reset_round_dial_drag(self->panel_, self->bg_emote_img_);
-                        self->show_frozen_emote(false);
+                        self->compositor_.finish_drag(true);
                     }
                     Display::get_instance().end_transition_sample(false, false);
-                });
-                lv_anim_start(&a);
+                };
+                lv_anim_set_completed_cb(&a, complete);
+                if (!lv_anim_start(&a)) {
+                    compositor_.set_offset(0);
+                    complete(&a);
+                }
             }
         }), false, "Failed to activate LVGL display source");
 
@@ -1240,9 +1326,10 @@ bool ScreenControlCenter::on_exit(const std::string &to_state, const std::string
     const bool to_emote = (to_state == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote));
     if (panel_) {
         lv_anim_delete(panel_, nullptr);
-        watch_ui::reset_round_dial_drag(panel_, bg_emote_img_);
         if (!to_emote) {
-            lv_obj_set_y(panel_, 0);
+            compositor_.reset(false);
+        } else {
+            compositor_.pause_live_anims();
         }
     }
     Display::get_instance().cancel_transition_sample(false);

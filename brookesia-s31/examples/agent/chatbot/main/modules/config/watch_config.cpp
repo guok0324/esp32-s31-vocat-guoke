@@ -1,10 +1,14 @@
+#include "brookesia/service_display/service_display.hpp"
+#include <atomic>
 #include "modules/config/watch_config.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <vector>
 
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -19,6 +23,9 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "modules/camera_capture.hpp"
+#include "modules/display/display.hpp"
+#include "modules/game/game_stats.hpp"
+#include "modules/hardware/status_led.hpp"
 
 namespace watch_config {
 namespace {
@@ -28,6 +35,7 @@ constexpr const char *kNvsNamespace = "watch_cfg";
 
 std::mutex s_mu;
 Config s_cfg;
+std::atomic<bool> s_saver{false};
 std::mutex s_write_mu;
 bool s_loaded = false;
 
@@ -39,6 +47,17 @@ std::string trim_copy(const std::string &in)
     while (e > b && std::isspace(static_cast<unsigned char>(in[e - 1]))) --e;
     return in.substr(b, e - b);
 }
+
+std::string utf8_truncate(const std::string &in, size_t max_bytes)
+{
+    if (in.size() <= max_bytes) return in;
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(in[n]) & 0xC0) == 0x80) --n;
+    return in.substr(0, n);
+}
+
+constexpr const char *kDefaultWheelTitle = "今天吃什么";
+constexpr const char *kDefaultWheelOptions = "火锅|烧烤|拉面|麻辣烫|汉堡|轻食|川菜|奶茶";
 
 void sanitize(Config &c)
 {
@@ -68,6 +87,18 @@ void sanitize(Config &c)
     c.cam_stream_fps = std::clamp(c.cam_stream_fps, 2, 25);
     c.cam_orientation = c.cam_orientation & 3;
     c.ui_theme = std::clamp(c.ui_theme, 0, 2);
+    c.wake_sensitivity = std::clamp(c.wake_sensitivity, 0, 2);
+    switch (c.screen_timeout_sec) {
+    case 0:
+    case 30:
+    case 60:
+    case 180:
+    case 300:
+        break;
+    default:
+        c.screen_timeout_sec = 180;
+        break;
+    }
     c.cloud_secret = trim_copy(c.cloud_secret);
     if (c.cloud_secret.size() > 64) {
         c.cloud_secret.resize(64);
@@ -89,6 +120,8 @@ void sanitize(Config &c)
             c.bt_name = "ESP-VoCat-S31";
         }
     }
+    c.wheel_title = sanitize_wheel_title(c.wheel_title);
+    c.wheel_options = sanitize_wheel_options(c.wheel_options);
 }
 
 std::string read_nvs_str(nvs_handle_t h, const char *key, const std::string &fallback)
@@ -135,13 +168,24 @@ bool write_to_nvs_on_internal_stack(const Config &snapshot)
     check_set("monitor_page", nvs_set_u8(h, "monitor_page", snapshot.monitor_auto_open));
     check_set("monitor_allow", nvs_set_u8(h, "monitor_allow", snapshot.remote_monitor_allowed));
     check_set("cam_fs", nvs_set_u8(h, "cam_fs", snapshot.cam_fullscreen ? 1 : 0));
+    check_set("cam_vsh", nvs_set_u8(h, "cam_vsh", snapshot.camera_voice_shutter ? 1 : 0));
+    check_set("mus_vwk", nvs_set_u8(h, "mus_vwk", snapshot.music_voice_wake ? 1 : 0));
+    check_set("shl_mwk", nvs_set_u8(h, "shl_mwk", snapshot.shell_music_wake ? 1 : 0));
+    check_set("wk_sens", nvs_set_i32(h, "wk_sens", snapshot.wake_sensitivity));
+    check_set("spk_dsp", nvs_set_u8(h, "spk_dsp", snapshot.speaker_anti_clip ? 1 : 0));
+    check_set("st_led", nvs_set_u8(h, "st_led", snapshot.status_led_enabled ? 1 : 0));
+    check_set("scr_tmo", nvs_set_i32(h, "scr_tmo", snapshot.screen_timeout_sec));
+    check_set("scr_chg", nvs_set_u8(h, "scr_chg", snapshot.screen_on_charging ? 1 : 0));
     check_set("web_cam", nvs_set_u8(h, "web_cam", snapshot.web_stream_enabled ? 1 : 0));
+    check_set("pwr_save", nvs_set_u8(h, "pwr_save", snapshot.power_saver ? 1 : 0));
     check_set("cc_ring", nvs_set_u8(h, "cc_ring", snapshot.cc_batt_ring ? 1 : 0));
     check_set("bt_en", nvs_set_u8(h, "bt_en", snapshot.bt_enabled ? 1 : 0));
     check_set("bt_name", nvs_set_str(h, "bt_name", snapshot.bt_name.c_str()));
     check_set("wf_cnt", nvs_set_u32(h, "wf_cnt", snapshot.woodfish_count));
     check_set("wf_mute", nvs_set_u8(h, "wf_mute", snapshot.woodfish_muted ? 1 : 0));
     check_set("ui_thm", nvs_set_i32(h, "ui_thm", snapshot.ui_theme));
+    check_set("whl_tit", nvs_set_str(h, "whl_tit", snapshot.wheel_title.c_str()));
+    check_set("whl_opt", nvs_set_str(h, "whl_opt", snapshot.wheel_options.c_str()));
     // The device credential is provisioned separately. Saving settings after
     // a failed NVS read must never overwrite the original identity.
     check_set("ota_ch", nvs_set_str(h, "ota_ch", snapshot.ota_channel.c_str()));
@@ -162,8 +206,12 @@ bool write_to_nvs_on_internal_stack(const Config &snapshot)
 
 void apply_live_settings(const Config &c)
 {
+    if (esp_brookesia::service::Display::get_instance().set_brightness_limit(c.power_saver ? 35 : 100)) {
+        s_saver.store(c.power_saver);
+    }
     camera_capture::set_orientation(c.cam_orientation);
     camera_capture::set_fullscreen_crop(c.cam_fullscreen);
+    status_led::set_enabled(c.status_led_enabled);
 }
 
 /* ESP32-S31 rule (CONFIG_SPIRAM_XIP_FROM_PSRAM=n): BOTH NVS reads and writes disable SPI
@@ -296,11 +344,22 @@ void init()
             if (nvs_get_i32(h, "cam_fps", &iv) == ESP_OK) loaded.cam_stream_fps = iv;
             if (nvs_get_i32(h, "cam_ori", &iv) == ESP_OK) loaded.cam_orientation = iv;
             if (nvs_get_i32(h, "ui_thm", &iv) == ESP_OK) loaded.ui_theme = iv;
+            if (nvs_get_i32(h, "wk_sens", &iv) == ESP_OK) loaded.wake_sensitivity = iv;
+            if (nvs_get_i32(h, "scr_tmo", &iv) == ESP_OK) loaded.screen_timeout_sec = iv;
+            loaded.wheel_title = read_nvs_str(h, "whl_tit", loaded.wheel_title);
+            loaded.wheel_options = read_nvs_str(h, "whl_opt", loaded.wheel_options);
             uint8_t uv = 0;
             if (nvs_get_u8(h, "monitor_page", &uv) == ESP_OK) loaded.monitor_auto_open = uv != 0;
             if (nvs_get_u8(h, "monitor_allow", &uv) == ESP_OK) loaded.remote_monitor_allowed = uv != 0;
             if (nvs_get_u8(h, "cam_fs", &uv) == ESP_OK) loaded.cam_fullscreen = (uv != 0);
+            if (nvs_get_u8(h, "cam_vsh", &uv) == ESP_OK) loaded.camera_voice_shutter = (uv != 0);
+            if (nvs_get_u8(h, "mus_vwk", &uv) == ESP_OK) loaded.music_voice_wake = (uv != 0);
+            if (nvs_get_u8(h, "shl_mwk", &uv) == ESP_OK) loaded.shell_music_wake = (uv != 0);
+            if (nvs_get_u8(h, "spk_dsp", &uv) == ESP_OK) loaded.speaker_anti_clip = (uv != 0);
+            if (nvs_get_u8(h, "st_led", &uv) == ESP_OK) loaded.status_led_enabled = (uv != 0);
+            if (nvs_get_u8(h, "scr_chg", &uv) == ESP_OK) loaded.screen_on_charging = (uv != 0);
             if (nvs_get_u8(h, "web_cam", &uv) == ESP_OK) loaded.web_stream_enabled = (uv != 0);
+            if (nvs_get_u8(h, "pwr_save", &uv) == ESP_OK) loaded.power_saver = uv != 0;
             if (nvs_get_u8(h, "cc_ring", &uv) == ESP_OK) loaded.cc_batt_ring = (uv != 0);
             if (nvs_get_u8(h, "bt_en", &uv) == ESP_OK) loaded.bt_enabled = (uv != 0);
             loaded.bt_name = read_nvs_str(h, "bt_name", loaded.bt_name);
@@ -321,6 +380,7 @@ void init()
         s_loaded = true;
     }
     if (!ensure_cloud_secret()) ESP_LOGE(TAG, "Cloud credential unavailable, will retry");
+    watch_game::init();
     apply_live_settings(loaded);
     ESP_LOGI(TAG, "loaded: dev_id=%s fw=v%s ota_ch=%s api_url=%s plat=%s custom_key=%s",
              permanent_device_id().c_str(), firmware_version().c_str(), loaded.ota_channel.c_str(),
@@ -386,6 +446,8 @@ Config get()
     return s_cfg;
 }
 
+bool power_saver() { return s_saver.load(); }
+
 bool remote_monitor_allowed()
 {
     std::lock_guard<std::mutex> lock(s_mu);
@@ -395,6 +457,58 @@ bool remote_monitor_allowed()
 const char *music_app_label(MusicApp app)
 {
     return app == MusicApp::Netease ? "网易云" : app == MusicApp::Music ? "音乐" : "未设置";
+}
+
+std::string sanitize_wheel_title(const std::string &raw)
+{
+    std::string s = trim_copy(raw);
+    for (char &ch : s) {
+        if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '|') ch = ' ';
+    }
+    s = trim_copy(utf8_truncate(s, 24));
+    return s.empty() ? std::string(kDefaultWheelTitle) : s;
+}
+
+std::string sanitize_wheel_options(const std::string &raw)
+{
+    std::vector<std::string> items;
+    items.reserve(8);
+    std::string cur;
+    const size_t n = raw.size();
+    auto flush = [&]() {
+        std::string item = trim_copy(utf8_truncate(cur, 18));
+        cur.clear();
+        if (item.empty() || items.size() >= 8) return;
+        items.push_back(std::move(item));
+    };
+    for (size_t i = 0; i < n;) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == '|' || c == ',' || c == ';' || c == '\n' || c == '\r') {
+            flush();
+            ++i;
+            continue;
+        }
+        /* Chinese comma '，'(EF BC 8C), ideographic comma '、'(E3 80 81), Chinese semicolon '；'(EF BC 9B) */
+        if (i + 2 < n &&
+            ((c == 0xEF && static_cast<unsigned char>(raw[i + 1]) == 0xBC &&
+              (static_cast<unsigned char>(raw[i + 2]) == 0x8C || static_cast<unsigned char>(raw[i + 2]) == 0x9B)) ||
+             (c == 0xE3 && static_cast<unsigned char>(raw[i + 1]) == 0x80 &&
+              static_cast<unsigned char>(raw[i + 2]) == 0x81))) {
+            flush();
+            i += 3;
+            continue;
+        }
+        if (c >= 0x20 || c >= 0x80) cur.push_back(static_cast<char>(c));
+        ++i;
+    }
+    flush();
+    if (items.size() < 2) return std::string(kDefaultWheelOptions);
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out.push_back('|');
+        out += items[i];
+    }
+    return out;
 }
 
 std::string effective_music_api_key()
@@ -445,6 +559,14 @@ SaveResult update_and_save_at_revision(const std::function<void(Config &)> &muta
     if (mutator) mutator(candidate);
     sanitize(candidate);
     ++candidate.revision;
+    if (s_loaded) {
+        const char *task_name = pcTaskGetName(nullptr);
+        if (!task_name || std::strcmp(task_name, "lvgl") != 0) {
+            for (int wait = 0; wait < 24 && Display::get_instance().is_interaction_busy(); ++wait) {
+                vTaskDelay(pdMS_TO_TICKS(15));
+            }
+        }
+    }
     if (!run_on_internal_stack([&candidate]() { return write_to_nvs_on_internal_stack(candidate); })) {
         return SaveResult::Failed;
     }

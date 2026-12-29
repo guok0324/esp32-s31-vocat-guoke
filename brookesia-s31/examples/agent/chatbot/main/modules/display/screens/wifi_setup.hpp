@@ -56,6 +56,7 @@ private:
     lv_obj_t *root_ = nullptr;
     lv_obj_t *connection_dialog_ = nullptr;
     lv_obj_t *delete_modal_ = nullptr;
+    lv_obj_t *back_label_ = nullptr;
     lv_obj_t *title_label_ = nullptr;
     lv_obj_t *ssid_label_ = nullptr;
     lv_obj_t *field_box_ = nullptr;

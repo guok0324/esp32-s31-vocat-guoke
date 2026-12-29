@@ -439,21 +439,24 @@ bool AudioPlayback::apply_control_state_to_hal()
     }
     BROOKESIA_CHECK_FALSE_RETURN(ensure_player_iface(), false, "Failed to acquire audio player interface");
 
+    // Transient DAC gain never goes to storage, Bluetooth or the user's volume model.
+    const int output = helper::playback_focus.output_volume(desired_mute_ ? 0 : desired_volume_);
     auto desired_hw_volume = map_percentage_to_hardware(
-                                 desired_volume_,
+                                 static_cast<uint8_t>(output),
                                  BROOKESIA_SERVICE_AUDIO_PLAYBACK_VOLUME_MIN,
                                  BROOKESIA_SERVICE_AUDIO_PLAYBACK_VOLUME_MAX
                              );
-    const uint8_t hw_volume = (player_iface_->is_pa_on_off_supported() || !desired_mute_) ? desired_hw_volume : 0;
+    const uint8_t hw_volume = (player_iface_->is_pa_on_off_supported() || output != 0) ? desired_hw_volume : 0;
     if (!player_iface_->set_volume(hw_volume)) {
         BROOKESIA_LOGW("Failed to set player volume to %1%", hw_volume);
         return false;
     }
 
-    if (player_iface_->is_pa_on_off_supported() && !player_iface_->set_pa_on_off(!desired_mute_)) {
-        BROOKESIA_LOGW("Failed to apply supported player PA state for mute(%1%)", desired_mute_);
+    if (player_iface_->is_pa_on_off_supported() && !player_iface_->set_pa_on_off(output != 0)) {
+        BROOKESIA_LOGW("Failed to apply supported player PA state for mute(%1%)", output == 0);
         return false;
     }
+    applied_output_ = output;
 
     return true;
 }

@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <vector>
 #include "boost/thread/lock_guard.hpp"
 #include "boost/thread/mutex.hpp"
@@ -45,7 +46,13 @@ public:
         return is_codec_valid_internal();
     }
 
+    static void set_speaker_dsp_enabled(bool enabled);
+    static bool is_speaker_dsp_enabled();
+
 private:
+    void configure_speaker_hpf(uint32_t sample_rate);
+    void reset_speaker_hpf();
+    float process_speaker_dsp(float x);
     bool setup_codec();
     bool setup_pa_control();
 
@@ -81,6 +88,14 @@ private:
     bool is_pa_on_ = false;
     bool pa_requested_ = true;
     bool pa_silenced_ = false;
+    bool speaker_dsp_last_on_ = false;
+    float hpf_b0_ = 1.0f;
+    float hpf_b1_ = 0.0f;
+    float hpf_b2_ = 0.0f;
+    float hpf_a1_ = 0.0f;
+    float hpf_a2_ = 0.0f;
+    float hpf_z1_ = 0.0f;
+    float hpf_z2_ = 0.0f;
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_MONO_FOLD_STEREO
     std::vector<uint8_t> mono_fold_buf_;
 #endif

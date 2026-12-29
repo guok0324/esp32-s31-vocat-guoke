@@ -17,6 +17,7 @@
 #include "brookesia/expression_emote/macro_configs.h"
 
 namespace esp_brookesia::expression {
+namespace island { struct ChargeLabel; }
 
 /**
  * @brief Expression service that renders emojis, animations, QR codes, and event messages.
@@ -66,7 +67,13 @@ public:
     bool native_notify_flush_finished();
     bool set_music_clip(std::span<const uint8_t> clip);
     void set_music_active(bool active);
+    const void *text_font() const;
+    void set_before_assets_release_callback(void (*cb)());
     enum class BootFace : uint8_t { Neutral, Idle, Sleepy };
+    // Called by the display group. A zero ticket means there is no visible island.
+    uint32_t announce_app(const char *name);
+    void dismiss_announcement(uint32_t ticket);
+    bool offer_power_hint(std::unique_ptr<island::ChargeLabel> label);
     BootFace boot_face() const { return boot_face_.load(); }
 
     /**
@@ -226,6 +233,7 @@ private:
 
     bool native_swap_color_bytes_ = false;
     void *native_handle_ = nullptr;
+    std::atomic<void (*)()> before_assets_release_cb_{nullptr};
     std::shared_ptr<service::dataflow::VisualOperation> display_operation_;
     esp_brookesia::lib_utils::connection display_source_state_connection_;
     std::string display_output_name_;

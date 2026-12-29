@@ -1,5 +1,6 @@
 #include "modules/camera_capture.hpp"
 #include "modules/camera_preview.hpp"
+#include "modules/camera_zoom_math.hpp"
 #include "modules/hw_jpeg.hpp"
 
 #include <fcntl.h>
@@ -35,11 +36,16 @@
 #include "freertos/task.h"
 #include "linux/videodev2.h"
 
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+extern "C" void vocat_dvp_begin_recovery();
+extern "C" void vocat_dvp_end_recovery();
+#endif
+
 namespace camera_capture {
 namespace {
 
 constexpr const char *TAG = "CamCapture";
-constexpr int kBufferCount = 3; // 3 V4L2 DVP buffers (5.5 MB PSRAM) keep >20% PSRAM headroom
+constexpr int kBufferCount = 2; // 2 V4L2 MMAP + 1 DVP driver backup_buffer = 3 physical buffers (saves 1.84 MB for HD pool)
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
 constexpr int kFirstFrameWaitMs = 1000;
 // The SC101IOT can stop after zero, one or two frames on a warm reopen.
@@ -117,6 +123,12 @@ struct XSample {
 
 std::atomic<bool> s_running{false};
 std::atomic<uint32_t> s_leases{0};
+std::atomic<int> s_lifecycle_busy_count{0};
+
+struct ScopedLifecycleBusy {
+    ScopedLifecycleBusy() { s_lifecycle_busy_count.fetch_add(1, std::memory_order_acq_rel); }
+    ~ScopedLifecycleBusy() { s_lifecycle_busy_count.fetch_sub(1, std::memory_order_acq_rel); }
+};
 bool s_board_cam_inited = false;
 int s_fd = -1;
 std::vector<MappedBuffer> s_buffers;
@@ -155,6 +167,12 @@ uint32_t s_next_snap_id = 0;
 uint16_t *s_snap_buf = nullptr;
 int s_snap_w = 0;
 int s_snap_h = 0;
+// Session-scoped pre-reserved 1280x720 RGB565 HD snapshot buffer (allocated when camera starts,
+// freed when camera stops) so repeated HD photos never fragment PSRAM or fall back to 960x544.
+uint16_t *s_hd_snap_pool = nullptr;
+size_t s_hd_snap_pool_bytes = 0;
+bool s_hd_snap_pool_in_use = false;
+bool s_hd_snap_pool_deferred_free = false;
 
 // The capture task owns all stream ioctls. A finite DQBUF timeout lets it observe stop requests.
 constexpr int kDqbufTimeoutMs = 100;
@@ -170,6 +188,7 @@ uint8_t *s_record_staging = nullptr;
 int s_record_width = 0;
 int s_record_height = 0;
 bool s_record_fullscreen = false;
+int64_t s_record_next_us = 0;
 RecordingFrame s_record_frame;
 
 uint32_t s_frame_width = kInWidth;
@@ -178,6 +197,7 @@ uint32_t s_in_fourcc = 0;
 uint32_t s_frame_stride = 0;
 std::atomic<int> s_orientation{1};          // 0=none 1=mirror_x 2=mirror_y 3=180
 std::atomic<bool> s_fullscreen_crop{false}; // false = wide 1.0x (full sensor FOV)
+std::atomic<int> s_zoom_milli{1000};        // 1000..3200 (1.0x..3.2x digital zoom)
 
 // Keep large LUTs (~11 KB) in PSRAM so internal SRAM stays generous for audio/DMA.
 constexpr int kClipBias = 280;
@@ -342,7 +362,13 @@ void close_camera()
 {
     if (s_fd >= 0) {
         int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        ioctl(s_fd, VIDIOC_STREAMOFF, &type);
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) == 0 || errno == EBUSY) {
+                break;
+            }
+            ESP_LOGW(TAG, "VIDIOC_STREAMOFF attempt %d failed: errno=%d", attempt + 1, errno);
+            vTaskDelay(pdMS_TO_TICKS(25));
+        }
         cleanup_buffers();
         close(s_fd);
         s_fd = -1;
@@ -371,10 +397,10 @@ bool stop_capture()
     }
     if (s_ppa_pending) {
         // The DVP slot and the PPA destination still belong to the hardware.
-        if (xSemaphoreTake(s_ppa_done_sem, pdMS_TO_TICKS(125)) != pdTRUE) {
+        if (xSemaphoreTake(s_ppa_done_sem, pdMS_TO_TICKS(400)) != pdTRUE) {
             return false;
         }
-        heap_caps_free(s_ppa_pending_buffer);
+        release_hd_snapshot(static_cast<uint16_t *>(s_ppa_pending_buffer));
         s_ppa_pending_buffer = nullptr;
         s_ppa_pending = false;
         close_camera();
@@ -463,73 +489,21 @@ void clear_preview_bars_if_needed(uint16_t *dst, int y_begin, int y_end)
 
 /* Hardware PPA SRM path: UYVY (1280x720 or 640x480) -> RGB565 360x360 in one DMA pass. */
 bool convert_frame_ppa(const MappedBuffer &buffer, int in_w, int in_h, bool fullscreen,
-                       int orient, uint16_t *dst, int *out_y_begin, int *out_y_end)
+                       int orient, float zoom, uint16_t *dst, int *out_y_begin, int *out_y_end)
 {
     if (!ensure_ppa_srm()) {
         return false;
     }
 
-    int block_w = 0;
-    int block_h = 0;
-    int off_x = 0;
-    int off_y = 0;
-    float scale = 0.5f;
-    int out_w = kOutWidth;
-    int out_h = kOutHeight;
     int dst_off_y = 0;
-
-    if (fullscreen) {
-        if (in_w >= 720 && in_h >= 720) {
-            /* Native 1280x720 -> center 720x720 scaled by exact 8/16 (0.5) -> 360x360 */
-            block_w = 720;
-            block_h = 720;
-            off_x = ((in_w - block_w) / 2) & ~1;
-            off_y = (in_h - block_h) / 2;
-            scale = 8.0f / 16.0f;
-            out_w = 360;
-            out_h = 360;
-            dst_off_y = 0;
-        } else {
-            /* 640x480 fallback -> center 480x480 scaled by exact 12/16 (0.75) -> 360x360 */
-            block_w = 480;
-            block_h = 480;
-            off_x = ((in_w - block_w) / 2) & ~1;
-            off_y = (in_h - block_h) / 2;
-            scale = 12.0f / 16.0f;
-            out_w = 360;
-            out_h = 360;
-            dst_off_y = 0;
-        }
-    } else {
-        if (in_w >= 1152 && in_h >= 704) {
-            /* Match recording wide FOV: 1152x704 (off_x=64, off_y=8) * 5/16 -> exact 360x220 @ y=48..268 */
-            block_w = 1152;
-            block_h = 704;
-            off_x = ((in_w - block_w) / 2) & ~1; /* 64 */
-            off_y = (in_h - block_h) / 2;        /* 8 */
-            scale = 5.0f / 16.0f;
-            out_w = 360;
-            out_h = 220;
-            /* Cleanly sits below status pill (y=18..42) and above Album/Video buttons (y=268..316), matching recording. */
-            dst_off_y = 48;
-        } else {
-            /* 640x480 fallback -> 640x480 * 9/16 -> exact 360x270 */
-            block_w = in_w & ~1;
-            block_h = in_h;
-            off_x = 0;
-            off_y = 0;
-            scale = 9.0f / 16.0f;
-            out_w = (block_w * 9) / 16;
-            out_h = (block_h * 9) / 16;
-            dst_off_y = std::max(0, (kOutHeight - out_h) / 2 - 12);
-        }
-    }
-
-    // A negotiated mode other than VGA/720p may not fit the fixed 360px DMA target.
-    if (off_x < 0 || off_y < 0 || out_w != kOutWidth || out_h <= 0 || dst_off_y + out_h > kOutHeight) {
+    const auto plan = camera_zoom_math::plan_preview_ppa(in_w, in_h, fullscreen, zoom, &dst_off_y);
+    if (!plan.valid || plan.out_w <= 0 || plan.out_h <= 0 ||
+        plan.out_w > kOutWidth || dst_off_y + plan.out_off_y + plan.out_h > kOutHeight) {
         return false;
     }
-    clear_preview_bars_if_needed(dst, dst_off_y, dst_off_y + out_h);
+    const int y_begin = dst_off_y + plan.out_off_y;
+    const int y_end = y_begin + plan.out_h;
+    clear_preview_bars_if_needed(dst, y_begin, y_end);
 
     ppa_srm_rotation_angle_t rot = PPA_SRM_ROTATION_ANGLE_0;
     bool mx = false, my = false;
@@ -539,10 +513,10 @@ bool convert_frame_ppa(const MappedBuffer &buffer, int in_w, int in_h, bool full
     cfg.in.buffer = buffer.start;
     cfg.in.pic_w = s_frame_stride / 2;
     cfg.in.pic_h = static_cast<uint32_t>(in_h);
-    cfg.in.block_w = static_cast<uint32_t>(block_w);
-    cfg.in.block_h = static_cast<uint32_t>(block_h);
-    cfg.in.block_offset_x = static_cast<uint32_t>(off_x);
-    cfg.in.block_offset_y = static_cast<uint32_t>(off_y);
+    cfg.in.block_w = static_cast<uint32_t>(plan.block_w);
+    cfg.in.block_h = static_cast<uint32_t>(plan.block_h);
+    cfg.in.block_offset_x = static_cast<uint32_t>(plan.off_x);
+    cfg.in.block_offset_y = static_cast<uint32_t>(plan.off_y);
     cfg.in.srm_cm = fourcc_to_ppa_in_cm(s_in_fourcc);
     cfg.in.yuv_range = PPA_COLOR_RANGE_LIMIT;
     cfg.in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601;
@@ -551,13 +525,13 @@ bool convert_frame_ppa(const MappedBuffer &buffer, int in_w, int in_h, bool full
     cfg.out.buffer_size = kFrameBytes;
     cfg.out.pic_w = kOutWidth;
     cfg.out.pic_h = kOutHeight;
-    cfg.out.block_offset_x = static_cast<uint32_t>((kOutWidth - out_w) / 2);
-    cfg.out.block_offset_y = static_cast<uint32_t>(dst_off_y);
+    cfg.out.block_offset_x = static_cast<uint32_t>((kOutWidth - plan.out_w) / 2);
+    cfg.out.block_offset_y = static_cast<uint32_t>(y_begin);
     cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
 
     cfg.rotation_angle = rot;
-    cfg.scale_x = scale;
-    cfg.scale_y = scale;
+    cfg.scale_x = plan.scale;
+    cfg.scale_y = plan.scale;
     cfg.mirror_x = mx;
     cfg.mirror_y = my;
     cfg.rgb_swap = false;
@@ -572,58 +546,92 @@ bool convert_frame_ppa(const MappedBuffer &buffer, int in_w, int in_h, bool full
         return false;
     }
 
-    if (!wait_for_ppa(150, "preview")) {
+    if (!wait_for_ppa(250, "preview")) {
         return false;
     }
 
     esp_cache_msync(dst, kFrameBytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
 
-    *out_y_begin = dst_off_y;
-    *out_y_end = dst_off_y + out_h;
+    *out_y_begin = y_begin;
+    *out_y_end = y_end;
     if (!s_ppa_logged_mode.exchange(true)) {
         ESP_LOGI(TAG, "HW PPA SRM active: %dx%d (crop %dx%d @ %d,%d) -> %dx%d",
-                 in_w, in_h, block_w, block_h, off_x, off_y, out_w, out_h);
+                 in_w, in_h, plan.block_w, plan.block_h, plan.off_x, plan.off_y, plan.out_w, plan.out_h);
     }
     return true;
 }
 
 void finish_snapshot(uint32_t request_id, uint16_t *buffer, int width, int height)
 {
-    std::lock_guard lock(s_snap_state_mutex);
-    if (s_snap_request_id.load(std::memory_order_relaxed) != request_id) {
-        heap_caps_free(buffer);
-        return;
+    bool drop_buffer = false;
+    {
+        std::lock_guard lock(s_snap_state_mutex);
+        if (s_snap_request_id.load(std::memory_order_relaxed) != request_id) {
+            drop_buffer = true;
+        } else {
+            s_snap_buf = buffer;
+            s_snap_w = (buffer != nullptr) ? width : 0;
+            s_snap_h = (buffer != nullptr) ? height : 0;
+            s_snap_request_id.store(0, std::memory_order_release);
+            xSemaphoreGive(s_snap_done_sem);
+        }
     }
-    s_snap_buf = buffer;
-    s_snap_w = (buffer != nullptr) ? width : 0;
-    s_snap_h = (buffer != nullptr) ? height : 0;
-    s_snap_request_id.store(0, std::memory_order_release);
-    xSemaphoreGive(s_snap_done_sem);
+    if (drop_buffer) {
+        release_hd_snapshot(buffer);
+    }
 }
 
 void fulfill_hd_snapshot(const MappedBuffer &buffer, int in_w, int in_h, bool fullscreen, int orient,
-                         uint32_t request_id)
+                         float zoom, uint32_t request_id)
 {
-    int snap_w = fullscreen ? ((in_w < in_h) ? in_w : in_h) : (in_w & ~15);
-    int snap_h = fullscreen ? snap_w : (in_h & ~15);
-    snap_w &= ~15;
-    snap_h &= ~15;
-    if (snap_w <= 0 || snap_h <= 0) {
-        finish_snapshot(request_id, nullptr, 0, 0);
-        return;
+    const auto ladder = camera_zoom_math::hd_snapshot_ladder(in_w, in_h, fullscreen);
+    uint16_t *out = nullptr;
+    int snap_w = 0;
+    int snap_h = 0;
+    size_t snap_bytes = 0;
+    for (const auto &cand : ladder) {
+        if (cand.width <= 0 || cand.height <= 0) continue;
+        const size_t bytes = ((static_cast<size_t>(cand.width) * cand.height * sizeof(uint16_t)) + kFrameAlign - 1) &
+                             ~(kFrameAlign - 1);
+        {
+            std::lock_guard lock(s_snap_state_mutex);
+            if (s_hd_snap_pool != nullptr && !s_hd_snap_pool_in_use && bytes <= s_hd_snap_pool_bytes) {
+                s_hd_snap_pool_in_use = true;
+                out = s_hd_snap_pool;
+            }
+        }
+        if (out == nullptr) {
+            out = static_cast<uint16_t *>(heap_caps_aligned_alloc(kFrameAlign, bytes, MALLOC_CAP_SPIRAM));
+        }
+        if (out != nullptr) {
+            snap_w = cand.width;
+            snap_h = cand.height;
+            snap_bytes = bytes;
+            break;
+        }
+        ESP_LOGW(TAG, "HD snapshot alloc %dx%d (%u B) failed (psram free=%u largest=%u), trying next step",
+                 cand.width, cand.height, static_cast<unsigned>(bytes),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
     }
-    const size_t snap_bytes = ((static_cast<size_t>(snap_w) * snap_h * sizeof(uint16_t)) + kFrameAlign - 1) & ~(kFrameAlign - 1);
-    uint16_t *out = static_cast<uint16_t *>(heap_caps_aligned_alloc(kFrameAlign, snap_bytes, MALLOC_CAP_SPIRAM));
     if (out == nullptr) {
         finish_snapshot(request_id, nullptr, 0, 0);
         return;
     }
 
-    const int off_x = ((in_w - snap_w) / 2) & ~1;
-    const int off_y = (in_h - snap_h) / 2;
-    bool done_hw = false;
+    const auto plan = camera_zoom_math::plan_snapshot_ppa(in_w, in_h, snap_w, snap_h, fullscreen, zoom);
+    if (!plan.valid) {
+        release_hd_snapshot(out);
+        finish_snapshot(request_id, nullptr, 0, 0);
+        return;
+    }
 
+    bool done_hw = false;
     if (s_frame_stride % 2 == 0 && ensure_ppa_srm()) {
+        if (plan.out_w < snap_w || plan.out_h < snap_h) {
+            memset(out, 0, snap_bytes);
+            esp_cache_msync(out, snap_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+        }
         ppa_srm_rotation_angle_t rot = PPA_SRM_ROTATION_ANGLE_0;
         bool mx = false, my = false;
         map_orientation_to_ppa(orient, &rot, &mx, &my);
@@ -632,10 +640,10 @@ void fulfill_hd_snapshot(const MappedBuffer &buffer, int in_w, int in_h, bool fu
         cfg.in.buffer = buffer.start;
         cfg.in.pic_w = s_frame_stride / 2;
         cfg.in.pic_h = static_cast<uint32_t>(in_h);
-        cfg.in.block_w = static_cast<uint32_t>(snap_w);
-        cfg.in.block_h = static_cast<uint32_t>(snap_h);
-        cfg.in.block_offset_x = static_cast<uint32_t>(off_x);
-        cfg.in.block_offset_y = static_cast<uint32_t>(off_y);
+        cfg.in.block_w = static_cast<uint32_t>(plan.block_w);
+        cfg.in.block_h = static_cast<uint32_t>(plan.block_h);
+        cfg.in.block_offset_x = static_cast<uint32_t>(plan.off_x);
+        cfg.in.block_offset_y = static_cast<uint32_t>(plan.off_y);
         cfg.in.srm_cm = fourcc_to_ppa_in_cm(s_in_fourcc);
         cfg.in.yuv_range = PPA_COLOR_RANGE_LIMIT;
         cfg.in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601;
@@ -644,13 +652,13 @@ void fulfill_hd_snapshot(const MappedBuffer &buffer, int in_w, int in_h, bool fu
         cfg.out.buffer_size = static_cast<uint32_t>(snap_bytes);
         cfg.out.pic_w = static_cast<uint32_t>(snap_w);
         cfg.out.pic_h = static_cast<uint32_t>(snap_h);
-        cfg.out.block_offset_x = 0;
-        cfg.out.block_offset_y = 0;
+        cfg.out.block_offset_x = static_cast<uint32_t>(plan.out_off_x);
+        cfg.out.block_offset_y = static_cast<uint32_t>(plan.out_off_y);
         cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
 
         cfg.rotation_angle = rot;
-        cfg.scale_x = 1.0f;
-        cfg.scale_y = 1.0f;
+        cfg.scale_x = plan.scale;
+        cfg.scale_y = plan.scale;
         cfg.mirror_x = mx;
         cfg.mirror_y = my;
         cfg.mode = PPA_TRANS_MODE_NON_BLOCKING;
@@ -658,7 +666,7 @@ void fulfill_hd_snapshot(const MappedBuffer &buffer, int in_w, int in_h, bool fu
         xSemaphoreTake(s_ppa_done_sem, 0);
         esp_err_t perr = ppa_do_scale_rotate_mirror(s_ppa_srm, &cfg);
         if (perr == ESP_OK) {
-            if (!wait_for_ppa(300, "snapshot", out)) {
+            if (!wait_for_ppa(450, "snapshot", out)) {
                 finish_snapshot(request_id, nullptr, 0, 0);
                 return;
             }
@@ -668,7 +676,7 @@ void fulfill_hd_snapshot(const MappedBuffer &buffer, int in_w, int in_h, bool fu
     }
 
     if (s_snap_request_id.load(std::memory_order_acquire) != request_id) {
-        heap_caps_free(out);
+        release_hd_snapshot(out);
         return;
     }
     if (!done_hw) {
@@ -680,11 +688,13 @@ void fulfill_hd_snapshot(const MappedBuffer &buffer, int in_w, int in_h, bool fu
         const uint8_t *src = static_cast<const uint8_t *>(buffer.start);
         const auto stride = s_frame_stride;
         for (int dy = 0; dy < snap_h; ++dy) {
-            const int sy = off_y + (flip_y ? (snap_h - 1 - dy) : dy);
+            const int rel_y = (dy * plan.block_h) / snap_h;
+            const int sy = plan.off_y + (flip_y ? (plan.block_h - 1 - rel_y) : rel_y);
             const uint8_t *row = src + static_cast<size_t>(sy) * stride;
             uint16_t *line = out + static_cast<size_t>(dy) * snap_w;
             for (int dx = 0; dx < snap_w; ++dx) {
-                const int sx = off_x + (flip_x ? (snap_w - 1 - dx) : dx);
+                const int rel_x = (dx * plan.block_w) / snap_w;
+                const int sx = plan.off_x + (flip_x ? (plan.block_w - 1 - rel_x) : rel_x);
                 const uint8_t *pair = row + ((sx & ~1) * 2);
                 const int yv = lut.y_tab[pair[format.y + (sx & 1) * 2]] + kClipBias;
                 const uint8_t u = pair[format.u];
@@ -702,7 +712,7 @@ void fulfill_hd_snapshot(const MappedBuffer &buffer, int in_w, int in_h, bool fu
 
 // Fast LUT-based packed YUV422 -> RGB565 fallback. Recordings need every pixel.
 bool convert_frame_cpu(const MappedBuffer &buffer, int in_w, int in_h, bool fullscreen,
-                       int orient, uint16_t *dst, int *out_y_begin, int *out_y_end)
+                       int orient, float zoom, uint16_t *dst, int *out_y_begin, int *out_y_end)
 {
     if (!init_luts()) {
         return false;
@@ -719,19 +729,24 @@ bool convert_frame_cpu(const MappedBuffer &buffer, int in_w, int in_h, bool full
     static int s_lut_in_h = 0;
     static bool s_lut_fullscreen = false;
     static int s_lut_luma = -1;
+    static int s_lut_zoom_milli = 1000;
     static int s_lut_begin = 0;
     static int s_lut_end = kOutHeight;
     static int s_clear_bars_remaining = 3;
 
-    if (s_lut_in_w != in_w || s_lut_in_h != in_h || s_lut_fullscreen != fullscreen || s_lut_luma != format.y) {
+    const int zoom_milli = static_cast<int>(std::lround(camera_zoom_math::quantize_zoom(zoom) * 1000.0f));
+    if (s_lut_in_w != in_w || s_lut_in_h != in_h || s_lut_fullscreen != fullscreen ||
+        s_lut_luma != format.y || s_lut_zoom_milli != zoom_milli) {
         auto make_xsample = [format](int sx) -> XSample {
             uint16_t pair_off = static_cast<uint16_t>((sx & ~1) * 2);
             uint16_t y_off = static_cast<uint16_t>(pair_off + format.y + (sx & 1) * 2);
             return {pair_off, y_off};
         };
+        const float z = static_cast<float>(zoom_milli) / 1000.0f;
 
         if (fullscreen) {
-            const int crop = (in_w < in_h) ? in_w : in_h;
+            const int base = (in_w < in_h) ? in_w : in_h;
+            const int crop = std::max(32, static_cast<int>(static_cast<float>(base) / z));
             const int crop_x0 = (in_w - crop) / 2;
             const int crop_y0 = (in_h - crop) / 2;
             for (int i = 0; i < kOutWidth; ++i) {
@@ -753,29 +768,37 @@ bool convert_frame_cpu(const MappedBuffer &buffer, int in_w, int in_h, bool full
             s_lut_begin = 0;
             s_lut_end = kOutHeight;
         } else {
-            int fit_h = (kOutWidth * in_h) / in_w;
+            int fit_h = (in_w >= 1152 && in_h >= 704) ? 220 : ((kOutWidth * in_h) / in_w);
             if (fit_h > kOutHeight) fit_h = kOutHeight;
             if (fit_h < 1) fit_h = 1;
-            s_lut_begin = (kOutHeight - fit_h) / 2;
+            s_lut_begin = (in_w >= 1152 && in_h >= 704) ? 48 : ((kOutHeight - fit_h) / 2);
             s_lut_end = s_lut_begin + fit_h;
+            const int crop_w = std::max(32, static_cast<int>(static_cast<float>(in_w) / z));
+            const int crop_h = std::max(32, static_cast<int>(static_cast<float>(in_h) / z));
+            const int crop_x0 = (in_w - crop_w) / 2;
+            const int crop_y0 = (in_h - crop_h) / 2;
             for (int i = 0; i < kOutWidth; ++i) {
-                int sx = (i * in_w) / kOutWidth;
+                int sx = crop_x0 + (i * crop_w) / kOutWidth;
                 if (sx >= in_w) sx = in_w - 1;
-                int sx_f = in_w - 1 - sx;
+                int sx_f = crop_x0 + crop_w - 1 - (i * crop_w) / kOutWidth;
+                if (sx_f < 0) sx_f = 0; else if (sx_f >= in_w) sx_f = in_w - 1;
                 lut.x_lut[i] = make_xsample(sx);
                 lut.x_lut_flip[i] = make_xsample(sx_f);
             }
             for (int i = s_lut_begin; i < s_lut_end; ++i) {
-                int sy = ((i - s_lut_begin) * in_h) / fit_h;
+                int sy = crop_y0 + ((i - s_lut_begin) * crop_h) / fit_h;
                 if (sy >= in_h) sy = in_h - 1;
+                int sy_f = crop_y0 + crop_h - 1 - ((i - s_lut_begin) * crop_h) / fit_h;
+                if (sy_f < 0) sy_f = 0; else if (sy_f >= in_h) sy_f = in_h - 1;
                 lut.y_lut[i] = static_cast<int16_t>(sy);
-                lut.y_lut_flip[i] = static_cast<int16_t>(in_h - 1 - sy);
+                lut.y_lut_flip[i] = static_cast<int16_t>(sy_f);
             }
         }
         s_lut_in_w = in_w;
         s_lut_in_h = in_h;
         s_lut_fullscreen = fullscreen;
         s_lut_luma = format.y;
+        s_lut_zoom_milli = zoom_milli;
         s_clear_bars_remaining = 3;
     }
 
@@ -825,7 +848,7 @@ bool convert_frame_cpu(const MappedBuffer &buffer, int in_w, int in_h, bool full
 //   - 640x352 wide recording   + wide preview       -> PPA RGB565 576x352 * 10/16 -> 360x220 (~4 ms)
 //   - 640x352 wide recording   + fullscreen preview -> PPA RGB565 320x320 * 18/16 -> 360x360 (~2.5 ms)
 bool publish_recording_frame(const MappedBuffer &buffer, int in_w, int in_h, int orient, bool preview_fullscreen,
-                             int64_t captured_us, uint16_t *preview_copy, int *preview_y_begin, int *preview_y_end)
+                             float zoom, int64_t captured_us, uint16_t *preview_copy, int *preview_y_begin, int *preview_y_end)
 {
     std::unique_lock lock(s_record_mutex, std::try_to_lock);
     if (!lock.owns_lock() || !s_record_consumer || !s_record_staging) return false;
@@ -836,68 +859,55 @@ bool publish_recording_frame(const MappedBuffer &buffer, int in_w, int in_h, int
     const size_t rec_bytes = ((static_cast<size_t>(width) * height * sizeof(uint16_t)) + kFrameAlign - 1) & ~(kFrameAlign - 1);
     bool copied_preview = false;
     bool done_hw = false;
+    const auto plan = camera_zoom_math::plan_record_ppa(in_w, in_h, width, height, s_record_fullscreen, zoom);
 
-    if (s_use_ppa.load(std::memory_order_relaxed) && s_frame_stride % 2 == 0 && ensure_ppa_srm()) {
-        int block_w = 0, block_h = 0, off_x = 0, off_y = 0;
-        float scale = 0.0f;
-        if (width == 640 && height == 352) {
-            if (in_w >= 1280 && in_h >= 704) {
-                block_w = 1280; block_h = 704; off_x = 0; off_y = (in_h - 704) / 2; scale = 8.0f / 16.0f;
-            } else if (in_w >= 640 && in_h >= 352) {
-                block_w = 640; block_h = 352; off_x = ((in_w - 640) / 2) & ~1; off_y = (in_h - 352) / 2; scale = 1.0f;
-            }
-        } else if (width == 360 && height == 360) {
-            if (in_w >= 720 && in_h >= 720) {
-                block_w = 720; block_h = 720; off_x = ((in_w - 720) / 2) & ~1; off_y = (in_h - 720) / 2; scale = 8.0f / 16.0f;
-            } else if (in_w >= 480 && in_h >= 480) {
-                block_w = 480; block_h = 480; off_x = ((in_w - 480) / 2) & ~1; off_y = (in_h - 480) / 2; scale = 12.0f / 16.0f;
-            }
+    if (plan.valid && s_use_ppa.load(std::memory_order_relaxed) && s_frame_stride % 2 == 0 && ensure_ppa_srm()) {
+        if (plan.out_w < width || plan.out_h < height) {
+            memset(s_record_staging, 0, rec_bytes);
+            esp_cache_msync(s_record_staging, rec_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
         }
+        ppa_srm_rotation_angle_t rot = PPA_SRM_ROTATION_ANGLE_0;
+        bool mx = false, my = false;
+        map_orientation_to_ppa(orient, &rot, &mx, &my);
 
-        if (scale > 0.0f) {
-            ppa_srm_rotation_angle_t rot = PPA_SRM_ROTATION_ANGLE_0;
-            bool mx = false, my = false;
-            map_orientation_to_ppa(orient, &rot, &mx, &my);
+        ppa_srm_oper_config_t cfg = {};
+        cfg.in.buffer = buffer.start;
+        cfg.in.pic_w = s_frame_stride / 2;
+        cfg.in.pic_h = static_cast<uint32_t>(in_h);
+        cfg.in.block_w = static_cast<uint32_t>(plan.block_w);
+        cfg.in.block_h = static_cast<uint32_t>(plan.block_h);
+        cfg.in.block_offset_x = static_cast<uint32_t>(plan.off_x);
+        cfg.in.block_offset_y = static_cast<uint32_t>(plan.off_y);
+        cfg.in.srm_cm = fourcc_to_ppa_in_cm(s_in_fourcc);
+        cfg.in.yuv_range = PPA_COLOR_RANGE_LIMIT;
+        cfg.in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601;
 
-            ppa_srm_oper_config_t cfg = {};
-            cfg.in.buffer = buffer.start;
-            cfg.in.pic_w = s_frame_stride / 2;
-            cfg.in.pic_h = static_cast<uint32_t>(in_h);
-            cfg.in.block_w = static_cast<uint32_t>(block_w);
-            cfg.in.block_h = static_cast<uint32_t>(block_h);
-            cfg.in.block_offset_x = static_cast<uint32_t>(off_x);
-            cfg.in.block_offset_y = static_cast<uint32_t>(off_y);
-            cfg.in.srm_cm = fourcc_to_ppa_in_cm(s_in_fourcc);
-            cfg.in.yuv_range = PPA_COLOR_RANGE_LIMIT;
-            cfg.in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601;
+        cfg.out.buffer = s_record_staging;
+        cfg.out.buffer_size = static_cast<uint32_t>(rec_bytes);
+        cfg.out.pic_w = static_cast<uint32_t>(width);
+        cfg.out.pic_h = static_cast<uint32_t>(height);
+        cfg.out.block_offset_x = static_cast<uint32_t>(plan.out_off_x);
+        cfg.out.block_offset_y = static_cast<uint32_t>(plan.out_off_y);
+        cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
 
-            cfg.out.buffer = s_record_staging;
-            cfg.out.buffer_size = static_cast<uint32_t>(rec_bytes);
-            cfg.out.pic_w = static_cast<uint32_t>(width);
-            cfg.out.pic_h = static_cast<uint32_t>(height);
-            cfg.out.block_offset_x = 0;
-            cfg.out.block_offset_y = 0;
-            cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+        cfg.rotation_angle = rot;
+        cfg.scale_x = plan.scale;
+        cfg.scale_y = plan.scale;
+        cfg.mirror_x = mx;
+        cfg.mirror_y = my;
+        cfg.rgb_swap = false;
+        cfg.byte_swap = false;
+        cfg.mode = PPA_TRANS_MODE_NON_BLOCKING;
 
-            cfg.rotation_angle = rot;
-            cfg.scale_x = scale;
-            cfg.scale_y = scale;
-            cfg.mirror_x = mx;
-            cfg.mirror_y = my;
-            cfg.rgb_swap = false;
-            cfg.byte_swap = false;
-            cfg.mode = PPA_TRANS_MODE_NON_BLOCKING;
-
-            xSemaphoreTake(s_ppa_done_sem, 0);
-            if (ppa_do_scale_rotate_mirror(s_ppa_srm, &cfg) == ESP_OK) {
-                if (!wait_for_ppa(150, "record", s_record_staging)) {
-                    s_record_staging = nullptr;
-                    return false;
-                }
-                // Invalidate CPU cache so HW JPEG's subsequent C2M sync never flushes stale lines.
-                esp_cache_msync(s_record_staging, rec_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
-                done_hw = true;
+        xSemaphoreTake(s_ppa_done_sem, 0);
+        if (ppa_do_scale_rotate_mirror(s_ppa_srm, &cfg) == ESP_OK) {
+            if (!wait_for_ppa(150, "record", s_record_staging)) {
+                s_record_staging = nullptr;
+                return false;
             }
+            // Invalidate CPU cache so HW JPEG's subsequent C2M sync never flushes stale lines.
+            esp_cache_msync(s_record_staging, rec_bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+            done_hw = true;
         }
     }
 
@@ -908,14 +918,16 @@ bool publish_recording_frame(const MappedBuffer &buffer, int in_w, int in_h, int
     if (!done_hw) {
         const auto format = packed_yuv(s_in_fourcc);
         if (format.y < 0 || !s_luts) return false;
-        int crop_w = !s_record_fullscreen && in_w >= 1280 && in_h >= 704 ? 1280 : in_w;
-        int crop_h = in_h;
-        if (crop_w * height > crop_h * width) crop_w = crop_h * width / height;
-        else crop_h = crop_w * height / width;
-        crop_w &= ~1;
+        int crop_w = plan.valid ? plan.block_w : ((!s_record_fullscreen && in_w >= 1280 && in_h >= 704) ? 1280 : in_w);
+        int crop_h = plan.valid ? plan.block_h : in_h;
+        if (!plan.valid) {
+            if (crop_w * height > crop_h * width) crop_w = crop_h * width / height;
+            else crop_h = crop_w * height / width;
+            crop_w &= ~1;
+        }
         if (crop_w < 2 || crop_h < 2) return false;
-        const int left = ((in_w - crop_w) / 2) & ~1;
-        const int top = (in_h - crop_h) / 2;
+        const int left = plan.valid ? plan.off_x : (((in_w - crop_w) / 2) & ~1);
+        const int top = plan.valid ? plan.off_y : ((in_h - crop_h) / 2);
         const bool flip_x = orient == 1 || orient == 3;
         const bool flip_y = orient == 2 || orient == 3;
 
@@ -954,12 +966,15 @@ bool publish_recording_frame(const MappedBuffer &buffer, int in_w, int in_h, int
             if (preview_y_begin) *preview_y_begin = 0;
             if (preview_y_end) *preview_y_end = kOutHeight;
             copied_preview = true;
-        } else if (width == 640 && height == 352 && s_use_ppa.load(std::memory_order_relaxed) && ensure_ppa_srm()) {
-            const int p_block_w = preview_fullscreen ? 320 : 576;
-            const int p_block_h = preview_fullscreen ? 320 : 352;
-            const int p_off_x = preview_fullscreen ? 160 : 32;
-            const int p_off_y = preview_fullscreen ? 16 : 0;
-            const float p_scale = preview_fullscreen ? (18.0f / 16.0f) : (10.0f / 16.0f);
+        } else if (((width == 640 && height == 352) || (width == 800 && height == 448)) &&
+                   s_use_ppa.load(std::memory_order_relaxed) && ensure_ppa_srm()) {
+            const bool is_800 = (width == 800 && height == 448);
+            const int p_block_w = is_800 ? (preview_fullscreen ? 384 : 720) : (preview_fullscreen ? 320 : 576);
+            const int p_block_h = is_800 ? (preview_fullscreen ? 384 : 440) : (preview_fullscreen ? 320 : 352);
+            const int p_off_x = is_800 ? (preview_fullscreen ? 208 : 40) : (preview_fullscreen ? 160 : 32);
+            const int p_off_y = is_800 ? (preview_fullscreen ? 32 : 4) : (preview_fullscreen ? 16 : 0);
+            const float p_scale = is_800 ? (preview_fullscreen ? (15.0f / 16.0f) : (8.0f / 16.0f))
+                                         : (preview_fullscreen ? (18.0f / 16.0f) : (10.0f / 16.0f));
             const int p_dst_y = preview_fullscreen ? 0 : 48;
             const int p_out_h = preview_fullscreen ? 360 : 220;
 
@@ -1201,7 +1216,8 @@ void convert_frame(const MappedBuffer &buffer, int64_t &next_preview_us)
     const bool recording = s_record_frames_enabled.load(std::memory_order_acquire);
     const bool foreground_preview =
         (s_leases.load(std::memory_order_acquire) & static_cast<uint32_t>(Lease::Preview)) != 0;
-    const bool uncapped_preview = foreground_preview && !recording;
+    const bool uncapped_preview =
+        (foreground_preview || !s_stream_ready.load(std::memory_order_acquire)) && !recording;
     const int64_t preview_interval_us = recording ? kRecordingPreviewIntervalUs : kRemotePreviewIntervalUs;
     const bool publish_preview = uncapped_preview || captured_us >= next_preview_us;
     if (uncapped_preview) {
@@ -1215,10 +1231,11 @@ void convert_frame(const MappedBuffer &buffer, int64_t &next_preview_us)
 
     const bool fullscreen = s_fullscreen_crop.load();
     const int orient = s_orientation.load();
+    const float cur_zoom = static_cast<float>(s_zoom_milli.load(std::memory_order_relaxed)) / 1000.0f;
 
     // Fulfill on-demand HD snapshot before returning buffer to DVP.
     if (snapshot) {
-        fulfill_hd_snapshot(buffer, in_w, in_h, fullscreen, orient, snapshot);
+        fulfill_hd_snapshot(buffer, in_w, in_h, fullscreen, orient, cur_zoom, snapshot);
     }
     if (!s_running.load(std::memory_order_acquire)) {
         return;
@@ -1227,22 +1244,35 @@ void convert_frame(const MappedBuffer &buffer, int64_t &next_preview_us)
     int y_begin = 0;
     int y_end = kOutHeight;
     if (recording) {
-        uint16_t *reuse_dst = publish_preview ? s_staging : nullptr;
-        preview_ready = publish_recording_frame(buffer, in_w, in_h, orient, fullscreen, captured_us,
-                                                reuse_dst, &y_begin, &y_end);
-        if (!s_running.load(std::memory_order_acquire)) {
-            return;
+        // Pace 25 fps native SC101IOT input cleanly to 20 fps (50 ms cadence, 4 of 5 frames)
+        // while keeping full pass-through if sensor is running slower than 20 fps.
+        constexpr int64_t kRecStepUs = 50000LL;
+        bool take_rec = false;
+        if (s_record_next_us == 0) {
+            s_record_next_us = captured_us + kRecStepUs;
+            take_rec = true;
+        } else if (captured_us + 12000LL >= s_record_next_us) {
+            s_record_next_us = std::max(s_record_next_us + kRecStepUs, captured_us + kRecStepUs - 12000LL);
+            take_rec = true;
+        }
+        if (take_rec) {
+            uint16_t *reuse_dst = publish_preview ? s_staging : nullptr;
+            preview_ready = publish_recording_frame(buffer, in_w, in_h, orient, fullscreen, cur_zoom, captured_us,
+                                                    reuse_dst, &y_begin, &y_end);
+            if (!s_running.load(std::memory_order_acquire)) {
+                return;
+            }
         }
     }
     if (!publish_preview) return;
 
     if (!preview_ready) {
         const bool ok_ppa = stride % 2 == 0 &&
-                            convert_frame_ppa(buffer, in_w, in_h, fullscreen, orient, s_staging, &y_begin, &y_end);
+                            convert_frame_ppa(buffer, in_w, in_h, fullscreen, orient, cur_zoom, s_staging, &y_begin, &y_end);
         if (!s_running.load(std::memory_order_acquire)) {
             return;
         }
-        if (!ok_ppa && !convert_frame_cpu(buffer, in_w, in_h, fullscreen, orient, s_staging, &y_begin, &y_end)) {
+        if (!ok_ppa && !convert_frame_cpu(buffer, in_w, in_h, fullscreen, orient, cur_zoom, s_staging, &y_begin, &y_end)) {
             return;
         }
     }
@@ -1278,7 +1308,15 @@ bool recover_stream(bool &buffers_queued)
                  static_cast<unsigned>(hw->lc_dma_int_raw.cam_overflow_int_raw));
     }
 #endif
-    ESP_LOGW(TAG, "DVP stall detected, restarting the V4L2 stream");
+    ESP_LOGW(TAG, "DVP restart: PSRAM free=%u largest=%u",
+             unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+             unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+    struct BackupScope {
+        BackupScope() { vocat_dvp_begin_recovery(); }
+        ~BackupScope() { vocat_dvp_end_recovery(); }
+    } backup;
+#endif
     if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0) {
         ESP_LOGW(TAG, "VIDIOC_STREAMOFF failed during recovery: errno=%d", errno);
         return false;
@@ -1303,6 +1341,7 @@ bool recover_stream(bool &buffers_queued)
         return false;
     }
     configure_dvp_hw_stability();
+    ESP_LOGI(TAG, "DVP stream restarted");
     return true;
 }
 
@@ -1322,6 +1361,35 @@ void capture_task(void *arg)
     unsigned fast_restarts = 0;
 #endif
 
+    // DQBUF can succeed indefinitely with truncated or corrupt frames.
+    // Use the same recovery budget for missing input and missing output.
+    // Only run after a failed dequeue or after giving the buffer back.
+    const auto recover_if_stalled = [&]() {
+        const int64_t gap_us = esp_timer_get_time() - last_frame_us;
+        const uint32_t frames = s_frames.load(std::memory_order_relaxed);
+        bool stalled = frames != 0 && gap_us >= kStreamingStallUs;
+#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
+        const bool primed = s_stream_ready.load(std::memory_order_acquire);
+        if (fast_restarts < 2 && gap_us >= (primed ? 800000 : 200000)) {
+            ++fast_restarts;
+            stalled = true;
+        }
+#endif
+        if (!stalled || !s_running.load(std::memory_order_acquire)) return false;
+        ESP_LOGW(TAG, "no valid frame for %lld ms, recovering", static_cast<long long>(gap_us / 1000));
+        const bool recovered = recover_stream(buffers_queued);
+        first_frame = frames;
+        last_frame_us = esp_timer_get_time();
+        if (!recovered && s_running.load(std::memory_order_acquire)) {
+            if (!s_stream_ready.load()) {
+                s_running.store(false, std::memory_order_release);
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+        }
+        return true;
+    };
+
     while (s_running.load(std::memory_order_acquire)) {
         if (s_fd < 0) {
             break;
@@ -1334,44 +1402,17 @@ void capture_task(void *arg)
             if (!s_running.load(std::memory_order_acquire)) {
                 break;
             }
-            const int64_t now_us = esp_timer_get_time();
-            // Only the owner of the fd can requeue the DVP buffers. Full
-            // power recovery stays in start_locked() after this task exits.
-            const uint32_t frames = s_frames.load(std::memory_order_relaxed);
-            bool stalled = frames != 0 && now_us - last_frame_us >= kStreamingStallUs;
-#if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
-            // 15 fps. Two timed-out dequeues with no input span three frame
-            // periods. Bound the fast retries even if the sensor is absent.
-            const bool primed = s_stream_ready.load(std::memory_order_acquire);
-            if (fast_restarts < 2 && now_us - last_frame_us >= (primed ? 450000 : 200000)) {
-                ++fast_restarts;
-                stalled = true;
-            }
-#endif
-            if (stalled) {
-                ESP_LOGW(TAG, "no frame for %lld ms, recovering",
-                         static_cast<long long>((now_us - last_frame_us) / 1000));
-                const bool recovered = recover_stream(buffers_queued);
-                first_frame = frames;
-                last_frame_us = esp_timer_get_time();
-                if (!recovered && s_running.load(std::memory_order_acquire)) {
-                    if (!s_stream_ready.load()) {
-                        s_running.store(false, std::memory_order_release);
-                        break;
-                    }
-                    vTaskDelay(pdMS_TO_TICKS(100));
-                }
-            } else {
+            if (!recover_if_stalled()) {
                 vTaskDelay(buffers_queued ? pdMS_TO_TICKS(20) : 1);
             }
             continue;
         }
-        last_frame_us = esp_timer_get_time();
 
         if (!s_running.load(std::memory_order_acquire)) {
             break;
         }
 
+        const uint32_t before = s_frames.load(std::memory_order_relaxed);
         if ((buf.flags & V4L2_BUF_FLAG_ERROR) || (buf.bytesused && buf.bytesused < s_frame_stride * s_frame_height)) {
             s_drops++;
         } else if (buf.index < s_buffers.size()) {
@@ -1411,10 +1452,18 @@ void capture_task(void *arg)
             ESP_LOGE(TAG, "VIDIOC_QBUF failed: errno=%d", errno);
             vTaskDelay(pdMS_TO_TICKS(20));
         }
+        if (s_frames.load(std::memory_order_relaxed) != before) {
+            last_frame_us = now_us;
+        } else {
+            recover_if_stalled();
+        }
     }
 
     if (!s_ppa_pending) {
         close_camera();
+    }
+    if (const uint32_t pending_snap = s_snap_request_id.load(std::memory_order_acquire); pending_snap != 0) {
+        finish_snapshot(pending_snap, nullptr, 0, 0);
     }
     ESP_LOGI(TAG, "camera stopped (frames=%u drops=%u)", s_frames.load(), s_drops.load());
     xSemaphoreGive(s_task_exited_sem);
@@ -1466,56 +1515,99 @@ bool configure_format(int fd)
 
 bool request_buffers(int fd)
 {
-    struct v4l2_requestbuffers req = {};
-    req.count = kBufferCount;
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    req.memory = V4L2_MEMORY_MMAP;
-    if (ioctl(fd, VIDIOC_REQBUFS, &req) != 0) {
-        ESP_LOGE(TAG, "VIDIOC_REQBUFS failed: errno=%d", errno);
-        return false;
-    }
-    if (req.count < 2) {
-        ESP_LOGE(TAG, "insufficient buffers: %u", req.count);
-        return false;
-    }
+    // esp_cam_ctlr_dvp_cam allocates an extra backup_buffer of frame_bytes on VIDIOC_STREAMON.
+    // Requesting 2 V4L2 MMAP buffers yields 3 full physical DVP buffers (plenty for 15 fps SC101IOT
+    // where HW PPA takes ~4 ms / 66.7 ms) while keeping 1.84 MiB contiguous PSRAM free for the
+    // dedicated 1280x720 HD snapshot pool so photos never degrade to 960x544.
+    const uint32_t candidates[1] = {static_cast<uint32_t>(kBufferCount)};
+    const int num_candidates = 1;
 
-    for (uint32_t i = 0; i < req.count; i++) {
-        struct v4l2_buffer buf = {};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
-        if (ioctl(fd, VIDIOC_QUERYBUF, &buf) != 0) {
-            ESP_LOGE(TAG, "VIDIOC_QUERYBUF(%u) failed: errno=%d", i, errno);
-            return false;
-        }
-        void *start = mmap(nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset);
-        if (start == MAP_FAILED) {
-            ESP_LOGE(TAG, "mmap(%u) failed: errno=%d", i, errno);
-            return false;
-        }
-        s_buffers.push_back({start, buf.length});
-        ESP_LOGI(TAG, "buffer %u: len=%u", i, buf.length);
-    }
+    auto release_v4l2_buffers = [fd]() {
+        cleanup_buffers();
+        struct v4l2_requestbuffers rel = {};
+        rel.count = 0;
+        rel.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        rel.memory = V4L2_MEMORY_MMAP;
+        ioctl(fd, VIDIOC_REQBUFS, &rel);
+    };
 
-    for (uint32_t i = 0; i < s_buffers.size(); i++) {
-        arm_dvp_tail_sentinel(s_buffers[i]);
-        struct v4l2_buffer buf = {};
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i;
-        if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
-            ESP_LOGE(TAG, "VIDIOC_QBUF(%u) failed: errno=%d", i, errno);
-            return false;
-        }
-    }
+    for (int ci = 0; ci < num_candidates; ++ci) {
+        const uint32_t target_count = candidates[ci];
+        cleanup_buffers();
 
-    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) {
-        ESP_LOGE(TAG, "VIDIOC_STREAMON failed: errno=%d", errno);
-        return false;
+        struct v4l2_requestbuffers req = {};
+        req.count = target_count;
+        req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        req.memory = V4L2_MEMORY_MMAP;
+        if (ioctl(fd, VIDIOC_REQBUFS, &req) != 0) {
+            ESP_LOGW(TAG, "VIDIOC_REQBUFS(%u) failed: errno=%d (psram free=%u largest=%u)",
+                     static_cast<unsigned>(target_count), errno,
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+            continue;
+        }
+        if (req.count < 2) {
+            ESP_LOGE(TAG, "insufficient buffers: %u", req.count);
+            release_v4l2_buffers();
+            continue;
+        }
+
+        bool mapped_ok = true;
+        for (uint32_t i = 0; i < req.count; i++) {
+            struct v4l2_buffer buf = {};
+            buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buf.memory = V4L2_MEMORY_MMAP;
+            buf.index = i;
+            if (ioctl(fd, VIDIOC_QUERYBUF, &buf) != 0) {
+                ESP_LOGE(TAG, "VIDIOC_QUERYBUF(%u) failed: errno=%d", i, errno);
+                mapped_ok = false;
+                break;
+            }
+            void *start = mmap(nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset);
+            if (start == MAP_FAILED) {
+                ESP_LOGE(TAG, "mmap(%u) failed: errno=%d", i, errno);
+                mapped_ok = false;
+                break;
+            }
+            s_buffers.push_back({start, buf.length});
+            ESP_LOGI(TAG, "buffer %u/%u: len=%u", i, req.count, buf.length);
+        }
+        if (!mapped_ok) {
+            release_v4l2_buffers();
+            continue;
+        }
+
+        bool queued_ok = true;
+        for (uint32_t i = 0; i < s_buffers.size(); i++) {
+            arm_dvp_tail_sentinel(s_buffers[i]);
+            struct v4l2_buffer buf = {};
+            buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buf.memory = V4L2_MEMORY_MMAP;
+            buf.index = i;
+            if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
+                ESP_LOGE(TAG, "VIDIOC_QBUF(%u) failed: errno=%d", i, errno);
+                queued_ok = false;
+                break;
+            }
+        }
+        if (!queued_ok) {
+            release_v4l2_buffers();
+            continue;
+        }
+
+        int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) {
+            ESP_LOGW(TAG, "VIDIOC_STREAMON(count=%u) failed: errno=%d (psram free=%u largest=%u)",
+                     static_cast<unsigned>(req.count), errno,
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+            release_v4l2_buffers();
+            continue;
+        }
+        configure_dvp_hw_stability();
+        return true;
     }
-    configure_dvp_hw_stability();
-    return true;
+    return false;
 }
 
 int open_camera()
@@ -1583,9 +1675,28 @@ bool is_fullscreen_crop()
     return s_fullscreen_crop.load();
 }
 
+float set_zoom(float zoom)
+{
+    const float q = camera_zoom_math::quantize_zoom(zoom);
+    s_zoom_milli.store(static_cast<int>(std::lround(q * 1000.0f)), std::memory_order_relaxed);
+    return q;
+}
+
+float zoom()
+{
+    return static_cast<float>(s_zoom_milli.load(std::memory_order_relaxed)) / 1000.0f;
+}
+
 bool is_running()
 {
     return s_running.load(std::memory_order_acquire);
+}
+
+bool is_busy()
+{
+    return s_running.load(std::memory_order_acquire) ||
+           s_lifecycle_busy_count.load(std::memory_order_acquire) > 0 ||
+           s_leases.load(std::memory_order_acquire) != 0;
 }
 
 bool using_hw_ppa()
@@ -1719,31 +1830,21 @@ static bool start_locked()
         {
             esp_cam_sensor_format_t current{};
             if (ioctl(s_fd, VIDIOC_G_SENSOR_FMT, &current) == 0) {
-                const bool is_720p_uyvy = (current.width == 1280 && current.height == 720 &&
-                                           current.format == ESP_CAM_SENSOR_PIXFORMAT_YUV422_UYVY);
-                const bool need_15fps = is_720p_uyvy && (current.fps != 15);
-                if (need_15fps || startup_stalled) {
-                    const esp_cam_sensor_format_t *target = nullptr;
-                    if (is_720p_uyvy) {
-                        target = &kSc101iot15fpsFormat;
-                    } else {
-                        s_recovery_sensor_format = current;
-                        target = &s_recovery_sensor_format;
-                    }
+                if (startup_stalled) {
+                    s_recovery_sensor_format = current;
+                    const esp_cam_sensor_format_t *target = &s_recovery_sensor_format;
                     if (ioctl(s_fd, VIDIOC_S_SENSOR_FMT, const_cast<esp_cam_sensor_format_t *>(target)) != 0) {
                         ESP_LOGW(TAG, "SC101IOT sensor format load failed: errno=%d", errno);
-                        if (startup_stalled) {
-                            close(s_fd);
-                            s_fd = -1;
-                            continue;
-                        }
-                    } else {
-                        ESP_LOGI(TAG, "SC101IOT sensor mode applied: %ux%u at %u fps (37.5 MHz PCLK)",
-                                 static_cast<unsigned>(target->width), static_cast<unsigned>(target->height),
-                                 static_cast<unsigned>(target->fps));
+                        close(s_fd);
+                        s_fd = -1;
+                        continue;
                     }
+                    ESP_LOGI(TAG, "SC101IOT sensor mode reapplied: %ux%u at %u fps",
+                             static_cast<unsigned>(target->width), static_cast<unsigned>(target->height),
+                             static_cast<unsigned>(target->fps));
+                    vTaskDelay(pdMS_TO_TICKS(20));
                 } else if (attempt == 0) {
-                    ESP_LOGI(TAG, "Sensor mode %ux%u at %u fps", static_cast<unsigned>(current.width),
+                    ESP_LOGI(TAG, "Sensor mode %ux%u at %u fps (native)", static_cast<unsigned>(current.width),
                              static_cast<unsigned>(current.height), static_cast<unsigned>(current.fps));
                 }
             } else if (startup_stalled) {
@@ -1765,6 +1866,33 @@ static bool start_locked()
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
+        {
+            const int max_w = static_cast<int>(s_frame_width) & ~15;
+            const int max_h = static_cast<int>(s_frame_height) & ~15;
+            const size_t hd_bytes = ((static_cast<size_t>(std::max(max_w, 1280)) *
+                                      static_cast<size_t>(std::max(max_h, 720)) * sizeof(uint16_t)) +
+                                     kFrameAlign - 1) & ~(kFrameAlign - 1);
+            std::lock_guard lock(s_snap_state_mutex);
+            if (s_hd_snap_pool != nullptr && s_hd_snap_pool_bytes >= hd_bytes) {
+                s_hd_snap_pool_deferred_free = false;
+            } else if (s_hd_snap_pool == nullptr) {
+                const size_t free_now = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (free_now >= hd_bytes + (1536u * 1024u)) {
+                    auto *pool = static_cast<uint16_t *>(
+                        heap_caps_aligned_alloc(kFrameAlign, hd_bytes, MALLOC_CAP_SPIRAM));
+                    if (pool != nullptr) {
+                        s_hd_snap_pool = pool;
+                        s_hd_snap_pool_bytes = hd_bytes;
+                        s_hd_snap_pool_in_use = false;
+                        s_hd_snap_pool_deferred_free = false;
+                        ESP_LOGI(TAG, "HD snapshot pool reserved: %dx%d (%u B), psram free=%u largest=%u",
+                                 max_w, max_h, static_cast<unsigned>(hd_bytes),
+                                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+                    }
+                }
+            }
+        }
 
         s_frame_dirty = false;
         s_frames = 0;
@@ -1776,6 +1904,8 @@ static bool start_locked()
         s_last_preview_y_end = -1;
         s_clear_preview_bars = 4;
         s_ppa_logged_mode = false;
+        while (xSemaphoreTake(s_task_exited_sem, 0) == pdTRUE) {
+        }
         s_running.store(true, std::memory_order_release);
 
         /* Pin camera capture + HW PPA SRM DMA dispatch to Core 0 (prio 6) with stack in PSRAM
@@ -1835,10 +1965,29 @@ static void free_stopped_preview_frames()
     s_latest = s_staging = nullptr;
     s_frame_dirty = false;
     xSemaphoreGive(s_mutex);
+
+    uint16_t *pool_to_free = nullptr;
+    {
+        std::lock_guard lock(s_snap_state_mutex);
+        if (s_hd_snap_pool != nullptr) {
+            if (s_hd_snap_pool_in_use) {
+                s_hd_snap_pool_deferred_free = true;
+            } else {
+                pool_to_free = s_hd_snap_pool;
+                s_hd_snap_pool = nullptr;
+                s_hd_snap_pool_bytes = 0;
+                s_hd_snap_pool_deferred_free = false;
+            }
+        }
+    }
+    if (pool_to_free != nullptr) {
+        heap_caps_free(pool_to_free);
+    }
 }
 
 bool acquire(Lease lease)
 {
+    ScopedLifecycleBusy busy;
     camera_preview::end();
     std::lock_guard lock(s_lifecycle_mutex);
     const uint32_t bit = static_cast<uint32_t>(lease);
@@ -1857,6 +2006,7 @@ bool acquire(Lease lease)
 
 void release(Lease lease)
 {
+    ScopedLifecycleBusy busy;
     std::lock_guard lock(s_lifecycle_mutex);
     const uint32_t bit = static_cast<uint32_t>(lease);
     const uint32_t previous = s_leases.fetch_and(~bit, std::memory_order_acq_rel);
@@ -1888,6 +2038,7 @@ void stop()
 
 bool release_stopped_session()
 {
+    ScopedLifecycleBusy busy;
     std::lock_guard lock(s_lifecycle_mutex);
     if (s_leases.load(std::memory_order_acquire) != 0 ||
             s_running.load(std::memory_order_acquire) || !stop_capture()) return false;
@@ -1965,6 +2116,7 @@ bool start_record_frames(uint8_t *staging, int width, int height, bool fullscree
     std::lock_guard lock(s_record_mutex);
     if (s_record_consumer) return false;
     s_record_frame = {};
+    s_record_next_us = 0;
     s_record_staging = staging;
     s_record_width = width;
     s_record_height = height;
@@ -2035,6 +2187,87 @@ bool capture_hd_snapshot(uint16_t **out_rgb565, int *out_w, int *out_h, uint32_t
     return ok;
 }
 
+void suspend_hd_snapshot_pool()
+{
+    uint16_t *pool_to_free = nullptr;
+    {
+        std::lock_guard lock(s_snap_state_mutex);
+        if (s_hd_snap_pool != nullptr) {
+            if (s_hd_snap_pool_in_use) {
+                s_hd_snap_pool_deferred_free = true;
+            } else {
+                pool_to_free = s_hd_snap_pool;
+                s_hd_snap_pool = nullptr;
+                s_hd_snap_pool_bytes = 0;
+                s_hd_snap_pool_deferred_free = false;
+            }
+        }
+    }
+    if (pool_to_free != nullptr) {
+        heap_caps_free(pool_to_free);
+        ESP_LOGI(TAG, "HD snapshot pool suspended for HD recording (psram free=%u largest=%u)",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+    }
+}
+
+void resume_hd_snapshot_pool()
+{
+    if (!s_running.load(std::memory_order_acquire)) return;
+    const int max_w = static_cast<int>(s_frame_width) & ~15;
+    const int max_h = static_cast<int>(s_frame_height) & ~15;
+    const size_t hd_bytes = ((static_cast<size_t>(std::max(max_w, 1280)) *
+                              static_cast<size_t>(std::max(max_h, 720)) * sizeof(uint16_t)) +
+                             kFrameAlign - 1) & ~(kFrameAlign - 1);
+    std::lock_guard lock(s_snap_state_mutex);
+    if (s_hd_snap_pool != nullptr && s_hd_snap_pool_bytes >= hd_bytes) {
+        s_hd_snap_pool_deferred_free = false;
+        return;
+    }
+    if (s_hd_snap_pool == nullptr) {
+        const size_t free_now = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (free_now >= hd_bytes + (1536u * 1024u)) {
+            auto *pool = static_cast<uint16_t *>(
+                heap_caps_aligned_alloc(kFrameAlign, hd_bytes, MALLOC_CAP_SPIRAM));
+            if (pool != nullptr) {
+                s_hd_snap_pool = pool;
+                s_hd_snap_pool_bytes = hd_bytes;
+                s_hd_snap_pool_in_use = false;
+                s_hd_snap_pool_deferred_free = false;
+                ESP_LOGI(TAG, "HD snapshot pool resumed: %dx%d (%u B), psram free=%u largest=%u",
+                         max_w, max_h, static_cast<unsigned>(hd_bytes),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+            }
+        }
+    }
+}
+
+void release_hd_snapshot(uint16_t *buf)
+{
+    if (buf == nullptr) {
+        return;
+    }
+    bool free_now = true;
+    {
+        std::lock_guard lock(s_snap_state_mutex);
+        if (buf == s_hd_snap_pool) {
+            s_hd_snap_pool_in_use = false;
+            if (s_hd_snap_pool_deferred_free) {
+                s_hd_snap_pool = nullptr;
+                s_hd_snap_pool_bytes = 0;
+                s_hd_snap_pool_deferred_free = false;
+                free_now = true;
+            } else {
+                free_now = false;
+            }
+        }
+    }
+    if (free_now) {
+        heap_caps_free(buf);
+    }
+}
+
 bool capture_jpeg_frame(std::vector<uint8_t> &out_jpeg, int quality, bool hd)
 {
     out_jpeg.clear();
@@ -2054,7 +2287,7 @@ bool capture_jpeg_frame(std::vector<uint8_t> &out_jpeg, int quality, bool hd)
         uint8_t *jpg = nullptr;
         size_t jpg_sz = 0;
         const bool ok = hw_jpeg::encode_rgb565(rgb, w, h, quality, &jpg, &jpg_sz);
-        heap_caps_free(rgb);
+        release_hd_snapshot(rgb);
         if (!ok || jpg == nullptr || jpg_sz == 0) {
             if (jpg) heap_caps_free(jpg);
             return false;

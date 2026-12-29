@@ -193,6 +193,12 @@ public:
     bool read_voice_pcm(int16_t *samples, size_t count, int16_t *reference = nullptr);
     bool is_voice_capture_active() const;
     bool is_encoder_started() const;
+    bool has_recorder_handle() const;
+    bool force_close_recorder();
+    void set_speaker_dsp_enabled(bool enabled);
+    bool is_speaker_dsp_enabled() const;
+    void set_wakenet_sensitivity(int level);
+    void reset_afe_wakeup(bool flush_buffer = true);
 
     /**
      * @brief Returns the process-wide singleton audio device.

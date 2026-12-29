@@ -1,3 +1,4 @@
+#include "modules/audio/media_focus.hpp"
 #include "modules/cloud/intercom.hpp"
 
 #include <algorithm>
@@ -33,8 +34,10 @@
 #include "modules/audio/voice_frontend.hpp"
 #include "modules/cloud/cloud_client.hpp"
 #include "modules/config/watch_config.hpp"
+#include "modules/hardware/status_led.hpp"
 #include "modules/display/display.hpp"
 #include "modules/display/ui/ui_theme.hpp"
+#include "modules/display/ui/media_decoder.hpp"
 #include "modules/display/screens/common.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
 #include "modules/general_services.hpp"
@@ -139,6 +142,13 @@ lv_obj_t *mic_slash = nullptr;
 lv_obj_t *camera_btn = nullptr;
 lv_obj_t *camera_slash = nullptr;
 lv_obj_t *hangup_btn = nullptr;
+lv_obj_t *volume_btn = nullptr;
+lv_obj_t *volume_slider = nullptr;
+lv_obj_t *volume_value = nullptr;
+int64_t volume_until = 0;
+int64_t volume_sent = 0;
+int volume_shown = -1;
+bool four_controls = false;
 lv_obj_t *reject_btn = nullptr;
 lv_obj_t *answer_hint = nullptr;
 lv_obj_t *reject_hint = nullptr;
@@ -190,6 +200,9 @@ struct Call {
     uint8_t received_opcode = 0;
     alignas(int16_t) std::array<uint8_t, sizeof(Frame)> received{};
     std::atomic<int64_t> last_pong{0};
+    std::atomic<int64_t> downlink_us{0};
+    std::atomic<int64_t> audio_priority_until{0};
+    watch_audio::CallReference *reference = nullptr;
 };
 
 void update_video()
@@ -237,6 +250,28 @@ const char *end_feedback()
     return "通话已结束";
 }
 
+void volume_text(int percent)
+{
+    if (volume_shown == percent) return;
+    const bool icon_changed = volume_shown < 0 || (volume_shown == 0) != (percent == 0);
+    volume_shown = percent;
+    if (icon_changed) lv_label_set_text(lv_obj_get_child(volume_btn, 0), percent ? WI_SOUND : WI_MUTE);
+    lv_label_set_text_fmt(volume_value, "%d%%", percent);
+}
+
+void call_volume_event(lv_event_t *event)
+{
+    if (phase.load() != Phase::Active) return;
+    const auto code = lv_event_get_code(event);
+    const auto now = esp_timer_get_time();
+    const int value = lv_slider_get_value(volume_slider);
+    volume_until = now + 2700000;
+    volume_text(value);
+    if (code == LV_EVENT_VALUE_CHANGED && now - volume_sent < 80000) return;
+    volume_sent = now;
+    GeneralServices::get_instance().set_user_volume(value);
+}
+
 void render_overlay(lv_timer_t *timer)
 {
     const auto state = phase.load();
@@ -244,7 +279,7 @@ void render_overlay(lv_timer_t *timer)
         const auto now = esp_timer_get_time();
         if (!end_feedback_until) {
             for (auto *item : {accept_btn, reject_btn, answer_hint, reject_hint, mic_btn, camera_btn,
-                               hangup_btn, status_label, caller_label, alarm_button, video_image, video_placeholder}) {
+                               hangup_btn, volume_btn, volume_slider, status_label, caller_label, alarm_button, video_image, video_placeholder}) {
                 if (item) lv_obj_add_flag(item, LV_OBJ_FLAG_HIDDEN);
             }
             lv_obj_remove_flag(call_icon, LV_OBJ_FLAG_HIDDEN);
@@ -280,6 +315,13 @@ void render_overlay(lv_timer_t *timer)
         : mic_state.load() == MicState::Unavailable && mic_selected.load() ? "麦克风暂不可用"
         : !duplex.load() && who == Speaker::Browser ? "对方正在讲话" : "";
     if (std::strcmp(lv_label_get_text(status_label), status) != 0) lv_label_set_text(status_label, status);
+    const bool four = video && camera_toggle_supported.load();
+    if (active && four_controls != four) {
+        four_controls = four;
+        lv_obj_set_x(volume_btn, four ? -89 : -68);
+        lv_obj_set_x(hangup_btn, four ? 30 : 0);
+        lv_obj_set_x(mic_btn, four ? 89 : 68);
+    }
     if (active && !connected_since) {
         connected_since = esp_timer_get_time();
         lv_obj_set_style_text_font(caller_label, video ? &font_ui_14 : &font_ui_20, 0);
@@ -288,6 +330,7 @@ void render_overlay(lv_timer_t *timer)
         watch_ui::slide_in_y(caller_label, 8, 120);
         watch_ui::slide_in_y(hangup_btn, 8, 120);
         watch_ui::slide_in_y(mic_btn, 8, 120);
+        watch_ui::slide_in_y(volume_btn, 8, 120);
         if (camera_btn) watch_ui::slide_in_y(camera_btn, 8, 120);
     }
     if (active && connected_since) {
@@ -296,8 +339,19 @@ void render_overlay(lv_timer_t *timer)
         snprintf(elapsed, sizeof(elapsed), "%02d:%02d", seconds / 60, seconds % 60);
         if (std::strcmp(lv_label_get_text(caller_label), elapsed)) lv_label_set_text(caller_label, elapsed);
     }
+    const bool dragging = lv_slider_is_dragged(volume_slider);
+    const bool adjust = active && !alarm && (dragging || esp_timer_get_time() < volume_until);
+    if (active && !dragging) {
+        const int value = GeneralServices::get_instance().user_volume(60);
+        if (value != volume_shown) {
+            lv_slider_set_value(volume_slider, value, LV_ANIM_OFF);
+            volume_text(value);
+        }
+    }
+    lv_obj_set_flag(volume_slider, LV_OBJ_FLAG_HIDDEN, !adjust);
+    lv_obj_set_flag(volume_btn, LV_OBJ_FLAG_HIDDEN, !active || alarm);
     lv_obj_set_flag(alarm_button, LV_OBJ_FLAG_HIDDEN, !alarm);
-    lv_obj_set_flag(caller_label, LV_OBJ_FLAG_HIDDEN, !ringing && (!active || (video && (*status || alarm))));
+    lv_obj_set_flag(caller_label, LV_OBJ_FLAG_HIDDEN, !ringing && (!active || (video && (*status || alarm || adjust))));
     lv_obj_set_flag(accept_btn, LV_OBJ_FLAG_HIDDEN, !ringing);
     lv_obj_set_flag(reject_btn, LV_OBJ_FLAG_HIDDEN, !ringing);
     lv_obj_set_flag(answer_hint, LV_OBJ_FLAG_HIDDEN, !ringing);
@@ -305,7 +359,7 @@ void render_overlay(lv_timer_t *timer)
     lv_obj_set_flag(hangup_btn, LV_OBJ_FLAG_HIDDEN, ringing);
     lv_obj_set_flag(call_icon, LV_OBJ_FLAG_HIDDEN, active && video);
     lv_obj_set_flag(call_title, LV_OBJ_FLAG_HIDDEN, !ringing);
-    lv_obj_set_flag(status_label, LV_OBJ_FLAG_HIDDEN, !*status || (video && alarm));
+    lv_obj_set_flag(status_label, LV_OBJ_FLAG_HIDDEN, !*status || (video && (alarm || adjust)));
     lv_obj_set_flag(mic_btn, LV_OBJ_FLAG_HIDDEN, !active);
     lv_obj_set_flag(mic_slash, LV_OBJ_FLAG_HIDDEN, mic_selected.load() && mic_state.load() == MicState::Ready);
     if (camera_btn) {
@@ -343,6 +397,30 @@ lv_obj_t *add_call_slash(lv_obj_t *button)
     lv_obj_center(slash);
     lv_obj_remove_flag(slash, LV_OBJ_FLAG_CLICKABLE);
     return slash;
+}
+
+// Horizontal receiver silhouette. Fixed coordinates avoid a rotated font layer.
+void add_receiver(lv_obj_t *disc)
+{
+    static constexpr lv_point_precise_t arc[] = {{2,9},{3,6},{7,3},{12,2},{18,2},{23,3},{27,6},{28,9}};
+    auto *line = lv_line_create(disc);
+    lv_line_set_points(line, arc, 8);
+    lv_obj_set_style_line_width(line, 5, 0);
+    lv_obj_set_style_line_color(line, lv_color_white(), 0);
+    lv_obj_set_style_line_rounded(line, true, 0);
+    lv_obj_align(line, LV_ALIGN_CENTER, -1, -1);
+    lv_obj_remove_flag(line, LV_OBJ_FLAG_CLICKABLE);
+    for (int x : {-11, 11}) {
+        auto *ear = lv_obj_create(disc);
+        lv_obj_remove_style_all(ear);
+        lv_obj_set_size(ear, 9, 9);
+        lv_obj_align(ear, LV_ALIGN_CENTER, x, 4);
+        lv_obj_set_style_radius(ear, 3, 0);
+        lv_obj_set_style_bg_color(ear, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(ear, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(ear, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(ear, LV_OBJ_FLAG_SCROLLABLE);
+    }
 }
 
 bool show_overlay(const std::string &token, Mode presentation, const std::shared_ptr<VideoSurface> &surface)
@@ -392,7 +470,7 @@ bool show_overlay(const std::string &token, Mode presentation, const std::shared
         call_title = label(video ? "视频来电" : "语音来电", &font_ui_28, 137);
         caller_label = label("设备主人", &font_ui_20, 185);
         status_label = label("", &font_ui_14, video ? 43 : 224);
-        reject_btn = call_disc(overlay, 128, 264, 56, theme.danger, WI_CLOSE, &font_icons_28, [](lv_event_t *) {
+        reject_btn = call_disc(overlay, 128, 264, 56, 0xE73646, "", &font_icons_28, [](lv_event_t *) {
             if (phase.load() == Phase::Ringing) end_call(CallEnd::Rejected);
         });
         accept_btn = call_disc(overlay, 232, 264, 56, theme.success, WI_CHECK, &font_icons_28, [](lv_event_t *) {
@@ -403,11 +481,38 @@ bool show_overlay(const std::string &token, Mode presentation, const std::shared
         reject_hint = label("拒绝", &font_ui_14, 300);
         lv_obj_align(answer_hint, LV_ALIGN_TOP_MID, 52, 300);
         lv_obj_align(reject_hint, LV_ALIGN_TOP_MID, -52, 300);
-        hangup_btn = call_disc(overlay, 180, 296, 54, theme.danger, WI_CLOSE, &font_icons_28, [](lv_event_t *) {
+        add_receiver(reject_btn);
+        // The 248 x 186 picture ends at y=260. Keep every control below it.
+        const bool four = four_controls = video && camera_toggle_supported.load();
+        hangup_btn = call_disc(overlay, four ? 210 : 180, 300, 54, 0xE73646, "", &font_icons_28, [](lv_event_t *) {
             const auto state = phase.load();
             if (state == Phase::Connecting || state == Phase::Active) end_call(CallEnd::Local);
         });
-        mic_btn = call_disc(overlay, 252, 296, 46, theme.surface_hi, "", &font_icons_28, [](lv_event_t *) {
+        add_receiver(hangup_btn);
+        volume_shown = -1;
+        volume_until = volume_sent = 0;
+        volume_btn = call_disc(overlay, four ? 91 : 112, 289, 44, theme.surface_hi, WI_SOUND, &font_icons, [](lv_event_t *) {
+            if (phase.load() != Phase::Active) return;
+            const auto now = esp_timer_get_time();
+            volume_until = volume_until > now ? 0 : now + 3200000;
+        });
+        volume_slider = lv_slider_create(overlay);
+        lv_obj_set_size(volume_slider, 168, 34);
+        lv_obj_align(volume_slider, LV_ALIGN_TOP_MID, 0, 35);
+        lv_slider_set_range(volume_slider, 0, 100);
+        lv_obj_set_ext_click_area(volume_slider, 4);
+        watch_ui::style_capsule_slider(volume_slider, 0x1966AF);
+        lv_obj_set_style_bg_color(volume_slider, lv_color_hex(0x203348), LV_PART_MAIN);
+        volume_value = lv_label_create(volume_slider);
+        lv_obj_set_style_text_font(volume_value, &font_ui_14, 0);
+        lv_obj_set_style_text_color(volume_value, lv_color_white(), 0);
+        lv_obj_center(volume_value);
+        lv_obj_remove_flag(volume_value, LV_OBJ_FLAG_CLICKABLE);
+        for (auto event : {LV_EVENT_VALUE_CHANGED, LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST})
+            lv_obj_add_event_cb(volume_slider, call_volume_event, event, nullptr);
+        lv_obj_add_flag(volume_btn, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(volume_slider, LV_OBJ_FLAG_HIDDEN);
+        mic_btn = call_disc(overlay, four ? 269 : 248, 289, 44, theme.surface_hi, "", &font_icons_28, [](lv_event_t *) {
             if (phase.load() != Phase::Active) return;
             const bool next = !mic_selected.load();
             mic_selected.store(next);
@@ -431,7 +536,7 @@ bool show_overlay(const std::string &token, Mode presentation, const std::shared
         lv_obj_align(base, LV_ALIGN_CENTER, 0, 6);
         lv_obj_remove_flag(base, LV_OBJ_FLAG_CLICKABLE);
         mic_slash = add_call_slash(mic_btn);
-        camera_btn = video ? call_disc(overlay, 108, 296, 46, theme.surface_hi, WI_VIDEO, &font_icons, [](lv_event_t *) {
+        camera_btn = video ? call_disc(overlay, 148, 300, 44, theme.surface_hi, WI_VIDEO, &font_icons, [](lv_event_t *) {
             if (phase.load() != Phase::Active || !camera_toggle_supported.load()) return;
             camera_enabled.store(!camera_enabled.load());
         }) : nullptr;
@@ -496,6 +601,8 @@ void websocket_event(void *arg, esp_event_base_t, int32_t event, void *opaque)
     if (call.received_bytes != data.payload_len) return;
     if (video_packet) {
         if (!connected() || std::memcmp(packet, "VCV1", 4) != 0) return;
+        // Under congestion sacrifice only incoming camera decode, never PCM.
+        if (esp_timer_get_time() < call.audio_priority_until.load()) return;
         auto &surface = *call.video;
         std::unique_lock lock(surface.packet_mutex, std::try_to_lock);
         if (lock) {
@@ -509,6 +616,7 @@ void websocket_event(void *arg, esp_event_base_t, int32_t event, void *opaque)
         ++call.received_audio;
         Frame discarded;
         if (xQueueSend(call.incoming, call.received.data(), 0) != pdTRUE) {
+            call.audio_priority_until.store(esp_timer_get_time() + 180000);
             xQueueReceive(call.incoming, &discarded, 0);
             xQueueSend(call.incoming, call.received.data(), 0);
         }
@@ -577,8 +685,6 @@ void video_worker(void *arg)
     vTaskSuspend(nullptr);
 }
 
-std::atomic<int64_t> last_downlink_voice_us{0};
-
 void playback_worker(void *arg)
 {
     auto &call = *static_cast<Call *>(arg);
@@ -590,7 +696,7 @@ void playback_worker(void *arg)
     if (!out || !player) phase.store(Phase::Ending);
     while (out && player && !call.worker_stop.load()) {
         if (xQueueReceive(call.incoming, &frame, pdMS_TO_TICKS(25)) != pdTRUE) {
-            if (last != 0) {
+            if (last != 0 && !watch_audio::playback_focus.alert()) {
                 // Smoothly ramp down to zero on underrun so the speaker never pops
                 size_t z = 0;
                 for (int n = 1; n <= 96; ++n) {
@@ -605,7 +711,7 @@ void playback_worker(void *arg)
         }
         if (!connected() || !(duplex.load() ? browser_mic.load() : speaker.load() == Speaker::Browser)) continue;
         const auto &service = GeneralServices::get_instance();
-        if (service.is_muted() || service.user_volume(60) == 0 || watch_alarm::AlarmManager::get_instance().is_ringing()) {
+        if (service.is_muted() || service.user_volume(60) == 0 || watch_audio::playback_focus.alert() || watch_alarm::AlarmManager::get_instance().is_ringing()) {
             ++muted;
             last = 0;
             continue;
@@ -625,13 +731,13 @@ void playback_worker(void *arg)
         }
         // A music pause can silence the shared output after the floor state changes.
         player->set_playback_silenced(false);
-        if (peak > 220) {
-            last_downlink_voice_us.store(esp_timer_get_time(), std::memory_order_relaxed);
-        }
         if (!player->write_data(reinterpret_cast<const uint8_t *>(out), i * sizeof(int32_t))) {
             phase.store(Phase::Ending);
             break;
         }
+        const auto accepted = esp_timer_get_time();
+        if (call.reference && duplex.load()) call.reference->accepted(frame, accepted);
+        if (peak > 220) call.downlink_us.store(accepted);
         if (++written == 1 || written % 250 == 0) {
             ESP_LOGI(kTag, "Downlink received=%u written=%u muted=%u peak=%d", call.received_audio.load(), written, muted, peak);
         }
@@ -658,12 +764,12 @@ struct VoiceCapture {
 
     ~VoiceCapture() { close(); }
 
-    bool read(Frame &frame, bool speaker_active) {
+    bool read(Frame &frame, Call &call) {
+        const auto last = call.downlink_us.load();
+        const bool speaker_active = last && esp_timer_get_time() - last < 260000;
         watch_audio::VoiceFrontEnd::Options opt{};
-        // ES8389 lane 3 tracks mic gain/noise when DAC is idle, so avoid feeding it to AEC
-        // where it would cancel near-end speech. Use HPF + WebRTC NS Pro + AGC + far-end
-        // speaker echo ducking when remote downlink voice is actively playing.
-        opt.enable_aec = false;
+        opt.reference = call.reference;
+        opt.enable_aec = duplex.load() && call.reference;
         opt.enable_ns = true;
         opt.enable_agc = true;
         opt.ns_mode = 1;
@@ -713,27 +819,11 @@ const char *run_media(Call &call, bool &agent_restore_pending)
     auto &music = media::MusicSession::get_instance();
     auto player = hal::acquire_first_interface<hal::audio::CodecPlayerIface>();
     if (!player) return "watch_audio_unavailable";
-    auto initial_music = music.snapshot(true);
-    const bool was_playing = initial_music.state == media::PlayStatus::Playing ||
-                             initial_music.state == media::PlayStatus::Buffering;
     const bool monitor = call.mode == Mode::Monitor;
     const auto session_current = [&call]() {
         return !call.monitor_epoch || watch_cloud::CloudClient::get_instance().viewing_epoch() == call.monitor_epoch;
     };
-    const auto pause = was_playing && !monitor ? music.control("pause") : media::PlayCommandResult{};
-    bool paused = pause.ok;
-    auto restore_monitor_music = [&]() {
-        if (!paused) return;
-        const auto current = music.snapshot(true);
-        const auto &before = initial_music.play_url.empty() ? initial_music.url : initial_music.play_url;
-        const auto &after = current.play_url.empty() ? current.url : current.play_url;
-        const bool same = initial_music.source == media::MusicSource::Bluetooth ?
-            current.source == initial_music.source && current.bt_connected && initial_music.bt_peer == current.bt_peer && initial_music.title == current.title :
-            !before.empty() && before == after;
-        if (same && current.state == media::PlayStatus::Paused && !watch_alarm::AlarmManager::get_instance().is_ringing()) music.control("resume");
-        paused = false;
-    };
-    bool audio_ready = monitor || !was_playing || paused;
+    bool audio_ready = watch_audio::sync_focus();
     std::unique_lock voice_session(watch_audio::voice_session_mutex, std::defer_lock);
     VoiceCapture capture;
     auto prepare_capture = [&]() {
@@ -771,11 +861,14 @@ const char *run_media(Call &call, bool &agent_restore_pending)
                              player->open({32, 2, 48000});
     call.player = player.operator->();
     const char *failure = player_open ? "watch_media_connect" : "watch_audio_unavailable";
-    bool speaking_before = false;
     if (phase.load() != Phase::Ending && player_open && !watch_alarm::AlarmManager::get_instance().is_ringing()) {
         TaskHandle_t playback_task = nullptr;
         TaskHandle_t video_task = nullptr;
         // Keep FreeRTOS Queue_t + spinlock in internal SRAM (~150 B temporary during call).
+        using Reference = watch_audio::CallReference;
+        if (void *memory = heap_caps_malloc(sizeof(Reference), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) {
+            call.reference = new (memory) Reference{};
+        }
         call.incoming = xQueueCreate(3, sizeof(Frame));
         const bool playback_started = call.incoming && xTaskCreatePinnedToCoreWithCaps(
             playback_worker, "call_out", 5120, &call, 7, &playback_task, 0, MALLOC_CAP_SPIRAM) == pdPASS;
@@ -847,20 +940,12 @@ const char *run_media(Call &call, bool &agent_restore_pending)
                             continue;
                         }
                         const bool speaking = live && (duplex.load() ? browser_mic.load() : speaker.load() == Speaker::Browser);
-                        if (monitor && speaking != speaking_before) {
-                            if (speaking) {
-                                initial_music = music.snapshot(true);
-                                if (initial_music.state == media::PlayStatus::Playing || initial_music.state == media::PlayStatus::Buffering)
-                                    paused = music.control("pause").ok;
-                            } else {
-                                restore_monitor_music();
-                            }
-                            speaking_before = speaking;
-                        }
                         const bool selected = live && mic_selected.load();
                         const bool agent_busy = monitor && !recorder_ready && ai_agents_conversation_active();
                         auto next_mic = selected ? (agent_busy ? MicState::Busy : MicState::Opening) : MicState::Off;
                         bool captured = false;
+                        const auto capture_epoch = mic_change.load();
+                        if (!selected || capture_epoch != last_mic_change) capture.fe.discard_pending();
                         if (!selected) {
                             read_failures = 0;
                             next_capture_retry = 0;
@@ -875,9 +960,7 @@ const char *run_media(Call &call, bool &agent_restore_pending)
                             if (monitor && !recorder_ready) recorder_ready = prepare_capture();
                             if (recorder_ready && (duplex.load() || last_mic != MicState::Ready ||
                                                    speaker.load() != Speaker::Browser)) {
-                                const bool remote_speaking =
-                                    speaking && (now - last_downlink_voice_us.load(std::memory_order_relaxed) < 260000);
-                                captured = capture.read(frame, remote_speaking);
+                                captured = capture.read(frame, call);
                             } else if (recorder_ready) {
                                 // The half-duplex peer owns the floor; keep our previously verified state.
                                 next_mic = MicState::Ready;
@@ -897,6 +980,10 @@ const char *run_media(Call &call, bool &agent_restore_pending)
                         }
                         if (!mic_selected.load()) next_mic = MicState::Off;
                         const auto selection_change = mic_change.load();
+                        if (selection_change != capture_epoch) {
+                            capture.fe.discard_pending();
+                            continue;
+                        }
                         if (next_mic != last_mic || selection_change != last_mic_change) {
                             const char *message = next_mic == MicState::Ready ? R"({"type":"mic","enabled":true})"
                                 : next_mic == MicState::Busy ? R"({"type":"mic","enabled":false,"state":"busy"})"
@@ -910,8 +997,11 @@ const char *run_media(Call &call, bool &agent_restore_pending)
                         }
                         if (captured && next_mic == MicState::Ready && mic_selected.load() && mic_permitted.load() &&
                             (duplex.load() || speaker.load() == Speaker::Watch) && connected() && session_current()) {
+                            const auto tx_start = esp_timer_get_time();
                             if (esp_websocket_client_send_bin(socket, reinterpret_cast<const char *>(frame.data()),
                                 sizeof(frame), pdMS_TO_TICKS(80)) != sizeof(frame)) break;
+                            if (esp_timer_get_time() - tx_start > 30000)
+                                call.audio_priority_until.store(esp_timer_get_time() + 180000);
                             if (++sent_frames == 1 || sent_frames % 250 == 0) ESP_LOGI(kTag, "Uplink frames=%u", sent_frames);
                         } else vTaskDelay(pdMS_TO_TICKS(10));
                     }
@@ -935,6 +1025,11 @@ const char *run_media(Call &call, bool &agent_restore_pending)
         };
         if (playback_started) reap(playback_task, call.playback_done);
         if (video_started) reap(video_task, call.video_done);
+        if (call.reference) {
+            call.reference->~Reference();
+            heap_caps_free(call.reference);
+            call.reference = nullptr;
+        }
         if (call.incoming) vQueueDelete(call.incoming);
     }
 
@@ -942,23 +1037,13 @@ const char *run_media(Call &call, bool &agent_restore_pending)
     if (call.video) watch_cloud::CloudClient::get_instance().stop_call_camera();
     const auto after = music.snapshot(true);
     if (player_open) {
-        player->set_playback_silenced(after.state == media::PlayStatus::Paused);
+        if (!watch_audio::playback_focus.alert()) player->set_playback_silenced(after.state == media::PlayStatus::Paused);
         player->close();
     }
     capture.close();
     if (voice_session.owns_lock()) {
         restore_agent(agent_restore_pending);
         voice_session.unlock();
-    }
-    if (monitor) restore_monitor_music();
-    const std::string intended_url = initial_music.play_url.empty() ? initial_music.url : initial_music.play_url;
-    const std::string current_url = after.play_url.empty() ? after.url : after.play_url;
-    if ((call.mode == Mode::Monitor || !call.was_connected.load()) && paused && after.state == media::PlayStatus::Paused &&
-            !watch_alarm::AlarmManager::get_instance().is_ringing() &&
-            ((initial_music.source == media::MusicSource::Bluetooth && after.source == initial_music.source &&
-              after.bt_connected && initial_music.bt_peer == after.bt_peer && initial_music.title == after.title) ||
-             (initial_music.source != media::MusicSource::Bluetooth && !intended_url.empty() && current_url == intended_url))) {
-        music.control("resume");
     }
     return failure;
 }
@@ -1013,13 +1098,19 @@ void call_task(void *)
                 call->decline(call->token, call_end.load() == CallEnd::Timeout ? "unanswered" : "watch_declined");
             }
         }
-        std::lock_guard lock(token_mutex);
-        current_token.clear();
-        speaker.store(Speaker::None);
-        mic_selected.store(false);
-        mic_permitted.store(false);
-        mic_state.store(MicState::Off);
-        phase.store(Phase::Idle);
+        {
+            std::lock_guard lock(token_mutex);
+            current_token.clear();
+            speaker.store(Speaker::None);
+            mic_selected.store(false);
+            mic_permitted.store(false);
+            mic_state.store(MicState::Off);
+            phase.store(Phase::Idle);
+            watch_audio::set_owner(watch_audio::AudioOwner::Call, false);
+            status_led::set(status_led::Source::Intercom, false);
+        }
+        // Includes declined, unanswered and failed calls. Never wait on an agent under token_mutex.
+        media_decoder::restore_video_agent_if_idle();
         ESP_LOGI(kTag, "Intercom released");
     }
 }
@@ -1064,16 +1155,21 @@ void invite(const std::string &token, bool video, uint32_t monitor_epoch, const 
     mode.store(presentation);
     mic_selected.store(monitor);
     phase.store(monitor ? Phase::Connecting : Phase::Ringing);
-    /* Pin intercom capture worker to Core 1 with 16 KB PSRAM stack for high-perf PIE SIMD AEC + NS + AGC. */
+    status_led::set(status_led::Source::Intercom, true);
+    /* Pin intercom capture worker to Core 1 with 16 KB PSRAM stack for PIE SIMD AEC + NS + AGC. */
     if ((!call_worker && xTaskCreatePinnedToCoreWithCaps(call_task, "intercom", 16384, nullptr, 6,
             &call_worker, 1, MALLOC_CAP_SPIRAM) != pdPASS) ||
             (presentation != Mode::Monitor && !show_overlay(token, presentation, call->video))) {
         current_token.clear();
         phase.store(Phase::Idle);
+        status_led::set(status_led::Source::Intercom, false);
         decline(token, "watch_media_memory");
         delete call;
         return;
     }
+    // Hold through ringing, setup, active audio and complete codec teardown.
+    // The camera stream has its own lease and can outlive monitor talkback.
+    watch_audio::set_owner(watch_audio::AudioOwner::Call, true);
     pending_call = call;
     xTaskNotifyGive(call_worker);
 }

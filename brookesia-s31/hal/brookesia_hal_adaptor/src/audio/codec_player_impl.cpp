@@ -8,6 +8,7 @@
 #   define BROOKESIA_LOG_DISABLE_DEBUG_TRACE 1
 #endif
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -33,7 +34,73 @@ esp_codec_dev_handle_t get_codec_handle(void *handles)
     return reinterpret_cast<dev_audio_codec_handles_t *>(handles)->codec_dev;
 }
 
+std::atomic<bool> s_speaker_dsp_enabled{true};
+
 } // namespace
+
+void AudioCodecPlayerImpl::set_speaker_dsp_enabled(bool enabled)
+{
+    s_speaker_dsp_enabled.store(enabled, std::memory_order_release);
+}
+
+bool AudioCodecPlayerImpl::is_speaker_dsp_enabled()
+{
+    return s_speaker_dsp_enabled.load(std::memory_order_acquire);
+}
+
+void AudioCodecPlayerImpl::configure_speaker_hpf(uint32_t sample_rate)
+{
+    reset_speaker_hpf();
+    if (sample_rate < 8000) {
+        hpf_b0_ = 1.0f;
+        hpf_b1_ = hpf_b2_ = hpf_a1_ = hpf_a2_ = 0.0f;
+        return;
+    }
+    // 2nd-order Butterworth 180 Hz high-pass filter (Q = 1/sqrt(2)):
+    // Flat 0 dB passband across 300 Hz..20 kHz while stripping unradiated <180 Hz
+    // sub-bass excursion spikes that cause 20 mm micro-speaker bottoming-out & shell buzz.
+    constexpr float kFc = 180.0f;
+    constexpr float kTwoPi = 6.28318530718f;
+    constexpr float kInvSqrt2 = 0.70710678118f;
+    const float w0 = kTwoPi * kFc / static_cast<float>(sample_rate);
+    const float cs = std::cos(w0);
+    const float sn = std::sin(w0);
+    const float alpha = sn * kInvSqrt2;
+    const float a0 = 1.0f + alpha;
+    const float b0 = (1.0f + cs) * 0.5f / a0;
+    hpf_b0_ = b0;
+    hpf_b1_ = -(1.0f + cs) / a0;
+    hpf_b2_ = b0;
+    hpf_a1_ = (-2.0f * cs) / a0;
+    hpf_a2_ = (1.0f - alpha) / a0;
+}
+
+void AudioCodecPlayerImpl::reset_speaker_hpf()
+{
+    hpf_z1_ = 0.0f;
+    hpf_z2_ = 0.0f;
+}
+
+float AudioCodecPlayerImpl::process_speaker_dsp(float x)
+{
+    // Direct Form II Transposed 2nd-order Butterworth HPF
+    const float y = hpf_b0_ * x + hpf_z1_;
+    hpf_z1_ = hpf_b1_ * x - hpf_a1_ * y + hpf_z2_;
+    hpf_z2_ = hpf_b2_ * x - hpf_a2_ * y;
+
+    // C1-smooth transparent soft-knee peak limiter:
+    // 100% linear unity pass-through below +/-0.72 (-2.85 dBFS);
+    // smoothly rounds peaks toward +/-0.90 (-0.92 dBFS) ceiling to prevent PA/cone clipping.
+    constexpr float kKnee = 0.72f;
+    constexpr float kMargin = 0.18f; // ceiling = 0.72 + 0.18 = 0.90
+    const float ax = std::fabs(y);
+    if (ax <= kKnee) {
+        return y;
+    }
+    const float excess = ax - kKnee;
+    const float lim = kKnee + (kMargin * excess) / (kMargin + excess);
+    return y < 0.0f ? -lim : lim;
+}
 
 AudioCodecPlayerImpl::AudioCodecPlayerImpl()
     : audio::CodecPlayerIface()
@@ -94,10 +161,13 @@ bool AudioCodecPlayerImpl::open(const audio::CodecPlayerIface::Config &config)
 
     open_config_ = config;
     open_count_ = 1;
+    configure_speaker_hpf(config.sample_rate);
+    speaker_dsp_last_on_ = is_speaker_dsp_enabled();
     BROOKESIA_LOGI(
-        "Audio DAC opened: %1% Hz, %2%-bit, %3% ch (mono_fold=%4%)",
+        "Audio DAC opened: %1% Hz, %2%-bit, %3% ch (mono_fold=%4%, spk_dsp=%5%)",
         config.sample_rate, config.bits, config.channels,
-        BROOKESIA_HAL_ADAPTOR_AUDIO_MONO_FOLD_STEREO ? "on" : "off"
+        BROOKESIA_HAL_ADAPTOR_AUDIO_MONO_FOLD_STEREO ? "on" : "off",
+        speaker_dsp_last_on_ ? "on" : "off"
     );
     if (!set_volume_internal(volume_, true)) {
         esp_codec_dev_close(get_codec_handle(codec_handles_));
@@ -121,6 +191,7 @@ void AudioCodecPlayerImpl::close()
     }
 
     if (--open_count_ == 0) {
+        reset_speaker_hpf();
         if (is_pa_control_valid_internal()) {
             (void)set_pa_on_off_internal(false, false);
         }
@@ -175,6 +246,11 @@ bool AudioCodecPlayerImpl::write_data(const uint8_t *data, size_t size)
 
     uint8_t *tx_ptr = const_cast<uint8_t *>(data);
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_MONO_FOLD_STEREO
+    const bool dsp_on = is_speaker_dsp_enabled();
+    if (dsp_on != speaker_dsp_last_on_) {
+        reset_speaker_hpf();
+        speaker_dsp_last_on_ = dsp_on;
+    }
     if (size > 0 && open_config_.channels == 2) {
         if (open_config_.bits == 32 && (size % 8 == 0)) {
             if (mono_fold_buf_.size() < size) {
@@ -183,14 +259,28 @@ bool AudioCodecPlayerImpl::write_data(const uint8_t *data, size_t size)
             const auto *in32 = reinterpret_cast<const int32_t *>(data);
             auto *out32 = reinterpret_cast<int32_t *>(mono_fold_buf_.data());
             const size_t frames = size / 8;
-            for (size_t i = 0; i < frames; ++i) {
-                const int32_t l = in32[2 * i];
-                const int32_t r = in32[2 * i + 1];
-                /* Overflow-free exact rounded (L + R) / 2 written identically to DACL & DACR
-                   so single Left-DAC speaker gets both channels and ES8389 DACR AEC ref matches. */
-                const int32_t m = (l >> 1) + (r >> 1) + (l & r & 1);
-                out32[2 * i] = m;
-                out32[2 * i + 1] = m;
+            if (dsp_on) {
+                constexpr float kInv2P31 = 1.0f / 2147483648.0f;
+                constexpr float kScale32 = 2147483520.0f;
+                for (size_t i = 0; i < frames; ++i) {
+                    const int32_t l = in32[2 * i];
+                    const int32_t r = in32[2 * i + 1];
+                    const int32_t m = (l >> 1) + (r >> 1) + (l & r & 1);
+                    const float y = process_speaker_dsp(static_cast<float>(m) * kInv2P31);
+                    const int32_t s = static_cast<int32_t>(std::clamp(y, -1.0f, 1.0f) * kScale32);
+                    out32[2 * i] = s;
+                    out32[2 * i + 1] = s;
+                }
+            } else {
+                for (size_t i = 0; i < frames; ++i) {
+                    const int32_t l = in32[2 * i];
+                    const int32_t r = in32[2 * i + 1];
+                    /* Overflow-free exact rounded (L + R) / 2 written identically to DACL & DACR
+                       so single Left-DAC speaker gets both channels and ES8389 DACR AEC ref matches. */
+                    const int32_t m = (l >> 1) + (r >> 1) + (l & r & 1);
+                    out32[2 * i] = m;
+                    out32[2 * i + 1] = m;
+                }
             }
             tx_ptr = mono_fold_buf_.data();
         } else if (open_config_.bits == 16 && (size % 4 == 0)) {
@@ -200,11 +290,23 @@ bool AudioCodecPlayerImpl::write_data(const uint8_t *data, size_t size)
             const auto *in16 = reinterpret_cast<const int16_t *>(data);
             auto *out16 = reinterpret_cast<int16_t *>(mono_fold_buf_.data());
             const size_t frames = size / 4;
-            for (size_t i = 0; i < frames; ++i) {
-                const int32_t m = (static_cast<int32_t>(in16[2 * i]) + static_cast<int32_t>(in16[2 * i + 1])) >> 1;
-                const int16_t s = static_cast<int16_t>(m);
-                out16[2 * i] = s;
-                out16[2 * i + 1] = s;
+            if (dsp_on) {
+                constexpr float kInv2P15 = 1.0f / 32768.0f;
+                for (size_t i = 0; i < frames; ++i) {
+                    const int32_t m = (static_cast<int32_t>(in16[2 * i]) + static_cast<int32_t>(in16[2 * i + 1])) >> 1;
+                    const float y = process_speaker_dsp(static_cast<float>(m) * kInv2P15);
+                    const int16_t s = static_cast<int16_t>(std::clamp<int32_t>(
+                        static_cast<int32_t>(y * 32767.0f), INT16_MIN, INT16_MAX));
+                    out16[2 * i] = s;
+                    out16[2 * i + 1] = s;
+                }
+            } else {
+                for (size_t i = 0; i < frames; ++i) {
+                    const int32_t m = (static_cast<int32_t>(in16[2 * i]) + static_cast<int32_t>(in16[2 * i + 1])) >> 1;
+                    const int16_t s = static_cast<int16_t>(m);
+                    out16[2 * i] = s;
+                    out16[2 * i + 1] = s;
+                }
             }
             tx_ptr = mono_fold_buf_.data();
         }
@@ -327,6 +429,9 @@ bool AudioCodecPlayerImpl::set_pa_on_off_internal(bool on, bool force)
     BROOKESIA_CHECK_ESP_ERR_RETURN(ret, false, "Failed to set PA control GPIO level");
 
     is_pa_on_ = on;
+    if (!is_pa_on_) {
+        reset_speaker_hpf();
+    }
 
     BROOKESIA_LOGI("Set PA state: %1%", is_pa_on_ ? "on" : "off");
 

@@ -1,3 +1,4 @@
+#include "modules/audio/media_focus.hpp"
 /*
  * VoCat S31 NetEase Cloud Music screen (ScreenNetease):
  * - Authentic pitch-black / crimson circular watch UI (360x360, R_safe <= 172)
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <iterator>
 #include <numeric>
 #include <utility>
@@ -28,6 +30,7 @@
 
 #include "brookesia/service_helper.hpp"
 #include "modules/ai_agents.hpp"
+#include "brookesia/lib_utils/function_guard.hpp"
 #include "modules/cloud/cloud_client.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/diag/netease_trace.hpp"
@@ -35,6 +38,7 @@
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_transition.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
+#include "modules/display/ui/lyric_line.hpp"
 #include "modules/general_services.hpp"
 #include "modules/media/music_downloader.hpp"
 #include "modules/media/music_session.hpp"
@@ -156,41 +160,50 @@ constexpr int kRimRed = (kPlayerBaseColor >> 16) & 0xff;
 constexpr int kRimGreen = (kPlayerBaseColor >> 8) & 0xff;
 constexpr int kRimBlue = kPlayerBaseColor & 0xff;
 
-constexpr auto make_player_background()
+const lv_image_dsc_t *ensure_player_background()
 {
-    // Bake the upper wine-red glow into RGB565 once at build time.
-    constexpr uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    static uint16_t *s_pixels = nullptr;
+    static lv_image_dsc_t s_dsc{};
+    if (s_pixels) return &s_dsc;
+
+    constexpr size_t kBytes = static_cast<size_t>(kPlayerEdge) * kPlayerEdge * sizeof(uint16_t);
+    auto *pixels = static_cast<uint16_t *>(heap_caps_aligned_alloc(64, kBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!pixels) return nullptr;
+
+    // Bake the exact same Bayer-dithered wine-red circular glow once into PSRAM (reclaims 253 KiB Flash).
+    static constexpr uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
     constexpr int radius_sq = kPlayerEdge * kPlayerEdge;
-    std::array<uint16_t, kPlayerEdge * kPlayerEdge> pixels{};
     for (int y = 0; y < kPlayerEdge; ++y) {
         const int dy = 2 * y + 1 - kPlayerEdge;
         const int light_y = dy + 104;
+        uint16_t *row = pixels + y * kPlayerEdge;
         for (int x = 0; x < kPlayerEdge; ++x) {
             const int dx = 2 * x + 1 - kPlayerEdge;
             const int edge_sq = radius_sq - dx * dx - dy * dy;
-            if (edge_sq <= 0) continue;
+            if (edge_sq <= 0) {
+                row[x] = 0;
+                continue;
+            }
             const int glow_sq = radius_sq - dx * dx - light_y * light_y * 2;
             const int light = std::min(std::max(0, 96 * glow_sq / radius_sq), 192 * edge_sq / radius_sq);
             const int noise = light > 0 ? bayer[y & 3][x & 3] : 0;
-            pixels[y * kPlayerEdge + x] = pack_rgb565(
+            row[x] = pack_rgb565(
                 kRimRed + light / 3 + noise / 2,
                 kRimGreen + light / 12 + noise / 4,
                 kRimBlue + light / 10 + noise / 2);
         }
     }
-    return pixels;
+    s_pixels = pixels;
+    s_dsc = {};
+    s_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_dsc.header.w = kPlayerEdge;
+    s_dsc.header.h = kPlayerEdge;
+    s_dsc.header.stride = kPlayerEdge * sizeof(uint16_t);
+    s_dsc.data_size = kBytes;
+    s_dsc.data = reinterpret_cast<const uint8_t *>(s_pixels);
+    return &s_dsc;
 }
-
-alignas(4) constexpr auto kPlayerPixels = make_player_background();
-static_assert(kPlayerPixels[0] == 0 && kPlayerPixels[kPlayerEdge * (kPlayerEdge / 2) + kPlayerEdge / 2] != 0);
-const lv_image_dsc_t kPlayerBackground{
-    .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565, .flags = 0,
-               .w = kPlayerEdge, .h = kPlayerEdge, .stride = kPlayerEdge * sizeof(uint16_t), .reserved_2 = 0},
-    .data_size = sizeof(kPlayerPixels),
-    .data = reinterpret_cast<const uint8_t *>(kPlayerPixels.data()),
-    .reserved = nullptr,
-    .reserved_2 = nullptr,
-};
 
 void draw_heart(lv_color32_t *dst, bool liked)
 {
@@ -320,6 +333,41 @@ std::string parse_detail_err(const std::string &body, const char *fallback)
     return detail.empty() ? std::string(fallback) : detail;
 }
 
+    constexpr size_t kMaxSavedQueueSongs = 80;
+    constexpr size_t kMaxSavedLikedSongs = 60;
+    constexpr size_t kMaxQueueJsonBytes = 30000;
+    constexpr size_t kMaxLikedJsonBytes = 28000;
+
+cJSON *serialize_song_obj(const ScreenNetease::OnlineSong &s, bool force_liked = false)
+{
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return nullptr;
+    cJSON_AddNumberToObject(o, "id", static_cast<double>(s.id));
+    cJSON_AddStringToObject(o, "title", s.title.c_str());
+    cJSON_AddStringToObject(o, "artist", s.artist.c_str());
+    cJSON_AddStringToObject(o, "album", s.album.c_str());
+    cJSON_AddNumberToObject(o, "duration_ms", static_cast<double>(s.duration_ms));
+    cJSON_AddNumberToObject(o, "fee", s.fee);
+    cJSON_AddBoolToObject(o, "liked", force_liked || s.liked);
+    return o;
+}
+
+bool parse_song_obj(const cJSON *it, ScreenNetease::OnlineSong &out)
+{
+    if (!cJSON_IsObject(it)) return false;
+    ScreenNetease::OnlineSong s;
+    s.id = json_i64(it, "id", 0);
+    s.title = json_str(it, "title");
+    s.artist = json_str(it, "artist", "网易云音乐");
+    s.album = json_str(it, "album");
+    s.duration_ms = static_cast<uint32_t>(std::max<int64_t>(0, json_i64(it, "duration_ms", 0)));
+    s.fee = static_cast<int>(json_i64(it, "fee", 0));
+    s.liked = json_bool(it, "liked", false);
+    if (s.id <= 0 || s.title.empty()) return false;
+    out = std::move(s);
+    return true;
+}
+
 void parse_song_array(const cJSON *arr, const std::vector<int64_t> &liked_ids,
                       std::vector<ScreenNetease::OnlineSong> &out)
 {
@@ -445,16 +493,148 @@ void set_lyric_time(lv_obj_t *lbl, uint32_t elapsed_ms, uint32_t duration_ms)
     if (std::strcmp(lv_label_get_text(lbl), text) != 0) lv_label_set_text(lbl, text);
 }
 
+bool is_valid_lyric_utf8(std::string_view s)
+{
+    const auto *p = reinterpret_cast<const unsigned char *>(s.data());
+    const size_t n = s.size();
+    for (size_t i = 0; i < n;) {
+        const unsigned char c = p[i];
+        if (c < 0x80) {
+            if (c < 0x20 && c != '\t' && c != '\r' && c != '\n') return false;
+            ++i;
+            continue;
+        }
+        size_t len = 0;
+        uint32_t cp = 0;
+        if ((c & 0xE0) == 0xC0) {
+            len = 2;
+            cp = c & 0x1F;
+            if (cp < 0x02) return false;
+        } else if ((c & 0xF0) == 0xE0) {
+            len = 3;
+            cp = c & 0x0F;
+        } else if ((c & 0xF8) == 0xF0) {
+            len = 4;
+            cp = c & 0x07;
+        } else {
+            return false;
+        }
+        if (i + len > n) return false;
+        for (size_t k = 1; k < len; ++k) {
+            if ((p[i + k] & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (p[i + k] & 0x3F);
+        }
+        if ((len == 3 && (cp < 0x0800 || (cp >= 0xD800 && cp <= 0xDFFF) || cp == 0xFFFD)) ||
+            (len == 4 && (cp < 0x10000 || cp > 0x10FFFF))) {
+            return false;
+        }
+        i += len;
+    }
+    return true;
+}
+
+bool is_lyric_credit_line(const std::string &raw)
+{
+    const auto delimiter = raw.find_first_of(":");
+    const auto chinese_delimiter = raw.find("：");
+    auto prefix = raw.substr(0, std::min(delimiter, chinese_delimiter));
+    const auto last = prefix.find_last_not_of(" \t");
+    if (last == std::string::npos) return false;
+    prefix.erase(last + 1);
+    return prefix == "作词" || prefix == "作曲" || prefix == "编曲" || prefix == "制作人" ||
+           prefix == "混音" || prefix == "母带" || prefix == "监制";
+}
+
+// Validate whether a cached lyric JSON (.lrc or downloaded .mp3.json) is complete.
+// Missing/empty lines, truncated JSON, invalid UTF-8/U+FFFD, mismatched song_id,
+// failed "ok":false payloads, or zeroed synced timestamps trigger an automatic cloud refetch.
+bool is_lyric_cache_complete(const std::string &json, int64_t expected_song_id)
+{
+    if (json.empty()) return false;
+    cJSON *root = cJSON_ParseWithOpts(json.c_str(), nullptr, true);
+    if (!root || !cJSON_IsObject(root)) {
+        if (root) cJSON_Delete(root);
+        return false;
+    }
+    bool complete = false;
+    do {
+        const cJSON *ok_item = cJSON_GetObjectItemCaseSensitive(root, "ok");
+        if (ok_item && !cJSON_IsTrue(ok_item)) break;
+        const cJSON *id_item = cJSON_GetObjectItemCaseSensitive(root, "song_id");
+        if (expected_song_id > 0 && id_item) {
+            if (!cJSON_IsNumber(id_item) || static_cast<int64_t>(id_item->valuedouble) != expected_song_id) break;
+        }
+        const cJSON *lines = cJSON_GetObjectItemCaseSensitive(root, "lines");
+        if (!cJSON_IsArray(lines)) break;
+        const bool instrumental = json_bool(root, "instrumental", false);
+        const bool synced = json_bool(root, "synced", false);
+        if (instrumental) {
+            // Only trust a cached instrumental marker if it came from a valid ok:true response.
+            complete = ok_item && cJSON_IsTrue(ok_item);
+            break;
+        }
+        int total_lines = 0;
+        int usable_lines = 0;
+        int valid_timestamps = 0;
+        int nonzero_timestamps = 0;
+        bool corrupt = false;
+        const cJSON *it = nullptr;
+        cJSON_ArrayForEach(it, lines) {
+            ++total_lines;
+            if (!cJSON_IsObject(it)) {
+                corrupt = true;
+                break;
+            }
+            const cJSON *s_item = cJSON_GetObjectItemCaseSensitive(it, "s");
+            if (!cJSON_IsString(s_item) || !s_item->valuestring) {
+                corrupt = true;
+                break;
+            }
+            const std::string raw(s_item->valuestring);
+            if (!is_valid_lyric_utf8(raw)) {
+                corrupt = true;
+                break;
+            }
+            const cJSON *t_item = cJSON_GetObjectItemCaseSensitive(it, "t");
+            if (cJSON_IsNumber(t_item) && t_item->valuedouble >= 0.0) {
+                ++valid_timestamps;
+                if (t_item->valuedouble > 0.0) ++nonzero_timestamps;
+            }
+            if (!is_lyric_credit_line(raw)) {
+                const auto normalized = watch_ui::normalize_lyric_text(raw);
+                if (normalized.find_first_not_of(" \t,.!?-") != std::string::npos) {
+                    ++usable_lines;
+                }
+            }
+        }
+        if (corrupt || usable_lines == 0) break;
+        if (synced && (valid_timestamps != total_lines || (usable_lines >= 3 && nonzero_timestamps == 0))) break;
+        complete = true;
+    } while (false);
+    cJSON_Delete(root);
+    return complete;
+}
+
 std::string request_lyric_json(int64_t song_id)
 {
-    std::string json;
-    if (media::netease_cache::load_cached_lyric(song_id, json)) return json;
+    std::string cached;
+    if (media::netease_cache::load_cached_lyric(song_id, cached)) {
+        if (is_lyric_cache_complete(cached, song_id)) return cached;
+        ESP_LOGW("Netease", "Cached lyric incomplete for song %lld, refetching from cloud",
+                 static_cast<long long>(song_id));
+    }
     const std::string id = std::to_string(song_id);
     const auto url = watch_cloud::build_signed_device_url("/api/device/netease/lyric", "song_id=" + id, "netease:lyric:" + id);
+    std::string fresh;
     int code = 0;
-    if (url.empty() || !http_json_call(url, HTTP_METHOD_GET, code, json) || code != 200) return {};
-    media::netease_cache::save_cached_lyric(song_id, json);
-    return json;
+    if (!url.empty() && http_json_call(url, HTTP_METHOD_GET, code, fresh) && code == 200) {
+        if (is_lyric_cache_complete(fresh, song_id)) {
+            media::netease_cache::save_cached_lyric(song_id, fresh);
+            return fresh;
+        }
+        if (cached.empty() && !fresh.empty()) return fresh;
+    }
+    return cached;
 }
 
 void save_recent_cache_json(const std::vector<std::string> &recents)
@@ -497,6 +677,10 @@ ScreenNetease::~ScreenNetease()
         lv_timer_delete(refresh_timer_);
         refresh_timer_ = nullptr;
     }
+    if (lyric_tick_timer_) {
+        lv_timer_delete(lyric_tick_timer_);
+        lyric_tick_timer_ = nullptr;
+    }
     if (voice_timer_) {
         lv_timer_delete(voice_timer_);
         voice_timer_ = nullptr;
@@ -512,6 +696,10 @@ ScreenNetease::~ScreenNetease()
     if (kb_pinyin_timer_) {
         lv_timer_delete(kb_pinyin_timer_);
         kb_pinyin_timer_ = nullptr;
+    }
+    if (toast_timer_) {
+        lv_timer_delete(toast_timer_);
+        toast_timer_ = nullptr;
     }
     destroy_ui();
 }
@@ -603,24 +791,47 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
     case BtnAct::MoreOpen: self->set_more_popup(true, true); break;
     case BtnAct::MoreClose: self->set_more_popup(false, true); break;
     case BtnAct::MoreDl:
-        self->set_more_popup(false);
         self->toggle_player_download();
         break;
     case BtnAct::MoreMode:
         self->play_mode_ = static_cast<PlayMode>((static_cast<int>(self->play_mode_) + 1) % 3);
-        if (self->play_mode_ == PlayMode::Shuffle) self->shuffle_seed_ = esp_random();
+        if (self->play_mode_ == PlayMode::Shuffle) {
+            self->shuffle_seed_ = esp_random();
+            if (self->is_network_available() && self->using_liked_queue_ && self->liked_has_more_ &&
+                !self->liked_loading_ && self->liked_songs_.size() < 60) {
+                self->load_liked_page(self->liked_next_offset_, false, false);
+            }
+        }
+        self->queue_focus_current_ = true;
+        self->save_playback_queue();
         self->set_more_popup(true);
         break;
     case BtnAct::OpenQueue:
         Display::get_instance().reveal_from(tgt, [self] {
             self->set_more_popup(false);
+            self->queue_focus_current_ = true;
+            self->queue_auto_advance_ = false;
             self->set_view(View::Menu);
             self->set_tab(Tab::Queue);
-            if (self->using_liked_queue_ && self->liked_songs_.empty() && !self->liked_loading_) {
-                self->load_liked_page(0, false);
+            if (self->is_network_available()) {
+                if (self->using_playlist_queue_ && self->active_playlist_id_ > 0 && self->active_songs_.empty() &&
+                    !self->pl_tracks_loading_) {
+                    self->load_playlist_tracks(self->active_playlist_id_, self->active_playlist_name_, 0, false);
+                } else if (self->using_liked_queue_ && self->liked_songs_.empty() && !self->liked_loading_) {
+                    self->load_liked_page(0, false);
+                } else if (self->voice_liked_total_ > 0 && self->active_idx_ < 0 &&
+                           self->current_liked_global_idx_ >= 0 && !self->queue_window_loading_) {
+                    const int target_off = (self->current_liked_global_idx_ / kLikedFetchCount) * kLikedFetchCount;
+                    self->load_queue_liked_window(target_off, self->current_liked_global_idx_);
+                }
+                self->liked_check_due_us_ = 0;
+                self->refresh_current_favorite();
+                if (!self->status_received_ && !self->status_loading_ &&
+                    watch_cloud::CloudClient::get_instance().snapshot().bound) {
+                    self->fetch_status_and_liked(false);
+                }
             }
-            self->refresh_current_favorite();
-        });
+        }, 155, Display::RevealTarget::InPlace);
         break;
     case BtnAct::SongNext: {
         auto song = std::move(self->action_song_);
@@ -628,11 +839,8 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
         std::erase_if(self->next_songs_, [&](const OnlineSong &entry) { return entry.id == song.id; });
         if (self->next_songs_.size() >= 10) self->next_songs_.pop_back();
         self->next_songs_.insert(self->next_songs_.begin(), std::move(song));
-        auto *notice = make_clean_btn(self->menu_view_, "已添加到下一首", kPlayingRow, kPlayingRow, kText,
-                                      &font_ui_14, 154, 34, nullptr, nullptr);
-        lv_obj_align(notice, LV_ALIGN_TOP_MID, 0, 282);
-        lv_obj_remove_flag(notice, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_delete_delayed(notice, 1500);
+        self->save_playback_queue();
+        self->show_toast("已添加到下一首", 1500);
         break;
     }
     case BtnAct::SongDownload: {
@@ -643,23 +851,30 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
     }
     case BtnAct::SongActionsClose: self->close_song_actions(); break;
     case BtnAct::OpenBind: Display::get_instance().open_cloud_bind_direct(); break;
-    case BtnAct::RefreshStatus: self->fetch_status_and_liked(false); break;
+    case BtnAct::RefreshStatus:
+        if (!self->is_network_available()) self->show_toast("当前无网络，无法刷新");
+        else self->fetch_status_and_liked(false);
+        break;
     case BtnAct::SrcLiked:
         self->pl_src_ = PlaylistSource::Liked;
-        if (self->logged_in_ && self->liked_songs_.empty()) self->load_liked_page(0, false);
+        if (self->logged_in_ && self->liked_songs_.empty() && self->is_network_available()) self->load_liked_page(0, false);
         else self->rebuild_active_tab();
         break;
     case BtnAct::SrcDaily:
         self->pl_src_ = PlaylistSource::Daily;
-        if (self->logged_in_ && self->daily_songs_.empty()) self->fetch_daily_recommend(false);
+        if (self->logged_in_ && self->daily_songs_.empty() && self->is_network_available()) self->fetch_daily_recommend(false);
         else self->rebuild_active_tab();
         break;
     case BtnAct::SrcPlaylists:
         self->pl_src_ = PlaylistSource::UserPlaylists;
-        if (self->logged_in_ && self->user_playlists_.empty()) self->fetch_user_playlists(false);
+        if (self->logged_in_ && self->user_playlists_.empty() && self->is_network_available()) self->fetch_user_playlists(false);
         else self->rebuild_active_tab();
         break;
     case BtnAct::RefreshList:
+        if (!self->is_network_available()) {
+            self->show_toast("当前无网络，无法刷新");
+            break;
+        }
         if (self->pl_src_ == PlaylistSource::Liked) self->fetch_status_and_liked(true);
         else if (self->pl_src_ == PlaylistSource::Daily) self->fetch_daily_recommend(true);
         else if (self->pl_src_ == PlaylistSource::UserPlaylists) self->fetch_user_playlists(true);
@@ -673,6 +888,56 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
         self->rebuild_active_tab();
         break;
     case BtnAct::LoadMoreLiked: {
+        if (self->tab_ == Tab::Queue) {
+            const bool online_q = self->active_is_online_ && (!self->playing_queued_song_ || self->pre_queue_online_);
+            const bool liked_preview = !online_q && self->current_local_.url.empty() && !self->liked_songs_.empty();
+            const int extra = static_cast<int>(self->next_songs_.size()) + (self->playing_queued_song_ ? 1 : 0);
+            int loaded = extra;
+            if (online_q || liked_preview) {
+                const auto &songs = self->active_songs_.empty() || liked_preview ? self->liked_songs_ : self->active_songs_;
+                loaded += static_cast<int>(songs.size());
+            } else {
+                constexpr std::string_view prefix = "file://sdcard/music/netease/";
+                const bool downloaded = self->current_local_.url.starts_with(prefix);
+                for (const auto &tr : self->offline_songs_) {
+                    if (self->current_local_.url.empty() || tr.url.starts_with(prefix) == downloaded) ++loaded;
+                }
+            }
+            const bool windowed_liked = online_q && !self->using_liked_queue_ && !self->using_playlist_queue_ &&
+                                        self->voice_liked_total_ > 0 && self->play_mode_ != PlayMode::Shuffle;
+            const int next = self->queue_view_start_ + kLikedRows;
+            if (next < loaded) {
+                self->queue_view_start_ = next;
+                self->queue_focus_current_ = false;
+                self->rebuild_active_tab();
+            } else if (windowed_liked && !self->queue_window_loading_ && !self->voice_liked_loading_) {
+                const int next_off = self->voice_liked_offset_ + static_cast<int>(self->active_songs_.size());
+                if (next_off < self->voice_liked_total_) {
+                    if (!self->is_network_available()) {
+                        self->show_toast("当前无网络，需联网加载更多");
+                    } else {
+                        self->queue_focus_current_ = false;
+                        self->load_queue_liked_window(next_off, next_off);
+                    }
+                }
+            } else if ((self->using_liked_queue_ || liked_preview) && self->liked_has_more_ && !self->liked_loading_) {
+                if (!self->is_network_available()) {
+                    self->show_toast("当前无网络，需联网加载更多");
+                } else {
+                    self->queue_auto_advance_ = true;
+                    self->load_liked_page(self->liked_next_offset_, false, false);
+                }
+            } else if (self->using_playlist_queue_ && self->active_playlist_has_more_ &&
+                       !self->pl_tracks_loading_ && self->active_playlist_id_ > 0) {
+                if (!self->is_network_available()) {
+                    self->show_toast("当前无网络，需联网加载更多");
+                } else {
+                    self->load_playlist_tracks(self->active_playlist_id_, self->active_playlist_name_,
+                                               self->active_playlist_next_offset_, false, PlaylistFetch::Queue);
+                }
+            }
+            break;
+        }
         if (self->pl_src_ == PlaylistSource::Daily) {
             if (self->daily_view_start_ + kLikedRows < static_cast<int>(self->daily_songs_.size())) {
                 self->daily_view_start_ += kLikedRows;
@@ -685,19 +950,53 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
             self->liked_view_start_ = next;
             self->rebuild_active_tab();
         } else if (self->liked_has_more_) {
-            self->load_liked_page(self->liked_next_offset_, false, true);
+            if (!self->is_network_available()) {
+                self->show_toast("当前无网络，需联网加载更多");
+            } else {
+                self->load_liked_page(self->liked_next_offset_, false, true);
+            }
         }
         break;
     }
     case BtnAct::PrevLiked: {
+        if (self->tab_ == Tab::Queue) {
+            const bool online_q = self->active_is_online_ && (!self->playing_queued_song_ || self->pre_queue_online_);
+            const bool windowed_liked = online_q && !self->using_liked_queue_ && !self->using_playlist_queue_ &&
+                                        self->voice_liked_total_ > 0 && self->play_mode_ != PlayMode::Shuffle;
+            if (self->queue_view_start_ >= kLikedRows) {
+                self->queue_view_start_ = std::max(0, self->queue_view_start_ - kLikedRows);
+                self->queue_focus_current_ = false;
+                self->rebuild_active_tab();
+            } else if (windowed_liked && self->voice_liked_offset_ > 0 &&
+                       !self->queue_window_loading_ && !self->voice_liked_loading_) {
+                if (!self->is_network_available()) {
+                    self->show_toast("当前无网络，需联网加载更多");
+                } else {
+                    const int prev_off = std::max(0, self->voice_liked_offset_ - kLikedFetchCount);
+                    const int focus_global = std::max(prev_off, self->voice_liked_offset_ - 1);
+                    self->queue_focus_current_ = false;
+                    self->load_queue_liked_window(prev_off, focus_global);
+                }
+            } else if (online_q && self->using_playlist_queue_ && self->active_playlist_base_ > 0) {
+                self->load_playlist_tracks(self->active_playlist_id_, self->active_playlist_name_,
+                    std::max(0, self->active_playlist_base_ - kLikedFetchCount), false, PlaylistFetch::QueuePrevious);
+            } else {
+                self->queue_view_start_ = 0;
+                self->queue_focus_current_ = false;
+                self->rebuild_active_tab();
+            }
+            break;
+        }
         auto &start = self->pl_src_ == PlaylistSource::Daily ? self->daily_view_start_ : self->liked_view_start_;
         start = std::max(0, start - kLikedRows);
         self->rebuild_active_tab();
         break;
     }
     case BtnAct::LoadMorePl:
-        if (!self->pl_tracks_loading_ && self->selected_pl_id_ > 0) {
-            self->load_playlist_tracks(self->selected_pl_id_, self->selected_pl_name_, self->pl_offset_ + 20, false);
+        if (!self->is_network_available()) {
+            self->show_toast("当前无网络，需联网加载更多");
+        } else if (!self->pl_tracks_loading_ && self->selected_pl_id_ > 0) {
+            self->load_playlist_tracks(self->selected_pl_id_, self->selected_pl_name_, self->pl_offset_ + kLikedFetchCount, false);
         }
         break;
     case BtnAct::RefreshLocal:
@@ -735,6 +1034,7 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
             break;
         }
         self->recent_plays_.clear();
+        self->cached_song_ids_.clear();
         self->save_recent_plays();
         self->last_error_.clear();
         Display::get_instance().send_storage_task([self]() {
@@ -757,7 +1057,10 @@ void ScreenNetease::on_ui_btn(lv_event_t *e)
             self->set_voice_ui_state(3, "请按住按钮说出歌名");
         }
         break;
-    case BtnAct::ShowLogout: self->show_logout_modal(); break;
+    case BtnAct::ShowLogout:
+        if (!self->is_network_available()) self->show_toast("当前无网络，需联网退出账号");
+        else self->show_logout_modal();
+        break;
     case BtnAct::CloseLogout: self->close_logout_modal(); break;
     case BtnAct::DoLogout:
         self->close_logout_modal();
@@ -837,7 +1140,9 @@ void ScreenNetease::on_queue_track_click(lv_event_t *e)
         if (index >= static_cast<intptr_t>(self->active_songs_.size())) return;
         self->playing_queued_song_ = false;
         self->active_idx_ = static_cast<int>(index);
+        self->current_liked_global_idx_ = self->voice_liked_total_ > 0 ? self->voice_liked_offset_ + self->active_idx_ : -1;
         self->current_online_ = self->active_songs_[index];
+        self->save_playback_queue();
         self->resolve_and_play(self->current_online_);
     } else if (self->current_local_.url.empty() && !self->liked_songs_.empty()) {
         self->play_online_from(ActiveList::Liked, static_cast<int>(index));
@@ -907,6 +1212,7 @@ void ScreenNetease::on_lyric_line_click(lv_event_t *e)
     if (idx < 0 || idx >= static_cast<int>(self->lyrics_.size())) return;
     const uint32_t target_ms = std::min(self->lyrics_[idx].time_ms, self->local_duration_ms_);
     self->local_elapsed_ms_ = target_ms;
+    self->set_elapsed_anchor(target_ms, self->play_state_ == 1 && !self->buffering_);
     self->seek_guard_until_us_ = esp_timer_get_time() + 700000LL;
     self->lyrics_manual_scroll_until_us_ = 0;
     self->sync_active_lyric_line();
@@ -932,6 +1238,7 @@ void ScreenNetease::build_ui()
     build_qr_view();
     build_vol_overlay();
     build_more_overlay();
+    build_toast_overlay();
     motion_disc_ = make_panel_clip(0);
     lv_obj_set_style_radius(motion_disc_, LV_RADIUS_CIRCLE, 0);
     apply_theme_styles();
@@ -946,10 +1253,12 @@ void ScreenNetease::build_player_view()
     lv_obj_set_style_bg_color(player_view_, col(kPlayerBaseColor), 0);
     lv_obj_set_style_bg_opa(player_view_, LV_OPA_COVER, 0);
     lv_obj_remove_flag(player_view_, LV_OBJ_FLAG_SCROLLABLE);
-    auto *background = lv_image_create(player_view_);
-    lv_image_set_src(background, &kPlayerBackground);
-    lv_obj_remove_flag(background, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(background, LV_OBJ_FLAG_SCROLLABLE);
+    if (const auto *bg_dsc = ensure_player_background()) {
+        auto *background = lv_image_create(player_view_);
+        lv_image_set_src(background, bg_dsc);
+        lv_obj_remove_flag(background, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(background, LV_OBJ_FLAG_SCROLLABLE);
+    }
 
     p_title_lbl_ = lv_label_create(player_view_);
     lv_obj_set_style_text_font(p_title_lbl_, &font_ui_20, 0);
@@ -967,13 +1276,8 @@ void ScreenNetease::build_player_view()
     lv_label_set_long_mode(p_artist_lbl_, LV_LABEL_LONG_DOT);
     lv_obj_align(p_artist_lbl_, LV_ALIGN_TOP_MID, 0, 115);
 
-    p_badge_lbl_ = lv_label_create(player_view_);
-    lv_obj_set_style_text_font(p_badge_lbl_, &font_ui_14, 0);
+    p_badge_lbl_ = watch_ui::create_lyric_line(player_view_, 232, &font_ui_14);
     lv_obj_set_style_text_color(p_badge_lbl_, col(kSub), 0);
-    lv_obj_set_width(p_badge_lbl_, 232);
-    lv_label_set_long_mode(p_badge_lbl_, LV_LABEL_LONG_CLIP);
-    lv_obj_set_style_text_align(p_badge_lbl_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(p_badge_lbl_, "");
     lv_obj_align(p_badge_lbl_, LV_ALIGN_TOP_MID, 0, 241);
     lv_obj_add_flag(p_badge_lbl_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_ext_click_area(p_badge_lbl_, 6);
@@ -1043,6 +1347,7 @@ void ScreenNetease::build_player_view()
             const uint32_t target_ms = static_cast<uint32_t>(
                 (static_cast<uint64_t>(v) * self->local_duration_ms_) / 1000ULL);
             self->local_elapsed_ms_ = target_ms;
+            self->set_elapsed_anchor(target_ms, self->play_state_ == 1 && !self->buffering_);
             self->seek_guard_until_us_ = esp_timer_get_time() + 700000LL;
             self->update_player_progress();
             self->sync_active_lyric_line();
@@ -1733,6 +2038,55 @@ void ScreenNetease::apply_theme_styles()
     py_kb_.restyle();
 }
 
+void ScreenNetease::build_toast_overlay()
+{
+    toast_box_ = lv_obj_create(root_);
+    watch_ui::style_card(toast_box_, 0x3A1922, 18, 0x7A2738);
+    lv_obj_set_width(toast_box_, 224);
+    lv_obj_set_height(toast_box_, LV_SIZE_CONTENT);
+    lv_obj_set_style_min_height(toast_box_, 36, 0);
+    lv_obj_set_style_pad_hor(toast_box_, 14, 0);
+    lv_obj_set_style_pad_ver(toast_box_, 8, 0);
+    lv_obj_align(toast_box_, LV_ALIGN_TOP_MID, 0, 256);
+    lv_obj_remove_flag(toast_box_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(toast_box_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(toast_box_, LV_OBJ_FLAG_HIDDEN);
+
+    toast_lbl_ = lv_label_create(toast_box_);
+    lv_obj_set_width(toast_lbl_, 196);
+    lv_label_set_long_mode(toast_lbl_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(toast_lbl_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(toast_lbl_, col(kText), 0);
+    lv_obj_set_style_text_align(toast_lbl_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(toast_lbl_);
+}
+
+void ScreenNetease::show_toast(const char *msg, uint32_t duration_ms)
+{
+    if (!toast_box_ || !toast_lbl_ || !msg || !msg[0] || !is_active_.load(std::memory_order_acquire)) return;
+    const std::string clean = watch_ui::sanitize_text(msg, &font_ui_14);
+    lv_label_set_text(toast_lbl_, clean.empty() ? msg : clean.c_str());
+    lv_obj_remove_flag(toast_box_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(toast_box_);
+    if (!toast_timer_) {
+        toast_timer_ = lv_timer_create([](lv_timer_t *tm) {
+            auto *self = static_cast<ScreenNetease *>(lv_timer_get_user_data(tm));
+            lv_timer_pause(tm);
+            if (self) self->hide_toast();
+        }, duration_ms, this);
+    } else {
+        lv_timer_set_period(toast_timer_, duration_ms);
+        lv_timer_reset(toast_timer_);
+        lv_timer_resume(toast_timer_);
+    }
+}
+
+void ScreenNetease::hide_toast()
+{
+    if (toast_timer_) lv_timer_pause(toast_timer_);
+    if (toast_box_) lv_obj_add_flag(toast_box_, LV_OBJ_FLAG_HIDDEN);
+}
+
 void ScreenNetease::destroy_ui()
 {
     finish_panel_motion(false);
@@ -1776,6 +2130,7 @@ void ScreenNetease::destroy_ui()
     vol_overlay_ = vol_popup_lbl_ = vol_slider_ = more_overlay_ = more_dl_lbl_ = more_mode_lbl_ = nullptr;
     more_clip_ = vol_clip_ = player_clip_ = lyrics_clip_ = motion_disc_ = nullptr;
     download_title_ = download_detail_ = download_progress_ = nullptr;
+    toast_box_ = toast_lbl_ = nullptr;
 }
 
 bool ScreenNetease::is_subview_open() const
@@ -1932,12 +2287,16 @@ bool ScreenNetease::on_enter(const std::string &from_state, const std::string &a
     if (applied_theme_ != static_cast<uint32_t>(watch_ui::current_theme_id())) {
         apply_theme_styles();
     }
-    if (!Display::get_instance().set_active_source_role(Display::DrawSource::Lvgl)) return false;
-
     volume_ = GeneralServices::get_instance().user_volume(volume_);
+    last_online_state_ = is_network_available();
+    reconcile_cached_session_with_cloud();
     set_view(View::Player);
     lv_screen_load(root_);
+    if (!local_caches_loaded_) media_sd_generation_ = storage::sd_generation();
     load_local_caches();
+    if (storage::sd_ready() && loaded_cache_generation_ != media::netease_cache::cache_generation()) {
+        refresh_cached_song_ids();
+    }
 
     if (!refresh_timer_) {
         refresh_timer_ = lv_timer_create([](lv_timer_t *tm) {
@@ -1949,6 +2308,14 @@ bool ScreenNetease::on_enter(const std::string &from_state, const std::string &a
         lv_timer_reset(refresh_timer_);
         lv_timer_resume(refresh_timer_);
     }
+
+    if (!Display::get_instance().set_active_source_role(Display::DrawSource::Lvgl, [this]() {
+            if (!is_active_.load(std::memory_order_acquire) || !root_) return;
+            lv_obj_invalidate(root_);
+            if (auto *refresh = lv_display_get_refr_timer(lv_obj_get_display(root_))) lv_timer_ready(refresh);
+        })) {
+        return false;
+    }
     return true;
 }
 
@@ -1957,6 +2324,9 @@ bool ScreenNetease::on_exit(const std::string &to_state, const std::string &acti
     ESP_LOGI(TAG, "Exiting Netease to '%s' action '%s'", to_state.c_str(), action.c_str());
     if (interruption_seen_) interruption_epoch_ = 0;
     is_active_.store(false, std::memory_order_release);
+    pending_voice_resume_ = false;
+    queue_anchoring_ = false;
+    queue_window_loading_ = false;
     finish_panel_motion(false);
     player_from_pill_ = false;
     reset_voice_ui(voice_holding_ || voice_mode_ != 0);
@@ -1973,19 +2343,23 @@ bool ScreenNetease::on_exit(const std::string &to_state, const std::string &acti
     close_unlike_modal();
     close_bind_prompt_overlay();
     close_logout_modal();
+    hide_toast();
     stop_qr_timer();
     destroy_qr_widget();
     free_hw_canvas();
     clear_pinyin_buffer();
 
-    const bool keep_bg_sync = (play_state_ == 1 || expect_auto_next_) &&
-        (active_is_online_ || !lyrics_.empty() || current_local_.url.starts_with("file://sdcard/music/netease/"));
+    // The same poll detects EOF for external SD tracks even when they have no lyrics.
+    const bool keep_bg_sync = play_state_ == 1 || expect_auto_next_;
     if (refresh_timer_) {
         if (keep_bg_sync) {
             lv_timer_set_period(refresh_timer_, 700);
         } else {
             lv_timer_pause(refresh_timer_);
         }
+    }
+    if (!keep_bg_sync && lyric_tick_timer_) {
+        lv_timer_pause(lyric_tick_timer_);
     }
     lv_screen_load(init_screen_);
     return true;
@@ -1998,7 +2372,9 @@ void ScreenNetease::set_view(View v, int slide_offset)
     if (prev != v) netease_trace::mark(netease_trace::Step::View, static_cast<int>(prev), static_cast<int>(v));
     view_ = v;
     auto toggle = [&](lv_obj_t *obj, bool show) {
-        if (obj) lv_obj_set_flag(obj, LV_OBJ_FLAG_HIDDEN, !show);
+        if (obj && lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) != !show) {
+            lv_obj_set_flag(obj, LV_OBJ_FLAG_HIDDEN, !show);
+        }
     };
     toggle(player_clip_, v == View::Player || v == View::Lyrics);
     toggle(lyrics_clip_, v == View::Lyrics);
@@ -2052,7 +2428,10 @@ void ScreenNetease::set_view(View v, int slide_offset)
         auto &display = Display::get_instance();
         display.pending_touch_frame_us_ = esp_timer_get_time();
         display.lock_input_for_ms(120);
-        watch_ui::slide_in_panel_x(panel_for(v), slide_offset, 110);
+        if (lv_obj_t *target = panel_for(v)) {
+            lv_obj_update_layout(target);
+            watch_ui::slide_in_panel_x(target, slide_offset, 110);
+        }
     }
 }
 
@@ -2062,13 +2441,13 @@ void ScreenNetease::set_tab(Tab tab)
         reset_voice_ui(true);
     }
     tab_ = tab;
-    if (tab == Tab::Playlist && logged_in_) {
+    if (tab == Tab::Playlist && logged_in_ && is_network_available()) {
         if (pl_src_ == PlaylistSource::Daily && daily_songs_.empty()) fetch_daily_recommend(false);
         else if (pl_src_ == PlaylistSource::UserPlaylists && user_playlists_.empty()) fetch_user_playlists(false);
         else if (pl_src_ == PlaylistSource::Liked && liked_songs_.empty()) load_liked_page(0, false);
     } else if (tab == Tab::Offline) {
         scan_offline_songs();
-    } else if (tab == Tab::Charts && charts_.empty()) {
+    } else if (tab == Tab::Charts && charts_.empty() && is_network_available()) {
         fetch_charts();
     } else if (tab == Tab::Account) {
         Display::get_instance().send_storage_task([this]() { refresh_cache_stats(); });
@@ -2132,18 +2511,25 @@ void ScreenNetease::finish_panel_motion(bool commit)
         else if (view_ == View::Player) {
             lv_obj_add_flag(menu_view_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(clip, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_update_layout(clip);
             lv_obj_move_foreground(clip);
         }
     } else if (clip == lyrics_clip_) {
         if (commit && !motion_opening_) set_view(View::Player);
         else if (view_ == View::Lyrics) {
             lv_obj_remove_flag(clip, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_update_layout(clip);
             lv_obj_move_foreground(clip);
         }
     } else {
         const bool visible = clip == more_clip_ ? more_open_ : vol_popup_open_;
-        lv_obj_set_flag(clip, LV_OBJ_FLAG_HIDDEN, !visible);
-        if (visible) lv_obj_move_foreground(clip);
+        if (lv_obj_has_flag(clip, LV_OBJ_FLAG_HIDDEN) != !visible) {
+            lv_obj_set_flag(clip, LV_OBJ_FLAG_HIDDEN, !visible);
+        }
+        if (visible) {
+            lv_obj_update_layout(clip);
+            lv_obj_move_foreground(clip);
+        }
     }
 }
 
@@ -2187,11 +2573,24 @@ void ScreenNetease::set_more_popup(bool open, bool animate)
             set_caption(more_dl_lbl_, "已保存");
         } else if (is_song_downloaded(current_online_.title, current_online_.artist)) {
             set_caption(more_dl_lbl_, "已下载");
+        } else if (pending_download_song_id_ == current_online_.id && !pending_download_title_.empty()) {
+            set_caption(more_dl_lbl_, "准备中...");
         } else {
+            const auto auto_dl = media::netease_cache::auto_download_status();
             const auto dl = media::MusicDownloader::get_instance().status();
-            if (dl.state == media::DownloadState::Downloading && dl.song_name == current_online_.title) {
+            if (auto_dl.active && auto_dl.song_id == current_online_.id) {
                 char buf[28];
-                snprintf(buf, sizeof(buf), "下载中 %d%%", std::clamp(dl.percent, 0, 100));
+                snprintf(buf, sizeof(buf), "下载中 %d%%", std::clamp(auto_dl.percent, 0, 99));
+                set_caption(more_dl_lbl_, buf);
+            } else if (dl.state == media::DownloadState::Downloading && dl.song_name == current_online_.title) {
+                char buf[28];
+                if (dl.percent >= 0) snprintf(buf, sizeof(buf), "下载中 %d%%", std::clamp(dl.percent, 0, 99));
+                else snprintf(buf, sizeof(buf), "下载中...");
+                set_caption(more_dl_lbl_, buf);
+            } else if (dl.state == media::DownloadState::Paused && dl.song_name == current_online_.title) {
+                char buf[28];
+                if (dl.percent >= 0) snprintf(buf, sizeof(buf), "已暂停 %d%%", std::clamp(dl.percent, 0, 99));
+                else snprintf(buf, sizeof(buf), "已暂停");
                 set_caption(more_dl_lbl_, buf);
             } else {
                 set_caption(more_dl_lbl_, "下载");
@@ -2211,7 +2610,7 @@ void ScreenNetease::update_now_playing_pill()
     const std::string &title = active_is_online_ ? current_online_.title : current_local_.title;
     const bool song_list = tab_ == Tab::Queue ||
         (tab_ == Tab::Playlist && (pl_src_ == PlaylistSource::Liked || pl_src_ == PlaylistSource::Daily));
-    const bool has_track = !song_list && !title.empty() && (!current_play_url_.empty() || player_resolving_);
+    const bool has_track = !song_list && !title.empty();
     if (lv_obj_has_flag(now_pill_, LV_OBJ_FLAG_HIDDEN) == has_track) {
         lv_obj_set_flag(now_pill_, LV_OBJ_FLAG_HIDDEN, !has_track);
     }
@@ -2231,13 +2630,15 @@ void ScreenNetease::update_downloads(const media::DownloadStatus &status)
 {
     if (view_ != View::Menu || tab_ != Tab::Downloads || !download_title_) return;
     using media::DownloadState;
+    const auto auto_dl = media::netease_cache::auto_download_status();
     const bool pending = !pending_download_title_.empty();
     const bool active = (status.final_path.starts_with("/sdcard/music/netease/") ||
                          status.final_path.starts_with("/sdcard/music/.netease_cache/")) &&
                         (status.state == DownloadState::Downloading || status.state == DownloadState::Paused);
-    const bool show_progress = pending || active;
-    const auto title = show_progress ? watch_ui::sanitize_text(
-        pending ? pending_download_title_ : status.song_name, &font_ui_20) : std::string("暂无下载任务");
+    const bool show_progress = pending || auto_dl.active || active;
+    const std::string raw_title = pending ? pending_download_title_
+                                : (auto_dl.active ? auto_dl.title : status.song_name);
+    const auto title = show_progress ? watch_ui::sanitize_text(raw_title, &font_ui_20) : std::string("暂无下载任务");
     if (title != lv_label_get_text(download_title_)) {
         lv_label_set_text(download_title_, title.c_str());
         lv_obj_align(download_title_, LV_ALIGN_TOP_MID, 0, show_progress ? 15 : 38);
@@ -2246,10 +2647,15 @@ void ScreenNetease::update_downloads(const media::DownloadStatus &status)
     lv_obj_set_flag(download_progress_, LV_OBJ_FLAG_HIDDEN, !show_progress);
     if (!show_progress) return;
 
-    const int progress = pending ? 0 : std::clamp(status.percent, 0, 100);
+    const int progress = pending ? 0
+                       : (auto_dl.active ? std::clamp(auto_dl.percent, 0, 99) : std::clamp(status.percent, 0, 100));
     char detail[40];
-    if (pending || status.total_bytes <= 0) {
-        snprintf(detail, sizeof(detail), "%s", pending ? "正在准备…" : status.message.c_str());
+    if (pending) {
+        snprintf(detail, sizeof(detail), "正在准备...");
+    } else if (auto_dl.active) {
+        snprintf(detail, sizeof(detail), "边听边下 %d%%", progress);
+    } else if (status.total_bytes <= 0) {
+        snprintf(detail, sizeof(detail), "%s", status.message.c_str());
     } else {
         snprintf(detail, sizeof(detail), "%s %d%%", status.state == DownloadState::Paused ? "已暂停" : "下载中", progress);
     }
@@ -2259,6 +2665,14 @@ void ScreenNetease::update_downloads(const media::DownloadStatus &status)
 
 bool ScreenNetease::rendered_tab_matches() const
 {
+    if (tab_ == Tab::Queue) {
+        const bool online_q = active_is_online_ && (!playing_queued_song_ || pre_queue_online_);
+        const int base = (online_q && !using_liked_queue_ && !using_playlist_queue_ &&
+                          voice_liked_total_ > 0 && play_mode_ != PlayMode::Shuffle)
+                         ? voice_liked_offset_ : (online_q && using_playlist_queue_ ? active_playlist_base_ : 0);
+        return has_rendered_tab_ && tab_ == rendered_tab_ &&
+               queue_view_start_ == rendered_queue_start_ && base == rendered_queue_base_;
+    }
     const int start = pl_src_ == PlaylistSource::Daily ? daily_view_start_ : liked_view_start_;
     return has_rendered_tab_ && tab_ == rendered_tab_ &&
            (tab_ == Tab::Browse || (pl_src_ == rendered_source_ &&
@@ -2314,11 +2728,40 @@ void ScreenNetease::on_render_tab(void *arg)
     self->render_active_tab();
     lv_obj_remove_flag(self->list_container_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(self->list_container_);
-    lv_obj_scroll_to_y(self->list_container_, y, LV_ANIM_OFF);
+    if (self->tab_ == Tab::Queue && self->queue_focus_current_) {
+        int32_t target_y = 0;
+        if (self->queue_current_row_) {
+            const int32_t row_y = lv_obj_get_y(self->queue_current_row_);
+            const int32_t row_h = lv_obj_get_height(self->queue_current_row_);
+            const int32_t view_h = lv_obj_get_height(self->list_container_);
+            target_y = std::max<int32_t>(0, row_y - std::max<int32_t>(0, (view_h - row_h) / 2));
+            self->queue_focus_current_ = false;
+        } else {
+            const bool queue_pending =
+                !self->playback_history_loaded_ || self->status_loading_ || self->liked_loading_ ||
+                self->voice_liked_loading_ || self->queue_window_loading_ || self->queue_anchoring_ ||
+                self->pl_tracks_loading_ ||
+                (!self->active_is_online_ && !self->offline_scanned_) ||
+                (self->active_is_online_ && self->current_online_.id > 0 && self->active_idx_ < 0 &&
+                 self->using_liked_queue_ && self->logged_in_ && !self->status_received_);
+            if (!queue_pending) self->queue_focus_current_ = false;
+        }
+        lv_obj_scroll_to_y(self->list_container_, target_y, LV_ANIM_OFF);
+    } else {
+        lv_obj_scroll_to_y(self->list_container_, y, LV_ANIM_OFF);
+    }
     self->rendered_tab_ = self->tab_;
     self->rendered_source_ = self->pl_src_;
     self->rendered_playlist_ = self->selected_pl_id_;
     self->rendered_liked_start_ = self->pl_src_ == PlaylistSource::Daily ? self->daily_view_start_ : self->liked_view_start_;
+    self->rendered_queue_start_ = self->queue_view_start_;
+    {
+        const bool online_q = self->active_is_online_ && (!self->playing_queued_song_ || self->pre_queue_online_);
+        self->rendered_queue_base_ = (online_q && !self->using_liked_queue_ && !self->using_playlist_queue_ &&
+                                      self->voice_liked_total_ > 0 && self->play_mode_ != PlayMode::Shuffle)
+                                     ? self->voice_liked_offset_ :
+                                     (online_q && self->using_playlist_queue_ ? self->active_playlist_base_ : 0);
+    }
     self->has_rendered_tab_ = true;
     netease_trace::mark(netease_trace::Step::RebuildEnd, static_cast<int>(self->tab_));
     if (!same) lv_obj_invalidate(self->menu_view_);
@@ -2354,17 +2797,20 @@ void ScreenNetease::render_active_tab()
     }
     lv_label_set_text(menu_heading_, title);
     const bool liked_tab = tab_ == Tab::Playlist && pl_src_ == PlaylistSource::Liked;
-    const bool song_cards = tab_ == Tab::Playlist && (liked_tab || pl_src_ == PlaylistSource::Daily);
+    const bool queue_tab = tab_ == Tab::Queue;
+    const bool song_cards = (tab_ == Tab::Playlist && (liked_tab || pl_src_ == PlaylistSource::Daily)) || queue_tab;
+    const bool paged_meta = liked_tab || queue_tab;
+    queue_current_row_ = nullptr;
     lv_obj_set_flag(liked_meta_, LV_OBJ_FLAG_HIDDEN, true);
     lv_obj_set_flag(liked_nav_, LV_OBJ_FLAG_HIDDEN, true);
-    lv_obj_set_y(list_container_, liked_tab ? 100 : 92);
+    lv_obj_set_y(list_container_, paged_meta ? 100 : 92);
     // Three whole song cards fit above the fixed page controls, including
     // both gaps. Keep the viewport out of the pager's hit area.
     constexpr int song_row_h = 54;
     constexpr int song_gap = 7;
     constexpr int song_view_h = 3 * song_row_h + 2 * song_gap;
-    lv_obj_set_height(list_container_, song_cards ? song_view_h + (liked_tab ? 0 : 4) : 207);
-    lv_obj_set_style_pad_top(list_container_, liked_tab ? 0 : 4, 0);
+    lv_obj_set_height(list_container_, song_cards ? song_view_h + (paged_meta ? 0 : 4) : 207);
+    lv_obj_set_style_pad_top(list_container_, paged_meta ? 0 : 4, 0);
     lv_obj_set_style_pad_bottom(list_container_, song_cards ? 0 : 20, 0);
     lv_obj_set_style_pad_row(list_container_, song_cards ? song_gap : 8, 0);
     update_now_playing_pill();
@@ -2379,7 +2825,16 @@ void ScreenNetease::render_active_tab()
         lv_label_set_text(l, msg);
     };
 
-    const bool bound = watch_cloud::CloudClient::get_instance().snapshot().bound;
+    const auto cloud = cloud_binding_state();
+    const bool bound = media::netease_offline::binding_active(cloud);
+    const bool offline = !media::netease_offline::is_network_available(cloud);
+    const bool confirmed_unbound = cloud.binding_verified && !bound;
+    auto offline_prefix_for = [&](const OnlineSong &s) -> const char * {
+        if (!offline || s.id <= 0) return nullptr;
+        if (is_song_downloaded(s.title, s.artist)) return "[已下载] ";
+        if (is_song_cached(s.id)) return "[已缓存] ";
+        return nullptr;
+    };
 
     auto add_browse_row = [&](const char *icon, const char *text, BtnAct act, uint32_t accent = kNeCrimson,
                               uint32_t surface = kSurface) {
@@ -2399,6 +2854,10 @@ void ScreenNetease::render_active_tab()
         lv_label_set_text(chevron, WI_CHEV_R);
         lv_obj_align(chevron, LV_ALIGN_RIGHT_MID, -12, 0);
     };
+    if ((tab_ == Tab::Offline || tab_ == Tab::Downloads || tab_ == Tab::CacheQuality) && !storage::sd_ready()) {
+        add_info(storage::sd_unavailable_message());
+        return;
+    }
     if (tab_ == Tab::CacheQuality) {
         if (quality_loading_) {
             add_info("正在读取歌曲");
@@ -2490,8 +2949,9 @@ void ScreenNetease::render_active_tab()
         return;
     }
 
-    auto add_song_row = [&](int idx, const OnlineSong &s, lv_event_cb_t click_cb, lv_event_cb_t dl_cb, bool current_local = false) {
-        const bool cur = current_local || (active_is_online_ && current_online_.id == s.id && s.id > 0);
+    auto add_song_row = [&](int idx, const OnlineSong &s, lv_event_cb_t click_cb, lv_event_cb_t dl_cb,
+                            bool current_local = false, int display_num = -1, const char *sub_prefix = nullptr) -> lv_obj_t * {
+        const bool cur = current_local || (!queue_tab && active_is_online_ && current_online_.id == s.id && s.id > 0);
         lv_obj_t *row = lv_obj_create(list_container_);
         const uint32_t row_bg = tab_ == Tab::Offline ? 0x1A2525 : tab_ == Tab::Recent ? 0x211D2D :
                                 tab_ == Tab::Queue ? 0x21222B : 0x241E25;
@@ -2499,19 +2959,22 @@ void ScreenNetease::render_active_tab()
         watch_ui::attach_press_style(row, kSurfHi);
         lv_obj_set_size(row, 236, song_cards ? song_row_h : 58);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_user_data(row, reinterpret_cast<void *>(static_cast<uintptr_t>(idx)));
+        lv_obj_set_user_data(row, reinterpret_cast<void *>(static_cast<intptr_t>(idx)));
         if (click_cb) lv_obj_add_event_cb(row, click_cb, LV_EVENT_SHORT_CLICKED, this);
 
         if (song_cards) {
-            lv_obj_add_event_cb(row, on_liked_track_hold, LV_EVENT_LONG_PRESSED, this);
+            if (!queue_tab) lv_obj_add_event_cb(row, on_liked_track_hold, LV_EVENT_LONG_PRESSED, this);
             auto *number = lv_label_create(row);
             lv_obj_set_style_text_font(number, &font_ui_14, 0);
-            lv_obj_set_style_text_color(number, col(kDim), 0);
+            lv_obj_set_style_text_color(number, col(cur ? kNeCrimson : kDim), 0);
             lv_obj_set_style_text_align(number, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_set_width(number, 36);
-            lv_label_set_text_fmt(number, "%02d", idx + 1);
+            const int num = display_num > 0 ? display_num : (idx + 1);
+            lv_label_set_text_fmt(number, "%02d", num);
             lv_obj_align(number, LV_ALIGN_LEFT_MID, 4, 0);
-            if (!cur) {
+            if (cur) {
+                watch_ui::create_accent_stripe(row, 26, kNeRed, 4);
+            } else {
                 lv_obj_set_style_border_width(row, 1, 0);
                 lv_obj_set_style_border_color(row, col(0x30262D), 0);
                 lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
@@ -2537,11 +3000,12 @@ void ScreenNetease::render_active_tab()
         lv_obj_set_width(al, song_cards ? 183 : (dl_cb ? 164 : 198));
         lv_label_set_long_mode(al, song_cards ? LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_DOT);
         std::string sub = clean_a.empty() ? "网易云音乐" : clean_a;
-        if (s.fee == 1) sub = "[VIP] " + sub;
+        if (sub_prefix && *sub_prefix) sub = std::string(sub_prefix) + sub;
+        else if (s.fee == 1) sub = "[VIP] " + sub;
         lv_label_set_text(al, sub.c_str());
         lv_obj_set_pos(al, song_cards ? 46 : (cur ? 18 : 12), song_cards ? 30 : 32);
 
-        if (!dl_cb) return;
+        if (!dl_cb) return row;
         const bool dl = is_song_downloaded(s.title, s.artist);
         const auto dl_st = media::MusicDownloader::get_instance().status();
         const bool dl_active = !dl && dl_st.state == media::DownloadState::Downloading && dl_st.song_name == s.title;
@@ -2550,28 +3014,70 @@ void ScreenNetease::render_active_tab()
                                        32, 32, dl_cb, this, BtnAct::Back, nullptr, 16);
         lv_obj_set_user_data(dlb, reinterpret_cast<void *>(static_cast<uintptr_t>(idx)));
         lv_obj_align(dlb, LV_ALIGN_RIGHT_MID, -10, 0);
+        return row;
     };
 
     if (tab_ == Tab::Queue) {
-        const auto add_next_songs = [&] {
-            if (playing_queued_song_) add_song_row(0, current_online_, nullptr, nullptr);
+        struct QueueEntry {
+            int click_idx = 0;
+            OnlineSong song{};
+            bool is_current = false;
+            bool clickable = true;
+            const char *prefix = nullptr;
+        };
+        std::vector<QueueEntry> entries;
+        auto push_next_songs = [&] {
+            if (playing_queued_song_) {
+                entries.push_back({0, current_online_, true, false, "[插播] "});
+            }
             for (int i = 0; i < static_cast<int>(next_songs_.size()); ++i) {
-                add_song_row(-i - 1, next_songs_[i], on_queue_track_click, nullptr);
+                entries.push_back({-i - 1, next_songs_[i], false, true, "[下一首] "});
             }
         };
+
         const bool online_queue = active_is_online_ && (!playing_queued_song_ || pre_queue_online_);
         const bool liked_preview = !online_queue && current_local_.url.empty() && !liked_songs_.empty();
+        if (!online_queue && !liked_preview && current_local_.url.starts_with("file://sdcard/") && !storage::sd_ready()) {
+            add_info(storage::sd_unavailable_message());
+            return;
+        }
+        const bool windowed_liked = online_queue && !using_liked_queue_ && !using_playlist_queue_ &&
+                                    voice_liked_total_ > 0 && play_mode_ != PlayMode::Shuffle;
+        const int base_offset = windowed_liked ? voice_liked_offset_ :
+            (online_queue && using_playlist_queue_ ? active_playlist_base_ : 0);
+        int total_count = 0;
+        bool has_more_remote = false;
+        bool has_prev_remote = false;
+        bool remote_loading = queue_anchoring_ || queue_window_loading_;
+
         if (online_queue || liked_preview) {
             const auto &songs = active_songs_.empty() || liked_preview ? liked_songs_ : active_songs_;
             const auto order = playback_order(static_cast<int>(songs.size()));
-            const auto current = std::find(order.begin(), order.end(), active_idx_);
-            const int cursor = static_cast<int>(current - order.begin());
-            const int start = current == order.end() ? 0 : cursor / kLikedFetchCount * kLikedFetchCount;
-            if (current == order.end()) add_next_songs();
-            for (int pos = start; pos < std::min(static_cast<int>(order.size()), start + kLikedFetchCount); ++pos) {
-                const int i = order[pos];
-                add_song_row(i, songs[i], on_queue_track_click, nullptr);
-                if (i == active_idx_) add_next_songs();
+            const auto current_it = std::find(order.begin(), order.end(), active_idx_);
+            entries.reserve(order.size() + next_songs_.size() + 1);
+            if (current_it == order.end()) push_next_songs();
+            for (int i : order) {
+                const bool is_cur = !playing_queued_song_ && active_is_online_ && i == active_idx_;
+                entries.push_back({i, songs[i], is_cur, true, nullptr});
+                if (i == active_idx_) push_next_songs();
+            }
+            const int extra = static_cast<int>(next_songs_.size()) + (playing_queued_song_ ? 1 : 0);
+            if (windowed_liked) {
+                total_count = std::max(voice_liked_total_, voice_liked_offset_ + static_cast<int>(songs.size())) + extra;
+                has_more_remote = (voice_liked_offset_ + static_cast<int>(songs.size())) < voice_liked_total_;
+                has_prev_remote = voice_liked_offset_ > 0;
+                remote_loading = remote_loading || voice_liked_loading_;
+            } else if (using_liked_queue_ || liked_preview) {
+                total_count = std::max(liked_total_, static_cast<int>(songs.size())) + extra;
+                has_more_remote = liked_has_more_;
+                remote_loading = remote_loading || liked_loading_;
+            } else if (using_playlist_queue_) {
+                total_count = std::max(active_playlist_total_, static_cast<int>(songs.size())) + extra;
+                has_more_remote = active_playlist_has_more_;
+                has_prev_remote = active_playlist_base_ > 0;
+                remote_loading = remote_loading || pl_tracks_loading_;
+            } else {
+                total_count = static_cast<int>(entries.size());
             }
         } else {
             constexpr std::string_view prefix = "file://sdcard/music/netease/";
@@ -2582,33 +3088,78 @@ void ScreenNetease::render_active_tab()
             }
             const auto order = playback_order(static_cast<int>(tracks.size()));
             const auto selected = std::find(tracks.begin(), tracks.end(), active_idx_);
-            const auto current = selected == tracks.end() ? order.end()
+            const auto current_it = selected == tracks.end() ? order.end()
                 : std::find(order.begin(), order.end(), static_cast<int>(selected - tracks.begin()));
-            const int start = current == order.end() ? 0
-                : static_cast<int>(current - order.begin()) / kLikedFetchCount * kLikedFetchCount;
-            if (current == order.end()) add_next_songs();
-            for (int pos = start; pos < std::min(static_cast<int>(order.size()), start + kLikedFetchCount); ++pos) {
-                const int i = tracks[order[pos]];
+            entries.reserve(order.size() + next_songs_.size() + 1);
+            if (current_it == order.end()) push_next_songs();
+            for (int pos : order) {
+                const int i = tracks[pos];
                 const auto &track = offline_songs_[i];
-                add_song_row(i, {.title = track.title, .artist = track.artist, .album = {}},
-                             on_queue_track_click, nullptr, i == active_idx_ && !playing_queued_song_);
-                if (i == active_idx_) add_next_songs();
+                const bool is_cur = !playing_queued_song_ && !active_is_online_ && i == active_idx_;
+                entries.push_back({i, {.title = track.title, .artist = track.artist, .album = {}}, is_cur, true, nullptr});
+                if (i == active_idx_) push_next_songs();
+            }
+            total_count = static_cast<int>(entries.size());
+        }
+
+        const int loaded_size = static_cast<int>(entries.size());
+        int current_pos = -1;
+        for (int i = 0; i < loaded_size; ++i) {
+            if (entries[i].is_current) {
+                current_pos = i;
+                break;
             }
         }
-        if (lv_obj_get_child_count(list_container_) == 0) add_info(liked_loading_ ? "正在加载…" : "播放队列为空");
+        if (queue_focus_current_) {
+            queue_view_start_ = current_pos >= 0 ? (current_pos / kLikedRows) * kLikedRows : 0;
+        }
+        const int max_start = loaded_size > 0 ? ((loaded_size - 1) / kLikedRows) * kLikedRows : 0;
+        queue_view_start_ = std::clamp((queue_view_start_ / kLikedRows) * kLikedRows, 0, max_start);
+        const int end = std::min(loaded_size, queue_view_start_ + kLikedRows);
+
+        const char *mode_txt = play_mode_ == PlayMode::SingleLoop ? "单曲循环"
+                             : (play_mode_ == PlayMode::Shuffle ? "随机播放" : "列表循环");
+        if (total_count > 0) {
+            lv_label_set_text_fmt(liked_meta_, "共 %d 首 · %s", total_count, mode_txt);
+            lv_obj_align(liked_meta_, LV_ALIGN_TOP_MID, 0, 77);
+            lv_obj_remove_flag(liked_meta_, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        for (int pos = queue_view_start_; pos < end; ++pos) {
+            const auto &ent = entries[pos];
+            const char *prefix = ent.prefix ? ent.prefix : offline_prefix_for(ent.song);
+            lv_obj_t *row = add_song_row(ent.click_idx, ent.song, ent.clickable ? on_queue_track_click : nullptr,
+                                         nullptr, ent.is_current, base_offset + pos + 1, prefix);
+            if (ent.is_current) queue_current_row_ = row;
+        }
+        if (remote_loading) add_info(queue_anchoring_ ? "正在定位当前歌曲…" : "正在加载…");
+        else if (loaded_size == 0) add_info(offline ? "暂无已保存的播放队列" : "播放队列为空");
+
+        const int pages = (std::max(total_count, base_offset + loaded_size) + kLikedRows - 1) / kLikedRows;
+        if (pages > 1) {
+            const int cur_page = std::clamp((base_offset + queue_view_start_) / kLikedRows + 1, 1, pages);
+            lv_obj_set_flag(liked_prev_, LV_OBJ_FLAG_HIDDEN,
+                            remote_loading || (queue_view_start_ == 0 && !has_prev_remote));
+            lv_obj_set_flag(liked_next_, LV_OBJ_FLAG_HIDDEN,
+                            remote_loading || (end >= loaded_size && !has_more_remote));
+            lv_label_set_text_fmt(liked_page_lbl_, "%d / %d", cur_page, pages);
+            lv_obj_center(liked_page_lbl_);
+            lv_obj_remove_flag(liked_nav_, LV_OBJ_FLAG_HIDDEN);
+        }
         return;
     }
 
     if (tab_ == Tab::Recent) {
         if (recent_plays_.empty()) add_info("暂无播放记录");
         for (int i = 0; i < static_cast<int>(recent_plays_.size()); ++i) {
-            add_song_row(i, recent_plays_[i], on_list_track_click, on_list_dl_click);
+            add_song_row(i, recent_plays_[i], on_list_track_click, on_list_dl_click,
+                         false, -1, offline_prefix_for(recent_plays_[i]));
         }
         return;
     }
 
     if (tab_ == Tab::Playlist || tab_ == Tab::Charts) {
-        if (!bound) {
+        if (confirmed_unbound) {
             add_info("使用在线歌单和同步功能需要绑定云端", kSub);
             make_clean_btn(list_container_, "去绑定云端", kNeRed, kNeRedPress, kText, &font_ui_14,
                            156, 36, on_ui_btn, this, BtnAct::OpenBind, nullptr, 18);
@@ -2618,7 +3169,15 @@ void ScreenNetease::render_active_tab()
             return;
         }
         if (!logged_in_) {
-            if (status_loading_) {
+            if (offline) {
+                add_info("当前无网络，请联网后登录网易云", kSub);
+                make_clean_btn(list_container_, "听已下载歌曲", kNeRed, kNeRedPress, kText, &font_ui_14,
+                               168, 38, on_ui_btn, this, BtnAct::TabOffline, nullptr, 19);
+            } else if (!bound) {
+                add_info("正在连接云端...", kSub);
+                make_clean_btn(list_container_, "听已下载歌曲", kSurface, kSurfHi, kText, &font_ui_14,
+                               168, 36, on_ui_btn, this, BtnAct::TabOffline, nullptr, 18);
+            } else if (status_loading_) {
                 add_info("正在同步网易云账号...", kSub);
             } else {
                 add_info(last_error_.empty() ? "扫码登录即可听喜欢的歌单" : last_error_.c_str(), kSub);
@@ -2635,15 +3194,20 @@ void ScreenNetease::render_active_tab()
             const int size = static_cast<int>(liked_songs_.size());
             const int end = std::min(size, liked_view_start_ + kLikedRows);
             if (liked_total_ > 0) {
-                lv_label_set_text_fmt(liked_meta_, "%d 首", liked_total_);
+                lv_label_set_text_fmt(liked_meta_, offline ? "%d 首 · 离线缓存" : "%d 首", liked_total_);
                 lv_obj_align(liked_meta_, LV_ALIGN_TOP_MID, 0, 77);
                 lv_obj_remove_flag(liked_meta_, LV_OBJ_FLAG_HIDDEN);
             }
             for (int i = liked_view_start_; i < end; ++i) {
-                add_song_row(i, liked_songs_[i], on_list_track_click, nullptr);
+                add_song_row(i, liked_songs_[i], on_list_track_click, nullptr,
+                             false, -1, offline_prefix_for(liked_songs_[i]));
             }
             if (liked_loading_) add_info("正在加载…");
-            else if (!last_error_.empty()) add_info(last_error_.c_str());
+            else if (size == 0 && offline) {
+                add_info("当前无网络，暂无已缓存歌单");
+                make_clean_btn(list_container_, "听已下载歌曲", kSurface, kSurfHi, kText, &font_ui_14,
+                               156, 34, on_ui_btn, this, BtnAct::TabOffline, nullptr, 17);
+            } else if (!last_error_.empty()) add_info(last_error_.c_str());
             else if (size == 0 && !liked_has_more_) add_info("暂无我喜欢的音乐");
             const int pages = (std::max(liked_total_, size) + kLikedRows - 1) / kLikedRows;
             if (pages > 1) {
@@ -2657,14 +3221,20 @@ void ScreenNetease::render_active_tab()
             if (daily_loading_ && daily_songs_.empty()) {
                 add_info("正在加载每日推荐...", kSub);
             } else if (daily_songs_.empty()) {
-                add_info(last_error_.empty() ? "暂无每日推荐歌曲" : last_error_.c_str(), kSub);
+                add_info(offline ? "当前无网络，每日推荐需要联网"
+                                 : (last_error_.empty() ? "暂无每日推荐歌曲" : last_error_.c_str()), kSub);
+                if (offline) {
+                    make_clean_btn(list_container_, "听已下载歌曲", kSurface, kSurfHi, kText, &font_ui_14,
+                                   156, 34, on_ui_btn, this, BtnAct::TabOffline, nullptr, 17);
+                }
             } else {
                 const int size = static_cast<int>(daily_songs_.size());
                 const int start = std::min(daily_view_start_, (size - 1) / kLikedRows * kLikedRows);
                 const int end = std::min(size, start + kLikedRows);
                 daily_view_start_ = start;
                 for (int i = start; i < end; ++i) {
-                    add_song_row(i, daily_songs_[i], on_list_track_click, nullptr);
+                    add_song_row(i, daily_songs_[i], on_list_track_click, nullptr,
+                                 false, -1, offline_prefix_for(daily_songs_[i]));
                 }
                 if (size > kLikedRows) {
                     lv_obj_set_flag(liked_prev_, LV_OBJ_FLAG_HIDDEN, start == 0);
@@ -2680,7 +3250,13 @@ void ScreenNetease::render_active_tab()
             if ((chart_tab ? charts_loading_ : playlists_loading_) && lists.empty()) {
                 add_info("正在获取歌单列表...", kSub);
             } else if (lists.empty()) {
-                add_info(last_error_.empty() ? (chart_tab ? "暂无排行榜" : "暂无歌单") : last_error_.c_str(), kSub);
+                const char *fallback = offline ? (chart_tab ? "当前无网络，排行榜需要联网" : "当前无网络，我的歌单需要联网")
+                                               : (chart_tab ? "暂无排行榜" : "暂无歌单");
+                add_info(offline || last_error_.empty() ? fallback : last_error_.c_str(), kSub);
+                if (offline) {
+                    make_clean_btn(list_container_, "听已下载歌曲", kSurface, kSurfHi, kText, &font_ui_14,
+                                   156, 34, on_ui_btn, this, BtnAct::TabOffline, nullptr, 17);
+                }
             } else {
                 for (int i = 0; i < static_cast<int>(lists.size()); ++i) {
                     const auto &pl = lists[i];
@@ -2734,10 +3310,12 @@ void ScreenNetease::render_active_tab()
             if (pl_tracks_loading_ && pl_tracks_.empty()) {
                 add_info("正在加载歌单曲目...", kSub);
             } else if (pl_tracks_.empty()) {
-                add_info(last_error_.empty() ? "歌单暂无歌曲" : last_error_.c_str(), kSub);
+                add_info(offline ? "当前无网络，需联网加载歌单"
+                                 : (last_error_.empty() ? "歌单暂无歌曲" : last_error_.c_str()), kSub);
             } else {
                 for (int i = 0; i < static_cast<int>(pl_tracks_.size()); ++i) {
-                    add_song_row(i, pl_tracks_[i], on_list_track_click, on_list_dl_click);
+                    add_song_row(i, pl_tracks_[i], on_list_track_click, on_list_dl_click,
+                                 false, -1, offline_prefix_for(pl_tracks_[i]));
                 }
                 if (pl_has_more_) {
                     make_clean_btn(list_container_, pl_tracks_loading_ ? "加载中..." : "加载更多",
@@ -2751,11 +3329,31 @@ void ScreenNetease::render_active_tab()
     }
 
     if (tab_ == Tab::Search) {
-        if (!bound || !logged_in_) {
-            add_info(!bound ? "请先绑定云端使用网易云搜歌" : "请先扫码登录网易云账号", kSub);
-            make_clean_btn(list_container_, !bound ? "去绑定云端" : "扫码登录网易云", kNeRed, kNeRedPress, kText,
-                           &font_ui_14, 168, 36, on_ui_btn, this, !bound ? BtnAct::OpenBind : BtnAct::StartQr,
-                           nullptr, 18);
+        if (offline) {
+            add_info("当前无网络，搜歌需要联网", kSub);
+            make_clean_btn(list_container_, "听已下载歌曲", kSurface, kSurfHi, kText, &font_ui_14,
+                           168, 36, on_ui_btn, this, BtnAct::TabOffline, nullptr, 18);
+            update_now_playing_pill();
+            return;
+        }
+        if (confirmed_unbound) {
+            add_info("请先绑定云端使用网易云搜歌", kSub);
+            make_clean_btn(list_container_, "去绑定云端", kNeRed, kNeRedPress, kText,
+                           &font_ui_14, 168, 36, on_ui_btn, this, BtnAct::OpenBind, nullptr, 18);
+            update_now_playing_pill();
+            return;
+        }
+        if (!bound) {
+            add_info("正在连接云端...", kSub);
+            make_clean_btn(list_container_, "听已下载歌曲", kSurface, kSurfHi, kText,
+                           &font_ui_14, 168, 36, on_ui_btn, this, BtnAct::TabOffline, nullptr, 18);
+            update_now_playing_pill();
+            return;
+        }
+        if (!logged_in_) {
+            add_info("请先扫码登录网易云账号", kSub);
+            make_clean_btn(list_container_, "扫码登录网易云", kNeRed, kNeRedPress, kText,
+                           &font_ui_14, 168, 36, on_ui_btn, this, BtnAct::StartQr, nullptr, 18);
             update_now_playing_pill();
             return;
         }
@@ -2883,13 +3481,18 @@ void ScreenNetease::render_active_tab()
         lv_obj_set_style_text_color(nick, col(kText), 0);
         lv_label_set_text(nick, nickname_.empty() ? "网易云用户" : nickname_.c_str());
         add_info(vip_type_ > 0 ? "黑胶VIP" : "普通账号", vip_type_ > 0 ? kNeGold : kSub);
+        if (offline) add_info("当前离线 · 使用已缓存账号", kDim);
         make_clean_btn(list_container_, "退出网易云", 0x44212F, kNeRed, kText, &font_ui_14,
                        168, 42, on_ui_btn, this, BtnAct::ShowLogout, nullptr, 14);
         return;
     }
 
-    const char *account = !bound ? "绑定云端" : (logged_in_ ? "网易云账号" : "扫码登录");
-    add_browse_row(WI_MUSIC, account, bound ? BtnAct::OpenProfile : BtnAct::OpenBind);
+    const char *account = logged_in_ ? "网易云账号"
+                        : confirmed_unbound ? "绑定云端"
+                        : offline ? "网易云账号 (离线)"
+                        : !bound ? "连接云端中" : "扫码登录";
+    const BtnAct account_act = (logged_in_ || offline || bound) ? BtnAct::OpenProfile : BtnAct::OpenBind;
+    add_browse_row(WI_MUSIC, account, account_act);
     if (logged_in_) {
         auto *nick = lv_label_create(list_container_);
         lv_obj_set_width(nick, 208);
@@ -2898,6 +3501,7 @@ void ScreenNetease::render_active_tab()
         lv_obj_set_style_text_font(nick, &font_ui_20, 0);
         lv_obj_set_style_text_color(nick, col(kText), 0);
         lv_label_set_text(nick, nickname_.c_str());
+        if (offline) add_info("当前离线 · 显示已缓存账号", kDim);
     }
     add_browse_row(WI_MUSIC, watch_config::get().netease_high_quality ? "音质 · 高" : "音质 · 标准", BtnAct::ToggleQuality);
     if (watch_config::get().netease_high_quality) add_browse_row(WI_REFRESH, "缓存音乐品质", BtnAct::CacheQuality);
@@ -2950,7 +3554,7 @@ void ScreenNetease::rebuild_search_results()
         lv_obj_t *tl = lv_label_create(row);
         lv_obj_set_style_text_font(tl, &font_ui_20, 0);
         lv_obj_set_style_text_color(tl, col(cur ? kNeCrimson : kText), 0);
-        lv_obj_set_width(tl, 164);
+        lv_obj_set_size(tl, 164, 24);
         lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
         lv_label_set_text(tl, ct.empty() ? "未知歌曲" : ct.c_str());
         lv_obj_set_pos(tl, 12, 6);
@@ -2958,7 +3562,7 @@ void ScreenNetease::rebuild_search_results()
         lv_obj_t *al = lv_label_create(row);
         lv_obj_set_style_text_font(al, &font_ui_14, 0);
         lv_obj_set_style_text_color(al, col(kSub), 0);
-        lv_obj_set_width(al, 164);
+        lv_obj_set_size(al, 164, 18);
         lv_label_set_long_mode(al, LV_LABEL_LONG_DOT);
         lv_label_set_text(al, ca.empty() ? "网易云音乐" : ca.c_str());
         lv_obj_set_pos(al, 12, 32);
@@ -2984,8 +3588,9 @@ void ScreenNetease::update_heart_icon(bool liked)
 void ScreenNetease::refresh_current_favorite()
 {
     const int64_t id = current_online_.id;
-    if (!active_is_online_ || id <= 0 || !logged_in_ || !status_received_ || status_loading_ || liked_loading_ ||
-        like_pending_id_ > 0 || buffering_ || player_resolving_ ||
+    const bool anchor = using_liked_queue_ && active_idx_ < 0 && !playing_queued_song_;
+    if (!active_is_online_ || id <= 0 || !logged_in_ || (!status_received_ && !anchor) ||
+        status_loading_ || liked_loading_ || like_pending_id_ > 0 || buffering_ || player_resolving_ ||
         !watch_cloud::CloudClient::get_instance().snapshot().connected) return;
     const int64_t now = esp_timer_get_time();
     if (id == liked_check_song_ && now < liked_check_due_us_) return;
@@ -2995,8 +3600,13 @@ void ScreenNetease::refresh_current_favorite()
     const auto gen = req_gen_;
     const auto generation = gen->load(std::memory_order_acquire);
     const int64_t uid = ne_uid_;
-    const bool anchor = using_liked_queue_ && active_idx_ < 0 && !playing_queued_song_;
-    Display::get_instance().post_backend_task([this, gen, generation, request, uid, id, anchor] {
+    if (anchor) {
+        queue_anchoring_ = true;
+        if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu && tab_ == Tab::Queue) {
+            rebuild_active_tab();
+        }
+    }
+    const bool posted = Display::get_instance().post_backend_task([this, gen, generation, request, uid, id, anchor] {
         if (gen->load(std::memory_order_acquire) != generation) return;
         std::vector<OnlineSong> page;
         int offset = 0, total = 0;
@@ -3009,11 +3619,23 @@ void ScreenNetease::refresh_current_favorite()
         } else {
             liked = !order_local_favorites({id}, &ok).empty();
         }
-        if (!ok) return;
+        if (!ok && !anchor) return;
         Display::get_instance().send_display_task(
-            [this, gen, generation, request, uid, id, liked, offset, total, page = std::move(page)]() mutable {
-                if (gen->load(std::memory_order_acquire) != generation || request != liked_check_generation_ ||
-                    ne_uid_ != uid || !logged_in_ || !active_is_online_ || current_online_.id != id) return;
+            [this, gen, generation, request, uid, id, anchor, ok, liked, offset, total, page = std::move(page)]() mutable {
+                if (gen->load(std::memory_order_acquire) != generation || request != liked_check_generation_) return;
+                if (anchor) queue_anchoring_ = false;
+                if (ne_uid_ != uid || !logged_in_ || !active_is_online_ || current_online_.id != id) {
+                    if (anchor && is_active_.load(std::memory_order_acquire) && view_ == View::Menu && tab_ == Tab::Queue) {
+                        rebuild_active_tab();
+                    }
+                    return;
+                }
+                if (!ok) {
+                    if (anchor && is_active_.load(std::memory_order_acquire) && view_ == View::Menu && tab_ == Tab::Queue) {
+                        rebuild_active_tab();
+                    }
+                    return;
+                }
                 liked_check_due_us_ = esp_timer_get_time() + 60000000LL;
                 const bool changed = current_online_.liked != liked;
                 set_song_liked_local(id, liked);
@@ -3022,14 +3644,22 @@ void ScreenNetease::refresh_current_favorite()
                     active_songs_ = std::move(page);
                     const auto song = std::find_if(active_songs_.begin(), active_songs_.end(),
                         [id](const OnlineSong &item) { return item.id == id; });
-                    active_idx_ = static_cast<int>(song - active_songs_.begin());
+                    active_idx_ = song == active_songs_.end() ? -1 : static_cast<int>(song - active_songs_.begin());
                     using_liked_queue_ = false;
                     voice_liked_offset_ = offset;
-                    voice_liked_total_ = total;
-                    if (view_ == View::Menu && tab_ == Tab::Queue) rebuild_active_tab();
+                    voice_liked_total_ = std::max(total, offset + static_cast<int>(active_songs_.size()));
+                    current_liked_global_idx_ = active_idx_ >= 0 ? offset + active_idx_ : -1;
+                    save_playback_queue();
+                    if (view_ == View::Menu && tab_ == Tab::Queue) {
+                        queue_focus_current_ = true;
+                        rebuild_active_tab();
+                    }
+                } else if (anchor && view_ == View::Menu && tab_ == Tab::Queue) {
+                    rebuild_active_tab();
                 }
             });
     });
+    if (!posted && anchor) queue_anchoring_ = false;
 }
 
 void ScreenNetease::update_player_ui()
@@ -3040,7 +3670,8 @@ void ScreenNetease::update_player_ui()
     const std::string clean_t = watch_ui::sanitize_text(raw_t, &font_ui_20);
     const std::string clean_a = watch_ui::sanitize_text(raw_a, &font_ui_14);
     const char *empty_title = status_loading_ || (logged_in_ && liked_loading_) ? "正在载入"
-                            : logged_in_ ? "暂无喜欢的歌曲" : "登录网易云";
+                            : logged_in_ ? "暂无喜欢的歌曲"
+                            : !is_network_available() ? "当前无网络" : "登录网易云";
     const char *t_str = clean_t.empty() ? empty_title : clean_t.c_str();
     const char *a_str = clean_a.c_str();
     if (std::strcmp(lv_label_get_text(p_title_lbl_), t_str) != 0) lv_label_set_text(p_title_lbl_, t_str);
@@ -3051,49 +3682,19 @@ void ScreenNetease::update_player_ui()
         lv_label_set_text(p_artist_lbl_, artist.c_str());
     }
 
-    if (p_badge_lbl_) {
-        std::string badge;
-        bool show_lyric = false;
-        if (interruption_epoch_ && view_ == View::Player && is_active_.load()) {
-            const auto snap = media::MusicSession::get_instance().snapshot(false);
-            if (snap.session_epoch != interruption_epoch_ || snap.explicitly_stopped ||
-                    snap.source != media::MusicSource::Netease || snap.state != media::PlayStatus::Idle ||
-                    !active_is_online_ || current_online_.id != snap.netease_song_id) {
-                interruption_epoch_ = 0;
-            } else if (!player_resolving_ && !buffering_) {
-                badge = "播放中断，点按重试";
-                interruption_seen_ = true;
-            }
-        }
-        if (buffering_) {
-            char bbuf[28];
-            if (buffer_percent_ > 0) snprintf(bbuf, sizeof(bbuf), "缓冲中 %d%%", buffer_percent_);
-            else snprintf(bbuf, sizeof(bbuf), "正在缓冲...");
-            badge = bbuf;
-        } else if (badge.empty() && (player_resolving_ || (!player_note_.empty() && player_note_ != "网易云直连" &&
-                   player_note_ != "云端代理" && player_note_ != "已缓存" && player_note_ != "已下载"))) {
-            badge = watch_ui::sanitize_text(player_note_, &font_ui_14);
-        }
-        if (badge.empty() && !lyrics_.empty()) {
-            show_lyric = lyric_synced_ && active_lyric_idx_ >= 0 && active_lyric_idx_ < static_cast<int>(lyrics_.size());
-            badge = show_lyric ? lyrics_[active_lyric_idx_].text : "查看歌词";
-        }
-        const auto mode = show_lyric ? LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_CLIP;
-        if (lv_label_get_long_mode(p_badge_lbl_) != mode) {
-            lv_label_set_long_mode(p_badge_lbl_, mode);
-        }
-        lv_obj_set_flag(p_badge_lbl_, LV_OBJ_FLAG_HIDDEN, badge.empty());
-        if (!badge.empty() && std::strcmp(lv_label_get_text(p_badge_lbl_), badge.c_str()) != 0) {
-            lv_label_set_text(p_badge_lbl_, badge.c_str());
-        }
-    }
+    update_player_lyric_only();
 
     if (play_btn_lbl_) {
         const char *ic = (play_state_ == 1 || buffering_) ? WI_PAUSE : WI_PLAY;
         if (std::strcmp(lv_label_get_text(play_btn_lbl_), ic) != 0) lv_label_set_text(play_btn_lbl_, ic);
     }
 
-    if (like_btn_) lv_obj_set_flag(like_btn_, LV_OBJ_FLAG_HIDDEN, !active_is_online_ || current_online_.id <= 0);
+    if (like_btn_) {
+        const bool hide_like = !active_is_online_ || current_online_.id <= 0;
+        if (lv_obj_has_flag(like_btn_, LV_OBJ_FLAG_HIDDEN) != hide_like) {
+            lv_obj_set_flag(like_btn_, LV_OBJ_FLAG_HIDDEN, hide_like);
+        }
+    }
     if (active_is_online_ && current_online_.id > 0) {
         update_heart_icon(is_song_liked(current_online_.id));
         refresh_current_favorite();
@@ -3102,11 +3703,54 @@ void ScreenNetease::update_player_ui()
     if (more_open_) set_more_popup(true);
 }
 
+void ScreenNetease::update_player_lyric_only()
+{
+    if (!p_badge_lbl_) return;
+    std::string badge;
+    uint32_t dur_ms = 0;
+    if (interruption_epoch_ && view_ == View::Player && is_active_.load()) {
+        const auto snap = media::MusicSession::get_instance().snapshot(false);
+        if (snap.session_epoch != interruption_epoch_ || snap.explicitly_stopped ||
+                snap.source != media::MusicSource::Netease || snap.state != media::PlayStatus::Idle ||
+                !active_is_online_ || current_online_.id != snap.netease_song_id) {
+            interruption_epoch_ = 0;
+        } else if (!player_resolving_ && !buffering_) {
+            badge = "播放中断，点按重试";
+            interruption_seen_ = true;
+        }
+    }
+    if (buffering_) {
+        char bbuf[28];
+        if (buffer_percent_ > 0) snprintf(bbuf, sizeof(bbuf), "缓冲中 %d%%", buffer_percent_);
+        else snprintf(bbuf, sizeof(bbuf), "正在缓冲...");
+        badge = bbuf;
+    } else if (badge.empty() && (player_resolving_ || (!player_note_.empty() && player_note_ != "网易云直连" &&
+               player_note_ != "云端代理" && player_note_ != "已缓存" && player_note_ != "已下载"))) {
+        badge = watch_ui::sanitize_text(player_note_, &font_ui_14);
+    }
+    if (badge.empty() && !lyrics_.empty()) {
+        const bool show_lyric = lyric_synced_ && active_lyric_idx_ >= 0 &&
+                                active_lyric_idx_ < static_cast<int>(lyrics_.size());
+        if (show_lyric) {
+            badge = watch_ui::sanitize_text(lyrics_[active_lyric_idx_].text, &font_ui_14);
+            dur_ms = lyric_line_duration_ms(active_lyric_idx_);
+        } else {
+            badge = "查看歌词";
+        }
+    }
+    if (lv_obj_has_flag(p_badge_lbl_, LV_OBJ_FLAG_HIDDEN) != badge.empty()) {
+        lv_obj_set_flag(p_badge_lbl_, LV_OBJ_FLAG_HIDDEN, badge.empty());
+    }
+    watch_ui::set_lyric_line(p_badge_lbl_, badge.c_str(), true, dur_ms);
+}
+
 void ScreenNetease::update_player_progress()
 {
     if (!progress_bar_) return;
     const bool local_file = current_play_url_.starts_with("file://");
-    lv_obj_set_flag(progress_bar_, LV_OBJ_FLAG_HIDDEN, !local_file);
+    if (lv_obj_has_flag(progress_bar_, LV_OBJ_FLAG_HIDDEN) != !local_file) {
+        lv_obj_set_flag(progress_bar_, LV_OBJ_FLAG_HIDDEN, !local_file);
+    }
     const bool seekable = can_seek_current_track();
     if (!seekable) progress_dragging_ = false;
     if (seekable != lv_obj_has_flag(progress_bar_, LV_OBJ_FLAG_CLICKABLE)) {
@@ -3142,8 +3786,9 @@ void ScreenNetease::update_lyrics_ui(bool rebuild_labels)
 
     lv_obj_set_flag(lyrics_empty_lbl_, LV_OBJ_FLAG_HIDDEN, !lyrics_.empty());
     if (lyrics_.empty()) lv_label_set_text(lyrics_empty_lbl_,
-        lyric_loading_ ? "正在加载歌词…" : lyric_request_failed_ ? "歌词暂时无法加载" :
-        lyric_instrumental_ ? "纯音乐" : "暂无歌词");
+        lyric_loading_ ? "正在加载歌词…"
+        : lyric_request_failed_ ? (is_network_available() ? "歌词暂时无法加载" : "当前无网络，暂无缓存歌词")
+        : lyric_instrumental_ ? "纯音乐" : "暂无歌词");
     if (rebuild_labels) {
         std::fill(std::begin(lyric_rendered_indices_), std::end(lyric_rendered_indices_), -1);
         const int intervals = std::max(0, static_cast<int>(lyrics_.size()) - 1);
@@ -3177,14 +3822,16 @@ void ScreenNetease::update_visible_lyrics()
         if (lyric_rendered_indices_[slot] != index || lyric_rendered_active_[slot] != active) {
             lv_point_t size{};
             const auto *font = active ? &font_ui_20 : &font_ui_14;
-            lv_text_get_size(&size, text.c_str(), font, 0, 0, kLyricTextWidth, LV_TEXT_FLAG_NONE);
+            std::string shown = watch_ui::sanitize_text(text, font);
+            lv_text_get_size(&size, shown.c_str(), font, 0, 0, kLyricTextWidth, LV_TEXT_FLAG_NONE);
             if (active && size.y > lv_font_get_line_height(font)) {
                 font = &font_ui_14;
-                lv_text_get_size(&size, text.c_str(), font, 0, 0, kLyricTextWidth, LV_TEXT_FLAG_NONE);
+                shown = watch_ui::sanitize_text(text, font);
+                lv_text_get_size(&size, shown.c_str(), font, 0, 0, kLyricTextWidth, LV_TEXT_FLAG_NONE);
             }
             lv_obj_set_style_text_font(label, font, LV_PART_MAIN);
             lv_obj_set_height(label, std::min<int32_t>(size.y, kLyricPitch));
-            lv_label_set_text(label, text.c_str());
+            lv_label_set_text(label, shown.c_str());
             lyric_rendered_indices_[slot] = index;
             lyric_rendered_active_[slot] = active;
         }
@@ -3204,6 +3851,51 @@ void ScreenNetease::center_active_lyric()
     lv_obj_scroll_to_y(lyrics_scroll_, target, LV_ANIM_ON);
 }
 
+void ScreenNetease::set_elapsed_anchor(uint32_t elapsed_ms, bool running)
+{
+    elapsed_anchor_ms_ = elapsed_ms;
+    elapsed_anchor_us_ = esp_timer_get_time();
+    elapsed_anchor_running_ = running;
+}
+
+uint32_t ScreenNetease::current_playback_elapsed_ms() const
+{
+    if (elapsed_anchor_running_ && play_state_ == 1 && !buffering_ && !progress_dragging_ && elapsed_anchor_us_ > 0) {
+        const int64_t delta_ms = std::clamp<int64_t>((esp_timer_get_time() - elapsed_anchor_us_) / 1000LL, 0LL, 1500LL);
+        return elapsed_anchor_ms_ + static_cast<uint32_t>(delta_ms);
+    }
+    return local_elapsed_ms_;
+}
+
+uint32_t ScreenNetease::lyric_line_duration_ms(int idx) const
+{
+    if (!lyric_synced_ || idx < 0 || idx >= static_cast<int>(lyrics_.size())) return 0;
+    if (idx + 1 < static_cast<int>(lyrics_.size()) && lyrics_[idx + 1].time_ms > lyrics_[idx].time_ms) {
+        return lyrics_[idx + 1].time_ms - lyrics_[idx].time_ms;
+    }
+    if (local_duration_ms_ > lyrics_[idx].time_ms) {
+        return local_duration_ms_ - lyrics_[idx].time_ms;
+    }
+    return 0;
+}
+
+void ScreenNetease::update_lyric_tick_timer()
+{
+    const bool want = (play_state_ == 1 && !buffering_ && lyric_synced_ && !lyrics_.empty());
+    if (want) {
+        if (!lyric_tick_timer_) {
+            lyric_tick_timer_ = lv_timer_create([](lv_timer_t *tm) {
+                auto *self = static_cast<ScreenNetease *>(lv_timer_get_user_data(tm));
+                if (self) self->sync_active_lyric_line();
+            }, 80, this);
+        } else {
+            lv_timer_resume(lyric_tick_timer_);
+        }
+    } else if (lyric_tick_timer_) {
+        lv_timer_pause(lyric_tick_timer_);
+    }
+}
+
 void ScreenNetease::sync_active_lyric_line()
 {
     int next_idx = -1;
@@ -3211,7 +3903,7 @@ void ScreenNetease::sync_active_lyric_line()
         if (!lyric_synced_) {
             next_idx = 0;
         } else {
-            const uint32_t t = local_elapsed_ms_ + 200;
+            const uint32_t t = current_playback_elapsed_ms() + 180;
             for (int i = 0; i < static_cast<int>(lyrics_.size()); ++i) {
                 if (lyrics_[i].time_ms <= t) next_idx = i;
                 else break;
@@ -3224,10 +3916,11 @@ void ScreenNetease::sync_active_lyric_line()
     const bool liked = (sid > 0) && is_song_liked(sid);
     const std::string line = (lyric_synced_ && next_idx >= 0 && next_idx < static_cast<int>(lyrics_.size()))
                            ? lyrics_[next_idx].text : "";
-    media::MusicSession::get_instance().note_netease_meta(sid, liked, line);
+    const uint32_t dur_ms = line.empty() ? 0u : lyric_line_duration_ms(next_idx);
+    media::MusicSession::get_instance().note_netease_meta(sid, liked, line, dur_ms);
     if (is_active_.load(std::memory_order_acquire)) {
         if (view_ == View::Lyrics) update_lyrics_ui(false);
-        else if (view_ == View::Player) update_player_ui();
+        else if (view_ == View::Player) update_player_lyric_only();
     }
 }
 
@@ -3325,6 +4018,14 @@ void ScreenNetease::schedule_hw_recognize()
 
 void ScreenNetease::run_hw_recognize()
 {
+    if (!is_network_available()) {
+        if (hw_hint_lbl_) {
+            lv_label_set_text(hw_hint_lbl_, "当前无网络，手写识别需联网");
+            lv_obj_remove_flag(hw_hint_lbl_, LV_OBJ_FLAG_HIDDEN);
+        }
+        show_toast("当前无网络，手写搜歌需联网");
+        return;
+    }
     if (hw_strokes_.empty() || hw_recognizing_.exchange(true, std::memory_order_acq_rel)) return;
     if (hw_hint_lbl_) {
         lv_label_set_text(hw_hint_lbl_, "识别中...");
@@ -3407,6 +4108,13 @@ void ScreenNetease::run_pinyin_query()
 {
     if (kb_pinyin_.empty()) {
         clear_pinyin_buffer();
+        return;
+    }
+    if (!is_network_available()) {
+        if (py_hint_lbl_) {
+            lv_label_set_text(py_hint_lbl_, "当前无网络，拼音联想需联网");
+            lv_obj_remove_flag(py_hint_lbl_, LV_OBJ_FLAG_HIDDEN);
+        }
         return;
     }
     if (py_hint_lbl_) {
@@ -3525,6 +4233,11 @@ void ScreenNetease::set_voice_ui_state(int mode, const char *status)
 
 void ScreenNetease::start_voice_search_hold()
 {
+    if (!is_network_available()) {
+        set_voice_ui_state(3, "当前无网络，需联网搜歌");
+        show_toast("当前无网络，搜歌需要联网");
+        return;
+    }
     if (voice_holding_) return;
     if (voice_reset_timer_) {
         lv_timer_delete(voice_reset_timer_);
@@ -3761,37 +4474,337 @@ void ScreenNetease::close_song_actions()
     action_song_ = {};
 }
 
-void ScreenNetease::load_local_caches()
+namespace {
+namespace ne_state = media::netease_offline;
+
+ne_state::CloudBindingState cache_binding()
 {
-    if (local_caches_loaded_) return;
-    local_caches_loaded_ = true;
+    const auto snap = watch_cloud::CloudClient::get_instance().snapshot();
+    const auto cfg = watch_config::get();
+    media::netease_offline::CloudBindingState st{};
+    st.wifi_connected = AI_Agents::get_instance().is_wifi_connected();
+    st.internet_offline = snap.internet_offline;
+    st.cloud_connected = snap.connected;
+    st.bound = snap.bound;
+    st.binding_verified = snap.binding_verified;
+    st.unbind_pending = snap.unbind_pending;
+    st.binding_generation = snap.binding_generation;
+    st.pending_unbind_generation = cfg.pending_unbind_generation;
+    st.owner = snap.owner;
+    return st;
+}
+
+// StorageIO serializes these files. Reject old jobs even when a later login
+// uses the same NetEase uid, or a replacement card contains identical names.
+enum SessionFile : unsigned { ProfileFile, QueueFile, PlayedFile, LikedFile, SessionFileCount };
+constexpr const char *kSessionFiles[] = {"netease_profile.json", "netease_queue.json",
+                                         "netease_played.json", "netease_liked.json"};
+std::atomic<uint32_t> account_revision{0};
+ne_state::CloudBindingState qr_binding; // Display thread only, alongside the active QR key.
+std::atomic<uint32_t> cache_writes[SessionFileCount]{};
+
+bool owns_document(const cJSON *doc, const ne_state::CachedProfileMeta &who)
+{
+    return who.uid > 0 && who.binding_generation >= 0 && !who.owner.empty() &&
+           cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(doc, "uid")) == static_cast<double>(who.uid) &&
+           cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(doc, "binding")) == who.binding_generation &&
+           json_str(doc, "owner") == who.owner;
+}
+
+void tag_account(cJSON *doc, const ne_state::CachedProfileMeta &who)
+{
+    cJSON_AddNumberToObject(doc, "uid", static_cast<double>(who.uid));
+    if (who.uid > 0) {
+        cJSON_AddStringToObject(doc, "owner", who.owner.c_str());
+        cJSON_AddNumberToObject(doc, "binding", who.binding_generation);
+    }
+}
+
+struct SessionCacheTask {
+    const uint32_t card = storage::sd_generation();
+    const uint32_t revision = account_revision.load();
+
+    bool current() const { return card == storage::sd_generation() && revision == account_revision.load(); }
+};
+
+bool save_session_file(SessionFile file, ne_state::CachedProfileMeta who, std::string json)
+{
+    if (!storage::sd_ready()) return false;
+    if ((file != QueueFile || who.uid != 0) && !ne_state::should_accept_cached_profile(cache_binding(), who)) return false;
+    const SessionCacheTask job;
+    const auto seq = ++cache_writes[file];
+    return Display::get_instance().send_storage_task([job, file, seq, who = std::move(who), json = std::move(json)] {
+        if (file == QueueFile || file == PlayedFile) {
+            for (int wait = 0; wait < 20 && Display::get_instance().is_interaction_busy(); ++wait) {
+                if (seq != cache_writes[file].load()) return;
+                vTaskDelay(pdMS_TO_TICKS(15));
+            }
+        }
+        storage::SdAccess sd;
+        if (!sd || job.card != storage::sd_generation() || seq != cache_writes[file].load()) return;
+        if (file != QueueFile || who.uid != 0) {
+            const auto now = cache_binding();
+            if (!job.current() || !ne_state::should_accept_cached_profile(now, who)) return;
+        }
+        media::netease_cache::save_cached_file(kSessionFiles[file], json);
+    });
+}
+
+void remove_session_files(ne_state::CachedProfileMeta who)
+{
+    if (who.uid <= 0 || who.owner.empty() || who.binding_generation < 0 || !storage::sd_ready()) return;
+    const SessionCacheTask job;
+    std::array<uint32_t, SessionFileCount> writes;
+    for (unsigned i = 0; i < writes.size(); ++i) writes[i] = cache_writes[i].load();
+    Display::get_instance().send_storage_task([job, writes, who = std::move(who)] {
+        storage::SdAccess sd;
+        if (!sd || !job.current()) return;
+        for (unsigned i = 0; i < writes.size(); ++i) {
+            std::string json;
+            if (writes[i] != cache_writes[i].load() ||
+                !media::netease_cache::load_cached_file(kSessionFiles[i], json)) continue;
+            cJSON *doc = cJSON_ParseWithOpts(json.c_str(), nullptr, true);
+            const bool owned = doc && owns_document(doc, who);
+            cJSON_Delete(doc);
+            if (owned && job.current() && writes[i] == cache_writes[i].load()) {
+                media::netease_cache::remove_cached_file(kSessionFiles[i]);
+            }
+        }
+    });
+}
+} // namespace
+
+media::netease_offline::CloudBindingState ScreenNetease::cloud_binding_state() const
+{
+    return cache_binding();
+}
+
+bool ScreenNetease::is_network_available() const
+{
+    return media::netease_offline::is_network_available(cloud_binding_state());
+}
+
+bool ScreenNetease::is_song_cached(int64_t song_id) const
+{
+    if (song_id <= 0) return false;
+    return storage::sd_ready() && std::binary_search(cached_song_ids_.begin(), cached_song_ids_.end(), song_id);
+}
+
+void ScreenNetease::purge_cached_session(bool delete_files)
+{
+    const ne_state::CachedProfileMeta victim{ne_uid_, cached_profile_binding_, cached_profile_owner_};
+    ++account_revision;
+    logged_in_ = false;
+    ne_uid_ = 0;
+    nickname_.clear();
+    vip_type_ = 0;
+    liked_total_ = 0;
+    liked_etag_.clear();
+    liked_songs_.clear();
+    liked_ids_.clear();
+    liked_next_offset_ = 0;
+    liked_view_start_ = 0;
+    liked_has_more_ = false;
+    daily_songs_.clear();
+    user_playlists_.clear();
+    charts_.clear();
+    pl_tracks_.clear();
+    recent_plays_.clear();
+    active_songs_.clear();
+    next_songs_.clear();
+    playing_queued_song_ = false;
+    pre_queue_online_ = false;
+    pre_queue_song_ = {};
+    active_idx_ = -1;
+    using_liked_queue_ = true;
+    using_playlist_queue_ = false;
+    active_playlist_id_ = 0;
+    active_playlist_name_.clear();
+    active_playlist_total_ = 0;
+    active_playlist_has_more_ = false;
+    active_playlist_base_ = active_playlist_next_offset_ = 0;
+    voice_liked_offset_ = 0;
+    voice_liked_total_ = 0;
+    current_liked_global_idx_ = -1;
+    saved_queue_mode_.clear();
+    saved_playlist_id_ = 0;
+    saved_playlist_name_.clear();
+    saved_playlist_total_ = 0;
+    profile_cached_ = false;
+    profile_from_cache_ = false;
+    cached_profile_owner_.clear();
+    cached_profile_binding_ = -2;
+    if (!play_state_ && !player_resolving_) {
+        if (active_is_online_) current_online_ = {};
+        if (!current_local_.url.empty() && current_local_.url == last_offline_url_) current_local_ = {};
+    }
+    last_offline_url_.clear();
+    if (delete_files) remove_session_files(victim);
+}
+
+bool ScreenNetease::reconcile_cached_session_with_cloud()
+{
+    if (ne_uid_ <= 0 && !profile_from_cache_) return false;
+    const auto cloud = cloud_binding_state();
+    media::netease_offline::CachedProfileMeta meta{};
+    meta.uid = ne_uid_;
+    meta.owner = cached_profile_owner_;
+    meta.binding_generation = cached_profile_binding_;
+    if (!media::netease_offline::should_purge_cached_session(cloud, meta)) {
+        if (cloud.bound && profile_from_cache_ && cloud.owner == cached_profile_owner_ &&
+            cloud.binding_generation == cached_profile_binding_) {
+            profile_from_cache_ = false;
+        }
+        return false;
+    }
+    ESP_LOGW(TAG, "Purging cached NetEase session after cloud binding change");
+    purge_cached_session(true);
+    if (is_active_.load(std::memory_order_acquire)) {
+        if (view_ == View::Player) update_player_ui();
+        else if (view_ == View::Menu) rebuild_active_tab();
+    }
+    return true;
+}
+
+void ScreenNetease::refresh_cached_song_ids()
+{
+    if (!storage::sd_ready()) return;
+    const uint32_t target_gen = media::netease_cache::cache_generation();
+    const auto card = storage::sd_generation();
     const auto gen_ptr = req_gen_;
     const uint32_t gen = req_gen_->load(std::memory_order_acquire);
+    if (!Display::get_instance().send_storage_task([this, gen_ptr, gen, target_gen, card]() {
+            if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+            auto ids = media::netease_cache::list_cached_song_ids();
+            Display::get_instance().send_display_task([this, gen_ptr, gen, target_gen, card, ids = std::move(ids)]() mutable {
+                if (gen_ptr->load(std::memory_order_acquire) != gen || card != storage::sd_generation()) return;
+                loaded_cache_generation_ = target_gen;
+                const bool changed = cached_song_ids_ != ids;
+                cached_song_ids_ = std::move(ids);
+                if (changed && is_active_.load(std::memory_order_acquire) && view_ == View::Menu && !is_network_available()) {
+                    rebuild_active_tab();
+                }
+            });
+        })) {
+        return;
+    }
+}
 
-    const auto binding = watch_cloud::CloudClient::get_instance().snapshot();
-    const bool queued = Display::get_instance().send_storage_task([this, gen_ptr, gen, binding]() {
+void ScreenNetease::load_local_caches()
+{
+    const uint32_t sd_gen = storage::sd_ready() ? storage::sd_generation() : 0;
+    if (local_caches_loaded_ && (sd_gen == 0 || loaded_sd_generation_ == sd_gen)) return;
+    local_caches_loaded_ = true;
+    loaded_sd_generation_ = sd_gen;
+    const auto gen_ptr = req_gen_;
+    const uint32_t gen = req_gen_->load(std::memory_order_acquire);
+    const auto cloud = cloud_binding_state();
+
+    struct RestoredQueue {
+        bool valid = false;
+        int64_t uid = 0;
+        bool active_is_online = true;
+        int play_mode = 0;
+        std::string queue_kind;
+        int active_idx = -1;
+        int queue_offset = 0;
+        int queue_total = 0;
+        int64_t playlist_id = 0;
+        std::string playlist_name;
+        int playlist_total = 0;
+        OnlineSong current_online{};
+        LocalSong current_local{};
+        bool playing_queued = false;
+        bool pre_queue_online = false;
+        OnlineSong pre_queue_song{};
+        std::vector<OnlineSong> next_songs;
+        std::vector<OnlineSong> tracks;
+    };
+
+    const SessionCacheTask job;
+    const bool queued = Display::get_instance().send_storage_task([this, gen_ptr, gen, cloud, job]() {
         if (gen_ptr->load(std::memory_order_acquire) != gen) return;
-        std::string liked_json, recent_json, profile_json, played_json;
+        std::string liked_json, recent_json, profile_json, played_json, queue_json;
+        const uint32_t cache_gen = media::netease_cache::cache_generation();
+        auto cached_ids_on_sd = media::netease_cache::list_cached_song_ids();
         media::netease_cache::load_cached_file("netease_profile.json", profile_json);
         std::string nick;
+        std::string prof_owner;
+        int32_t prof_binding = -2;
         int64_t uid = 0;
         int vip = 0;
-        if (cJSON *profile = cJSON_Parse(profile_json.c_str())) {
-            if (binding.bound && !binding.owner.empty() && json_str(profile, "owner") == binding.owner &&
-                    json_i64(profile, "binding", -2) == binding.binding_generation) {
-                uid = json_i64(profile, "uid");
+        bool from_cache_unverified = false;
+        if (cJSON *profile = cJSON_ParseWithOpts(profile_json.c_str(), nullptr, true)) {
+            media::netease_offline::CachedProfileMeta meta{};
+            meta.uid = json_i64(profile, "uid");
+            meta.owner = json_str(profile, "owner");
+            meta.binding_generation = static_cast<int32_t>(json_i64(profile, "binding", -2));
+            if (owns_document(profile, meta) && ne_state::should_accept_cached_profile(cloud, meta)) {
+                uid = meta.uid;
+                prof_owner = std::move(meta.owner);
+                prof_binding = meta.binding_generation;
                 nick = json_str(profile, "nick");
                 vip = static_cast<int>(json_i64(profile, "vip"));
+                from_cache_unverified = !cloud.bound;
             }
             cJSON_Delete(profile);
         }
+
+        const ne_state::CachedProfileMeta who{uid, prof_binding, prof_owner};
+        RestoredQueue rq{};
+        if (media::netease_cache::load_cached_file("netease_queue.json", queue_json)) {
+            if (cJSON *qdoc = cJSON_ParseWithOpts(queue_json.c_str(), nullptr, true)) {
+                const int64_t q_uid = json_i64(qdoc, "uid", 0);
+                const bool q_online = json_bool(qdoc, "active_is_online", true);
+                const bool uid_ok = owns_document(qdoc, who) || (q_uid == 0 && !q_online);
+                if (uid_ok) {
+                    rq.uid = q_uid;
+                    rq.active_is_online = q_online;
+                    rq.play_mode = std::clamp<int>(static_cast<int>(json_i64(qdoc, "play_mode", 0)), 0, 2);
+                    rq.queue_kind = json_str(qdoc, "queue_kind");
+                    rq.active_idx = static_cast<int>(json_i64(qdoc, "active_idx", -1));
+                    rq.queue_offset = std::max(0, static_cast<int>(json_i64(qdoc, "queue_offset", 0)));
+                    rq.queue_total = std::max(0, static_cast<int>(json_i64(qdoc, "queue_total", 0)));
+                    rq.playlist_id = json_i64(qdoc, "playlist_id", 0);
+                    rq.playlist_name = json_str(qdoc, "playlist_name");
+                    rq.playlist_total = std::max(0, static_cast<int>(json_i64(qdoc, "playlist_total", 0)));
+                    rq.playing_queued = json_bool(qdoc, "playing_queued", false);
+                    rq.pre_queue_online = json_bool(qdoc, "pre_queue_online", false);
+                    parse_song_obj(cJSON_GetObjectItemCaseSensitive(qdoc, "current_online"), rq.current_online);
+                    parse_song_obj(cJSON_GetObjectItemCaseSensitive(qdoc, "pre_queue_song"), rq.pre_queue_song);
+                    if (const cJSON *loc = cJSON_GetObjectItemCaseSensitive(qdoc, "current_local"); cJSON_IsObject(loc)) {
+                        rq.current_local.track_id = json_str(loc, "track_id");
+                        rq.current_local.title = json_str(loc, "title");
+                        rq.current_local.artist = json_str(loc, "artist");
+                        rq.current_local.url = json_str(loc, "url");
+                    }
+                    const auto *next_account = q_uid > 0 ? qdoc : cJSON_GetObjectItemCaseSensitive(qdoc, "next_account");
+                    if (next_account && owns_document(next_account, who)) {
+                        parse_song_array(cJSON_GetObjectItemCaseSensitive(qdoc, "next_songs"), {}, rq.next_songs);
+                    }
+                    parse_song_array(cJSON_GetObjectItemCaseSensitive(qdoc, "tracks"), {}, rq.tracks);
+                    rq.valid = (rq.active_is_online && (rq.current_online.id > 0 || !rq.tracks.empty())) ||
+                               (!rq.active_is_online && !rq.current_local.url.empty());
+                }
+                cJSON_Delete(qdoc);
+            }
+        }
+
         std::vector<OnlineSong> played;
         std::string last_offline;
+        std::string queue_mode;
+        int64_t saved_pl_id = 0;
+        std::string saved_pl_name;
+        int saved_pl_total = 0;
         if (uid > 0 && media::netease_cache::load_cached_file("netease_played.json", played_json)) {
-            if (cJSON *doc = cJSON_Parse(played_json.c_str())) {
-                if (json_i64(doc, "uid") == uid) {
+            if (cJSON *doc = cJSON_ParseWithOpts(played_json.c_str(), nullptr, true)) {
+                if (owns_document(doc, who)) {
                     parse_song_array(cJSON_GetObjectItem(doc, "tracks"), {}, played);
                     last_offline = json_str(doc, "last_offline");
+                    queue_mode = json_str(doc, "queue_mode");
+                    saved_pl_id = json_i64(doc, "playlist_id", 0);
+                    saved_pl_name = json_str(doc, "playlist_name");
+                    saved_pl_total = static_cast<int>(json_i64(doc, "playlist_total", 0));
                 }
                 cJSON_Delete(doc);
             }
@@ -3800,12 +4813,14 @@ void ScreenNetease::load_local_caches()
         (void)media::netease_cache::load_cached_file("netease_recent.json", recent_json);
 
         int total = 0;
+        std::string cached_etag;
         std::vector<OnlineSong> cached_liked;
         std::vector<int64_t> cached_ids;
         if (!liked_json.empty()) {
             if (cJSON *root = cJSON_ParseWithOpts(liked_json.c_str(), nullptr, true)) {
-                if (uid > 0 && json_i64(root, "uid") == uid) {
+                if (owns_document(root, who)) {
                     total = static_cast<int>(json_i64(root, "total", 0));
+                    cached_etag = json_str(root, "etag");
                     parse_song_array(cJSON_GetObjectItemCaseSensitive(root, "tracks"), {}, cached_liked);
                     for (auto &s : cached_liked) {
                         s.liked = true;
@@ -3832,25 +4847,46 @@ void ScreenNetease::load_local_caches()
         }
 
         Display::get_instance().send_display_task(
-            [this, gen_ptr, gen, total, binding, uid, vip,
-             nick = std::move(nick), played = std::move(played), last_offline = std::move(last_offline),
+            [this, gen_ptr, gen, total, uid, vip, prof_binding, from_cache_unverified, cache_gen, job,
+             saved_pl_id, saved_pl_total,
+             prof_owner = std::move(prof_owner), nick = std::move(nick),
+             played = std::move(played), last_offline = std::move(last_offline),
+             queue_mode = std::move(queue_mode), saved_pl_name = std::move(saved_pl_name),
+             cached_etag = std::move(cached_etag),
              cached_liked = std::move(cached_liked), cached_ids = std::move(cached_ids),
-             recents = std::move(recents)]() mutable {
+             cached_ids_on_sd = std::move(cached_ids_on_sd),
+             recents = std::move(recents), rq = std::move(rq)]() mutable {
                 if (gen_ptr->load(std::memory_order_acquire) != gen) return;
-                const auto now = watch_cloud::CloudClient::get_instance().snapshot();
-                if (uid > 0 && now.bound && now.owner == binding.owner &&
-                        now.binding_generation == binding.binding_generation &&
-                        (!status_received_ || ne_uid_ == uid)) {
+                loaded_cache_generation_ = cache_gen;
+                cached_song_ids_ = std::move(cached_ids_on_sd);
+
+                const auto now = cloud_binding_state();
+                media::netease_offline::CachedProfileMeta meta{uid, prof_binding, prof_owner};
+                const bool accept = job.current() && ne_state::should_accept_cached_profile(now, meta) &&
+                                    (!status_received_ || ne_uid_ == uid);
+                if (accept) {
                     logged_in_ = true;
                     ne_uid_ = uid;
                     nickname_ = std::move(nick);
                     vip_type_ = vip;
+                    cached_profile_owner_ = std::move(prof_owner);
+                    cached_profile_binding_ = prof_binding;
+                    profile_from_cache_ = from_cache_unverified && !now.bound;
                     if (recent_plays_.empty()) recent_plays_ = std::move(played);
                     if (last_offline_url_.empty()) last_offline_url_ = std::move(last_offline);
+                    if (saved_queue_mode_.empty() && !queue_mode.empty()) {
+                        saved_queue_mode_ = std::move(queue_mode);
+                        saved_playlist_id_ = saved_pl_id;
+                        saved_playlist_name_ = std::move(saved_pl_name);
+                        saved_playlist_total_ = saved_pl_total;
+                    }
                 }
-                if (uid > 0 && ne_uid_ == uid && liked_songs_.empty() && !cached_liked.empty()) {
-                    liked_total_ = total;
+                if (accept && liked_songs_.empty() && !cached_liked.empty()) {
+                    liked_total_ = std::max(total, static_cast<int>(cached_liked.size()));
+                    liked_etag_ = std::move(cached_etag);
                     liked_songs_ = std::move(cached_liked);
+                    liked_next_offset_ = static_cast<int>(liked_songs_.size());
+                    liked_has_more_ = liked_total_ > liked_next_offset_;
                     for (int64_t id : cached_ids) {
                         if (std::find(liked_ids_.begin(), liked_ids_.end(), id) == liked_ids_.end()) {
                             liked_ids_.push_back(id);
@@ -3860,19 +4896,92 @@ void ScreenNetease::load_local_caches()
                 if (recent_searches_.empty() && !recents.empty()) {
                     recent_searches_ = std::move(recents);
                 }
+
+                if (job.card == storage::sd_generation() && rq.valid && current_online_.id == 0 && current_local_.url.empty() && !player_resolving_) {
+                    const bool allow_queue = (rq.uid == 0 && !rq.active_is_online) ||
+                                             (accept && rq.uid > 0 && logged_in_ && ne_uid_ == rq.uid);
+                    if (allow_queue) {
+                        play_mode_ = static_cast<PlayMode>(rq.play_mode);
+                        if (play_mode_ == PlayMode::Shuffle && shuffle_seed_ == 0) shuffle_seed_ = esp_random();
+                        if (accept && next_songs_.empty() && !rq.next_songs.empty()) next_songs_ = std::move(rq.next_songs);
+                        if (rq.active_is_online) {
+                            active_is_online_ = true;
+                            current_online_ = rq.current_online.id > 0 ? std::move(rq.current_online) : rq.tracks.front();
+                            local_duration_ms_ = current_online_.duration_ms;
+                            playing_queued_song_ = rq.playing_queued && rq.pre_queue_song.id > 0;
+                            pre_queue_online_ = rq.pre_queue_online;
+                            pre_queue_song_ = std::move(rq.pre_queue_song);
+                            active_songs_ = std::move(rq.tracks);
+                            if (rq.queue_kind == "playlist" && rq.playlist_id > 0) {
+                                using_liked_queue_ = false;
+                                using_playlist_queue_ = true;
+                                active_playlist_id_ = rq.playlist_id;
+                                active_playlist_name_ = std::move(rq.playlist_name);
+                                active_playlist_total_ = std::max(rq.playlist_total, static_cast<int>(active_songs_.size()));
+                                active_playlist_base_ = std::min(rq.queue_offset, active_playlist_total_);
+                                active_playlist_next_offset_ = active_playlist_base_ + static_cast<int>(active_songs_.size());
+                                active_playlist_has_more_ = active_playlist_next_offset_ < active_playlist_total_;
+                                voice_liked_offset_ = 0;
+                                voice_liked_total_ = 0;
+                            } else if (rq.queue_kind == "windowed_liked" && rq.queue_total > 0) {
+                                using_liked_queue_ = false;
+                                using_playlist_queue_ = false;
+                                voice_liked_offset_ = rq.queue_offset;
+                                voice_liked_total_ = std::max(rq.queue_total, rq.queue_offset + static_cast<int>(active_songs_.size()));
+                            } else if (rq.queue_kind == "custom") {
+                                using_liked_queue_ = false;
+                                using_playlist_queue_ = false;
+                                voice_liked_offset_ = 0;
+                                voice_liked_total_ = 0;
+                            } else {
+                                using_liked_queue_ = true;
+                                using_playlist_queue_ = false;
+                                voice_liked_offset_ = 0;
+                                voice_liked_total_ = 0;
+                                if (active_songs_.empty() && !liked_songs_.empty()) active_songs_ = liked_songs_;
+                            }
+                            const int64_t lookup_id = playing_queued_song_ ? pre_queue_song_.id : current_online_.id;
+                            const auto found = std::find_if(active_songs_.begin(), active_songs_.end(),
+                                [lookup_id](const OnlineSong &s) { return s.id == lookup_id; });
+                            active_idx_ = found == active_songs_.end() ? -1 : static_cast<int>(found - active_songs_.begin());
+                            current_liked_global_idx_ = (voice_liked_total_ > 0 && active_idx_ >= 0)
+                                ? (voice_liked_offset_ + active_idx_) : -1;
+                        } else if (!rq.current_local.url.empty()) {
+                            active_is_online_ = false;
+                            current_local_ = std::move(rq.current_local);
+                            last_offline_url_ = current_local_.url;
+                        }
+                    }
+                }
+
                 playback_history_loaded_ = true;
-                if (!last_offline_url_.empty() && !offline_scanned_ && !scan_offline_songs()) {
+                if (storage::sd_ready() && !offline_scanned_ && !scan_offline_songs()) {
                     offline_scanned_ = true;
                 }
                 restore_player_selection();
                 sync_liked_queue();
-                if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu) {
-                    rebuild_active_tab();
+                if (is_active_.load(std::memory_order_acquire)) {
+                    if (view_ == View::Player) {
+                        update_player_ui();
+                    } else if (view_ == View::Menu) {
+                        if (tab_ == Tab::Queue && queue_focus_current_ && is_network_available()) {
+                            if (using_playlist_queue_ && active_playlist_id_ > 0 && active_songs_.empty() &&
+                                !pl_tracks_loading_) {
+                                load_playlist_tracks(active_playlist_id_, active_playlist_name_, 0, false);
+                            } else if (using_liked_queue_ && active_idx_ < 0 && current_online_.id > 0) {
+                                liked_check_due_us_ = 0;
+                                refresh_current_favorite();
+                            }
+                        }
+                        rebuild_active_tab();
+                    }
                 }
+                maybe_finish_pending_voice_resume();
             });
     });
     if (!queued) {
         local_caches_loaded_ = false;
+        loaded_sd_generation_ = 0;
         playback_history_loaded_ = true;
     }
 }
@@ -3894,19 +5003,35 @@ void ScreenNetease::restore_player_selection()
             if (!songs.empty()) {
                 active_is_online_ = true;
                 current_online_ = songs.front();
-                using_liked_queue_ = true;
-                sync_liked_queue();
+                if (saved_queue_mode_ == "playlist" && saved_playlist_id_ > 0) {
+                    using_liked_queue_ = false;
+                    using_playlist_queue_ = true;
+                    active_playlist_id_ = saved_playlist_id_;
+                    active_playlist_name_ = saved_playlist_name_;
+                    active_playlist_total_ = saved_playlist_total_;
+                    active_playlist_base_ = active_playlist_next_offset_ = 0;
+                    active_playlist_has_more_ = true;
+                } else {
+                    using_liked_queue_ = true;
+                    using_playlist_queue_ = false;
+                    sync_liked_queue();
+                }
                 local_duration_ms_ = current_online_.duration_ms;
             }
         }
     }
-    if (is_active_.load(std::memory_order_acquire) && view_ == View::Player) update_player_ui();
+    if (is_active_.load(std::memory_order_acquire)) {
+        if (view_ == View::Player) update_player_ui();
+        else if (view_ == View::Menu && tab_ == Tab::Queue) rebuild_active_tab();
+    }
 }
 
 void ScreenNetease::sync_liked_queue()
 {
     if (!using_liked_queue_ || !active_is_online_ || (playing_queued_song_ && !pre_queue_online_)) return;
-    active_songs_ = liked_songs_;
+    if (!liked_songs_.empty() && (active_songs_.empty() || liked_songs_.size() >= active_songs_.size() || status_received_)) {
+        active_songs_ = liked_songs_;
+    }
     const auto current = std::find_if(active_songs_.begin(), active_songs_.end(), [this](const OnlineSong &song) {
         return song.id == (playing_queued_song_ ? pre_queue_song_.id : current_online_.id);
     });
@@ -3925,10 +5050,12 @@ void ScreenNetease::refresh_cache_stats()
 
 void ScreenNetease::refresh_account_if_idle()
 {
+    reconcile_cached_session_with_cloud();
     if (!is_active_.load() || !playback_history_loaded_ ||
         (!last_offline_url_.empty() && !offline_scanned_ && current_local_.url.empty()) ||
         Display::get_instance().is_interaction_busy() ||
-        !watch_cloud::CloudClient::get_instance().snapshot().bound) return;
+        !is_network_available() ||
+        !ne_state::binding_active(cloud_binding_state())) return;
     if (esp_timer_get_time() - last_status_attempt_us_ < 30000000 && last_status_attempt_us_ != 0) return;
     const auto snap = media::MusicSession::get_instance().snapshot(false);
     if (player_resolving_ || snap.buffering || (snap.state == media::PlayStatus::Playing &&
@@ -3936,12 +5063,129 @@ void ScreenNetease::refresh_account_if_idle()
     fetch_status_and_liked(false);
 }
 
+void ScreenNetease::save_playback_queue()
+{
+    if (!storage::sd_ready()) return;
+    const bool has_online = active_is_online_ && (current_online_.id > 0 || !active_songs_.empty());
+    const bool has_local = !active_is_online_ && !current_local_.url.empty();
+    if (!has_online && !has_local) return;
+    if (has_online && ne_uid_ <= 0) return;
+
+    const auto &src = (active_songs_.empty() && using_liked_queue_) ? liked_songs_ : active_songs_;
+    const bool base_windowed = active_is_online_ && !using_liked_queue_ && !using_playlist_queue_ && voice_liked_total_ > 0;
+    const int base_offset = base_windowed ? voice_liked_offset_ : 0;
+    const int base_total = base_windowed ? voice_liked_total_
+                         : (using_liked_queue_ ? std::max(liked_total_, static_cast<int>(src.size()))
+                         : (using_playlist_queue_ ? std::max(active_playlist_total_, static_cast<int>(src.size()))
+                         : static_cast<int>(src.size())));
+
+    const ne_state::CachedProfileMeta who{active_is_online_ ? ne_uid_ : 0, cached_profile_binding_, cached_profile_owner_};
+    auto build_json = [&](size_t max_tracks) -> std::string {
+        cJSON *root = cJSON_CreateObject();
+        if (!root) return {};
+        cJSON_AddNumberToObject(root, "v", 1);
+        tag_account(root, who);
+        cJSON_AddBoolToObject(root, "active_is_online", active_is_online_);
+        cJSON_AddNumberToObject(root, "play_mode", static_cast<int>(play_mode_));
+        if (active_is_online_) {
+            const auto win = media::netease_offline::compute_queue_save_window(
+                static_cast<int>(src.size()), active_idx_, static_cast<int>(max_tracks), kLikedRows);
+            const char *kind = "custom";
+            int q_offset = 0;
+            int q_total = base_total;
+            if (using_playlist_queue_ && active_playlist_id_ > 0) {
+                kind = "playlist";
+                q_offset = active_playlist_base_ + win.start;
+                cJSON_AddNumberToObject(root, "playlist_id", static_cast<double>(active_playlist_id_));
+                cJSON_AddStringToObject(root, "playlist_name", active_playlist_name_.c_str());
+                cJSON_AddNumberToObject(root, "playlist_total", base_total);
+            } else if (base_windowed || (using_liked_queue_ && win.start > 0)) {
+                kind = "windowed_liked";
+                q_offset = base_offset + win.start;
+                q_total = std::max(base_total, q_offset + win.count);
+            } else if (using_liked_queue_) {
+                kind = "liked";
+            }
+            cJSON_AddStringToObject(root, "queue_kind", kind);
+            cJSON_AddNumberToObject(root, "active_idx", win.active_in_window);
+            cJSON_AddNumberToObject(root, "queue_offset", q_offset);
+            cJSON_AddNumberToObject(root, "queue_total", q_total);
+            if (current_online_.id > 0) {
+                if (cJSON *cur = serialize_song_obj(current_online_)) {
+                    cJSON_AddItemToObject(root, "current_online", cur);
+                }
+            }
+            cJSON_AddBoolToObject(root, "playing_queued", playing_queued_song_);
+            cJSON_AddBoolToObject(root, "pre_queue_online", pre_queue_online_);
+            if (playing_queued_song_ && pre_queue_song_.id > 0) {
+                if (cJSON *pre = serialize_song_obj(pre_queue_song_)) {
+                    cJSON_AddItemToObject(root, "pre_queue_song", pre);
+                }
+            }
+            if (cJSON *tracks = cJSON_AddArrayToObject(root, "tracks")) {
+                for (int i = win.start; i < win.start + win.count; ++i) {
+                    if (cJSON *entry = serialize_song_obj(src[i])) {
+                        cJSON_AddItemToArray(tracks, entry);
+                    }
+                }
+            }
+        } else {
+            cJSON_AddStringToObject(root, "queue_kind", "offline");
+            if (cJSON *loc = cJSON_CreateObject()) {
+                cJSON_AddStringToObject(loc, "track_id", current_local_.track_id.c_str());
+                cJSON_AddStringToObject(loc, "title", current_local_.title.c_str());
+                cJSON_AddStringToObject(loc, "artist", current_local_.artist.c_str());
+                cJSON_AddStringToObject(loc, "url", current_local_.url.c_str());
+                cJSON_AddItemToObject(root, "current_local", loc);
+            }
+        }
+        if (!next_songs_.empty() && ne_uid_ > 0) {
+            // A local track is anonymous, but its queued online inserts are not.
+            if (!active_is_online_) {
+                if (auto *account = cJSON_AddObjectToObject(root, "next_account")) {
+                    tag_account(account, {ne_uid_, cached_profile_binding_, cached_profile_owner_});
+                }
+            }
+            if (cJSON *next_arr = cJSON_AddArrayToObject(root, "next_songs")) {
+                for (const auto &ns : next_songs_) {
+                    if (cJSON *entry = serialize_song_obj(ns)) {
+                        cJSON_AddItemToArray(next_arr, entry);
+                    }
+                }
+            }
+        }
+        char *printed = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (!printed) return {};
+        std::string json(printed);
+        cJSON_free(printed);
+        return json;
+    };
+
+    std::string json;
+    for (size_t cap : {kMaxSavedQueueSongs, size_t{40}, size_t{20}, size_t{10}}) {
+        json = build_json(cap);
+        if (!json.empty() && json.size() <= kMaxQueueJsonBytes) break;
+    }
+    if (json.empty() || json.size() > kMaxQueueJsonBytes) return;
+
+    save_session_file(QueueFile, who, std::move(json));
+}
+
 void ScreenNetease::save_recent_plays()
 {
+    const ne_state::CachedProfileMeta who{ne_uid_, cached_profile_binding_, cached_profile_owner_};
     cJSON *root = cJSON_CreateObject();
     if (!root) return;
-    cJSON_AddNumberToObject(root, "uid", static_cast<double>(ne_uid_));
+    tag_account(root, who);
     cJSON_AddStringToObject(root, "last_offline", last_offline_url_.c_str());
+    const bool is_pl = active_is_online_ && using_playlist_queue_ && active_playlist_id_ > 0;
+    cJSON_AddStringToObject(root, "queue_mode", is_pl ? "playlist" : "liked");
+    if (is_pl) {
+        cJSON_AddNumberToObject(root, "playlist_id", static_cast<double>(active_playlist_id_));
+        cJSON_AddStringToObject(root, "playlist_name", active_playlist_name_.c_str());
+        cJSON_AddNumberToObject(root, "playlist_total", active_playlist_total_);
+    }
     cJSON *tracks = cJSON_AddArrayToObject(root, "tracks");
     if (tracks) {
         for (const auto &song : recent_plays_) {
@@ -3962,41 +5206,40 @@ void ScreenNetease::save_recent_plays()
     if (!printed) return;
     std::string json(printed);
     cJSON_free(printed);
-    Display::get_instance().send_storage_task([json = std::move(json)] {
-        media::netease_cache::save_cached_file("netease_played.json", json);
-    });
+    save_session_file(PlayedFile, who, std::move(json));
 }
 
 void ScreenNetease::save_liked_cache_json(const std::string &etag, int total, const std::vector<OnlineSong> &songs)
 {
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return;
-    cJSON_AddNumberToObject(root, "uid", static_cast<double>(ne_uid_));
-    cJSON_AddStringToObject(root, "etag", etag.c_str());
-    cJSON_AddNumberToObject(root, "total", total);
-    cJSON *arr = cJSON_CreateArray();
-    const size_t limit = std::min<size_t>(songs.size(), 25);
-    for (size_t i = 0; i < limit; ++i) {
-        const auto &s = songs[i];
-        cJSON *o = cJSON_CreateObject();
-        cJSON_AddNumberToObject(o, "id", static_cast<double>(s.id));
-        cJSON_AddStringToObject(o, "title", s.title.c_str());
-        cJSON_AddStringToObject(o, "artist", s.artist.c_str());
-        cJSON_AddStringToObject(o, "album", s.album.c_str());
-        cJSON_AddNumberToObject(o, "duration_ms", static_cast<double>(s.duration_ms));
-        cJSON_AddNumberToObject(o, "fee", s.fee);
-        cJSON_AddBoolToObject(o, "liked", true);
-        cJSON_AddItemToArray(arr, o);
+    const ne_state::CachedProfileMeta who{ne_uid_, cached_profile_binding_, cached_profile_owner_};
+    auto build = [&](size_t max_count) -> std::string {
+        cJSON *root = cJSON_CreateObject();
+        if (!root) return {};
+        tag_account(root, who);
+        cJSON_AddStringToObject(root, "etag", etag.c_str());
+        cJSON_AddNumberToObject(root, "total", total);
+        cJSON *arr = cJSON_CreateArray();
+        const size_t limit = std::min(songs.size(), max_count);
+        for (size_t i = 0; i < limit; ++i) {
+            if (cJSON *o = serialize_song_obj(songs[i], true)) {
+                cJSON_AddItemToArray(arr, o);
+            }
+        }
+        cJSON_AddItemToObject(root, "tracks", arr);
+        char *printed = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (!printed) return {};
+        std::string json(printed);
+        cJSON_free(printed);
+        return json;
+    };
+    std::string json;
+    for (size_t cap : {kMaxSavedLikedSongs, size_t{35}, size_t{20}}) {
+        json = build(cap);
+        if (!json.empty() && json.size() <= kMaxLikedJsonBytes) break;
     }
-    cJSON_AddItemToObject(root, "tracks", arr);
-    char *printed = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!printed) return;
-    std::string json(printed);
-    cJSON_free(printed);
-    Display::get_instance().send_storage_task([json = std::move(json)]() {
-        media::netease_cache::save_cached_file("netease_liked.json", json);
-    });
+    if (json.empty() || json.size() > kMaxLikedJsonBytes) return;
+    save_session_file(LikedFile, who, std::move(json));
 }
 
 void ScreenNetease::add_recent_search(const std::string &q)
@@ -4013,7 +5256,8 @@ bool ScreenNetease::scan_offline_songs()
 {
     const auto gen_ptr = req_gen_;
     const uint32_t gen = req_gen_->load(std::memory_order_acquire);
-    return Display::get_instance().send_storage_task([this, gen_ptr, gen]() {
+    const auto card = storage::sd_generation();
+    return Display::get_instance().send_storage_task([this, gen_ptr, gen, card]() {
         if (gen_ptr->load(std::memory_order_acquire) != gen) return;
         auto &session = media::MusicSession::get_instance();
         auto tracks = session.scan_local_tracks(96);
@@ -4032,20 +5276,22 @@ bool ScreenNetease::scan_offline_songs()
             ls.url = std::move(t.url);
             list.push_back(std::move(ls));
         }
-        Display::get_instance().send_display_task([this, gen_ptr, gen, list = std::move(list)]() mutable {
-            if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+        Display::get_instance().send_display_task([this, gen_ptr, gen, card, list = std::move(list)]() mutable {
+            if (gen_ptr->load(std::memory_order_acquire) != gen || card != storage::sd_generation()) return;
             if ((!active_is_online_ || (playing_queued_song_ && !pre_queue_online_)) && !current_local_.url.empty()) {
                 const auto current = std::find_if(list.begin(), list.end(), [this](const LocalSong &song) {
                     return song.url == current_local_.url;
                 });
-                active_idx_ = static_cast<int>(current - list.begin());
-                if (current == list.end()) list.push_back(current_local_);
+                const int idx = static_cast<int>(current - list.begin());
+                if (current == list.end() && active_idx_ >= 0 && storage::sd_ready()) list.push_back(current_local_);
+                active_idx_ = idx < static_cast<int>(list.size()) ? idx : -1;
             }
             offline_songs_ = std::move(list);
             offline_scanned_ = true;
             restore_player_selection();
+            maybe_finish_pending_voice_resume();
             if (!is_active_.load(std::memory_order_acquire)) return;
-            if (view_ == View::Menu && tab_ == Tab::Offline) rebuild_active_tab();
+            if (view_ == View::Menu && (tab_ == Tab::Offline || tab_ == Tab::Queue)) rebuild_active_tab();
             else if (view_ == View::SearchResults) rebuild_search_results();
         });
     });
@@ -4054,16 +5300,17 @@ bool ScreenNetease::scan_offline_songs()
 void ScreenNetease::scan_quality_upgrades()
 {
     quality_loading_ = true;
+    const auto card = storage::sd_generation();
     const auto gen_ptr = req_gen_;
     const uint32_t gen = gen_ptr->load();
-    if (!Display::get_instance().send_storage_task([this, gen_ptr, gen]() {
+    if (!Display::get_instance().send_storage_task([this, gen_ptr, gen, card]() {
             std::vector<std::string> downloads;
             for (const auto &track : media::MusicSession::get_instance().scan_netease_local_tracks(256)) {
                 if (track.url.starts_with("file://sdcard/music/netease/")) downloads.push_back(track.url);
             }
             auto jobs = media::netease_cache::quality_upgrades(downloads);
-            Display::get_instance().send_display_task([this, gen_ptr, gen, jobs = std::move(jobs)]() mutable {
-                if (gen_ptr->load() != gen) return;
+            Display::get_instance().send_display_task([this, gen_ptr, gen, card, jobs = std::move(jobs)]() mutable {
+                if (gen_ptr->load() != gen || card != storage::sd_generation()) return;
                 for (auto &job : jobs) {
                     if (!job.title.empty()) continue;
                     for (const auto *songs : {&liked_songs_, &recent_plays_, &daily_songs_}) {
@@ -4089,8 +5336,18 @@ void ScreenNetease::scan_quality_upgrades()
 
 void ScreenNetease::start_quality_upgrade(int index)
 {
+    if (!storage::sd_ready()) {
+        show_toast(storage::sd_unavailable_message());
+        return;
+    }
     if (view_ != View::Menu || tab_ != Tab::CacheQuality || quality_loading_ || quality_upgrades_.empty() ||
         index >= static_cast<int>(quality_upgrades_.size())) return;
+    if (!is_network_available()) {
+        player_note_ = "当前无网络，升级音质需要联网";
+        show_toast("当前无网络，升级音质需要联网");
+        rebuild_active_tab();
+        return;
+    }
     auto jobs = index < 0 ? quality_upgrades_ :
         std::vector<media::netease_cache::QualityUpgrade>{quality_upgrades_[index]};
     if (media::MusicDownloader::get_instance().upgrade_netease_quality(std::move(jobs))) {
@@ -4104,6 +5361,7 @@ void ScreenNetease::start_quality_upgrade(int index)
 
 bool ScreenNetease::is_song_downloaded(const std::string &title, const std::string &artist) const
 {
+    if (!storage::sd_ready()) return false;
     for (const auto &ls : offline_songs_) {
         if (ls.url.starts_with("file://sdcard/music/netease/") &&
             ls.title == title && (artist.empty() || ls.artist.empty() || ls.artist == artist)) {
@@ -4154,7 +5412,24 @@ void ScreenNetease::set_song_liked_local(int64_t song_id, bool liked)
 void ScreenNetease::perform_like_toggle(bool next_like)
 {
     if (!active_is_online_ || current_online_.id <= 0 || like_pending_id_ > 0) return;
-    if (!watch_cloud::CloudClient::get_instance().snapshot().bound || !logged_in_) {
+    const auto access = media::netease_offline::classify_online_feature(cloud_binding_state(), logged_in_);
+    if (access == media::netease_offline::OnlineFeatureDecision::Offline) {
+        player_note_ = "当前无网络，需联网后收藏";
+        if (is_active_.load(std::memory_order_acquire)) {
+            update_player_ui();
+            show_toast("当前无网络，需联网后收藏");
+        }
+        return;
+    }
+    if (access == media::netease_offline::OnlineFeatureDecision::CloudConnecting) {
+        player_note_ = "云端连接中，请稍候重试";
+        if (is_active_.load(std::memory_order_acquire)) {
+            update_player_ui();
+            show_toast("云端连接中，请稍候重试");
+        }
+        return;
+    }
+    if (access != media::netease_offline::OnlineFeatureDecision::Allowed) {
         if (is_active_.load(std::memory_order_acquire)) show_bind_prompt_overlay();
         return;
     }
@@ -4220,11 +5495,24 @@ void ScreenNetease::perform_like_toggle(bool next_like)
 void ScreenNetease::toggle_like_current()
 {
     if (!active_is_online_ || current_online_.id <= 0 || like_pending_id_ > 0) return;
-    if (!watch_cloud::CloudClient::get_instance().snapshot().bound) {
+    const auto access = media::netease_offline::classify_online_feature(cloud_binding_state(), logged_in_);
+    if (access == media::netease_offline::OnlineFeatureDecision::Offline) {
+        player_note_ = "当前无网络，需联网后收藏";
+        update_player_ui();
+        show_toast("当前无网络，需联网后收藏");
+        return;
+    }
+    if (access == media::netease_offline::OnlineFeatureDecision::CloudConnecting) {
+        player_note_ = "云端连接中，请稍候重试";
+        update_player_ui();
+        show_toast("云端连接中，请稍候重试");
+        return;
+    }
+    if (access == media::netease_offline::OnlineFeatureDecision::NeedBind) {
         show_bind_prompt_overlay();
         return;
     }
-    if (!logged_in_) {
+    if (access == media::netease_offline::OnlineFeatureDecision::NeedLogin) {
         start_qr_login();
         return;
     }
@@ -4235,20 +5523,63 @@ void ScreenNetease::toggle_like_current()
     }
 }
 
+bool ScreenNetease::like_current_from_mcp(std::string &title_out, bool &already_liked_out, std::string &error_out)
+{
+    already_liked_out = false;
+    if (!active_is_online_ || current_online_.id <= 0) {
+        error_out = "当前没有正在播放的网易云在线歌曲";
+        return false;
+    }
+    title_out = current_online_.title;
+    const auto access = media::netease_offline::classify_online_feature(cloud_binding_state(), logged_in_);
+    if (access == media::netease_offline::OnlineFeatureDecision::Offline) {
+        error_out = "当前无网络，需联网后才能收藏";
+        return false;
+    }
+    if (access == media::netease_offline::OnlineFeatureDecision::CloudConnecting) {
+        error_out = "云端连接中，请稍候重试";
+        return false;
+    }
+    if (access == media::netease_offline::OnlineFeatureDecision::NeedBind) {
+        error_out = "请先绑定 VoCat 云端账号后再收藏";
+        return false;
+    }
+    if (access == media::netease_offline::OnlineFeatureDecision::NeedLogin) {
+        error_out = "请先登录网易云账号后再收藏";
+        return false;
+    }
+    if (is_song_liked(current_online_.id)) {
+        already_liked_out = true;
+        return true;
+    }
+    if (like_pending_id_ > 0) {
+        error_out = "正在处理上一条收藏请求，请稍候";
+        return false;
+    }
+    perform_like_toggle(true);
+    return true;
+}
+
 void ScreenNetease::fetch_status_and_liked(bool force_liked)
 {
-    if (!watch_cloud::CloudClient::get_instance().snapshot().bound) {
-        logged_in_ = false;
+    reconcile_cached_session_with_cloud();
+    const auto cloud = cloud_binding_state();
+    if (!media::netease_offline::is_network_available(cloud)) {
+        if (force_liked) show_toast("当前无网络，无法刷新");
+        return;
+    }
+    if (!ne_state::binding_active(cloud)) {
+        if (cloud.binding_verified) logged_in_ = false;
         return;
     }
     if (status_loading_) return;
     status_loading_ = true;
     last_status_attempt_us_ = esp_timer_get_time();
-    const auto binding = watch_cloud::CloudClient::get_instance().snapshot();
+    const auto revision = account_revision.load();
 
     const auto gen_ptr = req_gen_;
     const uint32_t gen = req_gen_->load(std::memory_order_acquire);
-    const bool queued = Display::get_instance().post_backend_task([this, gen_ptr, gen, force_liked, binding]() {
+    const bool queued = Display::get_instance().post_backend_task([this, gen_ptr, gen, force_liked, binding = cloud, revision]() {
         if (gen_ptr->load(std::memory_order_acquire) != gen) return;
         const std::string url = watch_cloud::build_signed_device_url("/api/device/netease/status", "", "netease:status");
         int code = 0;
@@ -4268,8 +5599,12 @@ void ScreenNetease::fetch_status_and_liked(bool force_liked)
             err = parse_detail_err(body, "获取网易云状态失败");
         } else if (cJSON *root = cJSON_ParseWithOpts(body.c_str(), nullptr, true)) {
             const cJSON *acct = cJSON_GetObjectItemCaseSensitive(root, "account");
+            const cJSON *flag = cJSON_GetObjectItemCaseSensitive(acct, "logged_in");
+            // A malformed success response is not an authoritative logout.
+            if (!cJSON_IsBool(flag) && !(cJSON_IsNumber(flag) &&
+                    (flag->valuedouble == 0 || flag->valuedouble == 1))) err = "云端返回解析失败";
             logged = json_bool(acct, "logged_in", false);
-            uid = json_i64(acct, "uid", 0);
+            uid = logged ? json_i64(acct, "uid", 0) : 0;
             nick = json_str(acct, "nickname");
             vip = static_cast<int>(json_i64(acct, "vip_type", 0));
             liked_cnt = static_cast<int>(json_i64(acct, "liked_count", 0));
@@ -4280,15 +5615,21 @@ void ScreenNetease::fetch_status_and_liked(bool force_liked)
 
         Display::get_instance().send_display_task(
             [this, gen_ptr, gen, force_liked, logged, uid, nick = std::move(nick), vip, liked_cnt,
-             err = std::move(err), binding]() {
+             err = std::move(err), binding, revision]() {
                 if (gen_ptr->load(std::memory_order_acquire) != gen) return;
                 status_loading_ = false;
-                const auto now = watch_cloud::CloudClient::get_instance().snapshot();
-                if (!now.bound || now.owner != binding.owner ||
-                        now.binding_generation != binding.binding_generation || !err.empty()) return;
+                const auto now = cloud_binding_state();
+                if (revision != account_revision.load() || !ne_state::same_active_binding(binding, now) ||
+                    !err.empty() || (logged && uid <= 0)) return;
                 status_received_ = true;
-                const bool changed = logged_in_ != logged || ne_uid_ != uid || nickname_ != nick || vip_type_ != vip;
-                if (ne_uid_ != uid || !logged) {
+                const bool switched = ne_uid_ != uid || (logged && (cached_profile_owner_ != now.owner ||
+                                      cached_profile_binding_ != now.binding_generation));
+                const bool changed = logged_in_ != logged || switched || nickname_ != nick || vip_type_ != vip;
+                if (switched || !logged) {
+                    if (ne_uid_ > 0) {
+                        ++account_revision;
+                        remove_session_files({ne_uid_, cached_profile_binding_, cached_profile_owner_});
+                    }
                     liked_ids_.clear();
                     liked_songs_.clear();
                     liked_etag_.clear();
@@ -4298,13 +5639,23 @@ void ScreenNetease::fetch_status_and_liked(bool force_liked)
                     user_playlists_.clear();
                     charts_.clear();
                     pl_tracks_.clear();
+                    active_songs_.clear();
+                    next_songs_.clear();
+                    playing_queued_song_ = false;
+                    active_idx_ = -1;
+                    if (!logged && !play_state_ && !player_resolving_) {
+                        current_online_ = {};
+                    }
                 }
                 logged_in_ = logged;
                 ne_uid_ = uid;
                 nickname_ = nick;
                 vip_type_ = vip;
                 liked_total_ = liked_cnt;
-                if (changed || !profile_cached_) {
+                profile_from_cache_ = false;
+                cached_profile_owner_ = logged ? now.owner : std::string{};
+                cached_profile_binding_ = logged ? now.binding_generation : -2;
+                if (logged && (changed || !profile_cached_)) {
                     if (cJSON *profile = cJSON_CreateObject()) {
                         cJSON_AddStringToObject(profile, "owner", now.owner.c_str());
                         cJSON_AddNumberToObject(profile, "binding", now.binding_generation);
@@ -4316,9 +5667,8 @@ void ScreenNetease::fetch_status_and_liked(bool force_liked)
                         if (printed) {
                             std::string json(printed);
                             cJSON_free(printed);
-                            profile_cached_ = Display::get_instance().send_storage_task([json = std::move(json)] {
-                                media::netease_cache::save_cached_file("netease_profile.json", json);
-                            });
+                            profile_cached_ = save_session_file(ProfileFile, {uid, now.binding_generation, now.owner},
+                                                                std::move(json));
                         }
                     }
                 }
@@ -4328,6 +5678,15 @@ void ScreenNetease::fetch_status_and_liked(bool force_liked)
                     load_liked_page(0, force_liked);
                 }
                 restore_player_selection();
+                maybe_finish_pending_voice_resume();
+                if (logged && is_active_.load(std::memory_order_acquire) && view_ == View::Menu && tab_ == Tab::Queue) {
+                    if (using_playlist_queue_ && active_playlist_id_ > 0 && active_songs_.empty() && !pl_tracks_loading_) {
+                        load_playlist_tracks(active_playlist_id_, active_playlist_name_, 0, false);
+                    } else if (using_liked_queue_ && active_idx_ < 0 && current_online_.id > 0) {
+                        liked_check_due_us_ = 0;
+                        refresh_current_favorite();
+                    }
+                }
                 if (logged && changed && view_ == View::Menu) set_tab(tab_);
                 if (changed) rebuild_active_tab();
             });
@@ -4338,6 +5697,11 @@ void ScreenNetease::fetch_status_and_liked(bool force_liked)
 void ScreenNetease::load_liked_page(int offset, bool refresh, bool browse_next, int64_t play_after)
 {
     if (!logged_in_ || liked_loading_) return;
+    if (!is_network_available()) {
+        queue_auto_advance_ = false;
+        if (browse_next || offset > 0 || refresh) show_toast("当前无网络，需联网加载更多");
+        return;
+    }
     liked_loading_ = true;
     last_error_.clear();
     rebuild_active_tab();
@@ -4347,9 +5711,10 @@ void ScreenNetease::load_liked_page(int offset, bool refresh, bool browse_next, 
     const int safe_off = std::max(0, offset);
     const int ref_flag = refresh ? 1 : 0;
     const auto uid = ne_uid_;
+    const auto revision = account_revision.load();
     const std::string cur_etag = liked_etag_;
 
-    const bool queued = Display::get_instance().post_backend_task([this, gen_ptr, gen, uid, safe_off, ref_flag, browse_next, play_after, cur_etag]() {
+    const bool queued = Display::get_instance().post_backend_task([this, gen_ptr, gen, uid, revision, safe_off, ref_flag, browse_next, play_after, cur_etag]() {
         if (gen_ptr->load(std::memory_order_acquire) != gen) return;
         std::string extra = "offset=" + std::to_string(safe_off) + "&limit=" + std::to_string(kLikedFetchCount) +
                             "&refresh=" + std::to_string(ref_flag);
@@ -4392,26 +5757,30 @@ void ScreenNetease::load_liked_page(int offset, bool refresh, bool browse_next, 
         }
 
         Display::get_instance().send_display_task(
-            [this, gen_ptr, gen, uid, safe_off, browse_next, play_after, unchanged, cur_etag, new_etag = std::move(new_etag),
+            [this, gen_ptr, gen, uid, revision, safe_off, browse_next, play_after, unchanged, cur_etag, new_etag = std::move(new_etag),
              total, has_more, unauth, err = std::move(err), page = std::move(page)]() mutable {
                 if (gen_ptr->load(std::memory_order_acquire) != gen) return;
                 liked_loading_ = false;
-                if (!logged_in_ || uid != ne_uid_) return;
+                if (!logged_in_ || uid != ne_uid_ || revision != account_revision.load() ||
+                    !ne_state::should_accept_cached_profile(cloud_binding_state(),
+                        {uid, cached_profile_binding_, cached_profile_owner_})) return;
                 if (err.empty() && safe_off > 0 && (cur_etag != liked_etag_ || new_etag != cur_etag)) {
                     load_liked_page(0, false);
                     return;
                 }
                 last_error_ = err;
                 if (unauth) {
+                    queue_auto_advance_ = false;
                     logged_in_ = false;
                     liked_songs_.clear();
                     liked_total_ = 0;
                     liked_has_more_ = false;
                 } else if (err.empty()) {
                     liked_total_ = total;
+                    if (unchanged) queue_auto_advance_ = false;
                     if (!unchanged) {
                         liked_etag_ = std::move(new_etag);
-                        liked_next_offset_ = safe_off + kLikedFetchCount;
+                        liked_next_offset_ = safe_off + (page.empty() ? kLikedFetchCount : static_cast<int>(page.size()));
                         liked_has_more_ = has_more;
                         const int old_size = static_cast<int>(liked_songs_.size());
                         if (safe_off == 0) {
@@ -4427,9 +5796,20 @@ void ScreenNetease::load_liked_page(int offset, bool refresh, bool browse_next, 
                         for (int i = start; i < static_cast<int>(liked_songs_.size()); ++i) {
                             liked_ids_.push_back(liked_songs_[i].id);
                         }
-                        if (safe_off == 0) save_liked_cache_json(liked_etag_, liked_total_, liked_songs_);
+                        if (safe_off == 0 || liked_songs_.size() <= kMaxSavedLikedSongs) {
+                            save_liked_cache_json(liked_etag_, liked_total_, liked_songs_);
+                        }
                         if (browse_next && liked_view_start_ + kLikedRows < static_cast<int>(liked_songs_.size())) {
                             liked_view_start_ += kLikedRows;
+                        }
+                        if (queue_auto_advance_) {
+                            queue_auto_advance_ = false;
+                            const int total_loaded = static_cast<int>(liked_songs_.size()) +
+                                static_cast<int>(next_songs_.size()) + (playing_queued_song_ ? 1 : 0);
+                            if (queue_view_start_ + kLikedRows < total_loaded) {
+                                queue_view_start_ += kLikedRows;
+                                queue_focus_current_ = false;
+                            }
                         }
                         sync_liked_queue();
                         if (play_after > 0 && using_liked_queue_ && current_online_.id == play_after) {
@@ -4439,22 +5819,113 @@ void ScreenNetease::load_liked_page(int offset, bool refresh, bool browse_next, 
                     }
                 }
                 restore_player_selection();
+                maybe_finish_pending_voice_resume();
                 if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu &&
                     (tab_ == Tab::Queue || (tab_ == Tab::Playlist && pl_src_ == PlaylistSource::Liked))) {
+                    if (tab_ == Tab::Queue && queue_focus_current_ && using_liked_queue_ &&
+                        active_idx_ < 0 && current_online_.id > 0 && err.empty() && !unauth) {
+                        liked_check_due_us_ = 0;
+                        refresh_current_favorite();
+                    }
                     rebuild_active_tab();
                 }
             });
     });
     if (!queued) {
         liked_loading_ = false;
+        queue_auto_advance_ = false;
         last_error_ = "请稍后重试";
         rebuild_active_tab();
+    }
+}
+
+void ScreenNetease::load_queue_liked_window(int target_offset, int focus_global_idx)
+{
+    if (!logged_in_ || queue_window_loading_ || voice_liked_loading_) return;
+    if (!is_network_available()) {
+        show_toast("当前无网络，需联网加载更多");
+        return;
+    }
+    queue_window_loading_ = true;
+    if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu && tab_ == Tab::Queue) {
+        rebuild_active_tab();
+    }
+    const auto gen_ptr = req_gen_;
+    const uint32_t gen = req_gen_->load(std::memory_order_acquire);
+    const int64_t uid = ne_uid_;
+    const int safe_off = std::max(0, target_offset);
+    const bool queued = Display::get_instance().post_backend_task(
+        [this, gen_ptr, gen, uid, safe_off, focus_global_idx]() {
+            if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+            std::string error;
+            int total = 0;
+            auto songs = query_catalog({}, error, safe_off, 0, nullptr, &total);
+            Display::get_instance().send_display_task(
+                [this, gen_ptr, gen, uid, safe_off, focus_global_idx, total,
+                 error = std::move(error), songs = std::move(songs)]() mutable {
+                    if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+                    queue_window_loading_ = false;
+                    if (!logged_in_ || uid != ne_uid_) return;
+                    if (error.empty() && !songs.empty()) {
+                        active_songs_ = std::move(songs);
+                        voice_liked_offset_ = safe_off;
+                        voice_liked_total_ = std::max(total, safe_off + static_cast<int>(active_songs_.size()));
+                        const int64_t cur_id = playing_queued_song_ ? pre_queue_song_.id : current_online_.id;
+                        const auto it = std::find_if(active_songs_.begin(), active_songs_.end(),
+                                                     [cur_id](const OnlineSong &s) { return s.id == cur_id; });
+                        active_idx_ = it == active_songs_.end() ? -1 : static_cast<int>(it - active_songs_.begin());
+                        if (active_idx_ >= 0) current_liked_global_idx_ = safe_off + active_idx_;
+                        if (focus_global_idx >= safe_off) {
+                            const int local_pos = std::clamp(focus_global_idx - safe_off, 0,
+                                                             static_cast<int>(active_songs_.size()) - 1);
+                            queue_view_start_ = (local_pos / kLikedRows) * kLikedRows;
+                        } else {
+                            queue_view_start_ = 0;
+                        }
+                        save_playback_queue();
+                    }
+                    if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu && tab_ == Tab::Queue) {
+                        rebuild_active_tab();
+                    }
+                });
+        });
+    if (!queued) queue_window_loading_ = false;
+}
+
+void ScreenNetease::maybe_finish_pending_voice_resume()
+{
+    if (!pending_voice_resume_) return;
+    const auto session = media::MusicSession::get_instance().snapshot(false);
+    if (session.source == media::MusicSource::Netease &&
+        (session.state == media::PlayStatus::Playing || session.state == media::PlayStatus::Buffering)) {
+        pending_voice_resume_ = false;
+        return;
+    }
+    if ((active_is_online_ && current_online_.id > 0) ||
+        (!active_is_online_ && !current_local_.url.empty() && active_idx_ >= 0 &&
+         active_idx_ < static_cast<int>(offline_songs_.size())) ||
+        (!active_is_online_ && !offline_songs_.empty() && playback_history_loaded_ && !logged_in_)) {
+        pending_voice_resume_ = false;
+        toggle_play_pause();
+        return;
+    }
+    const bool bound = watch_cloud::CloudClient::get_instance().snapshot().bound;
+    if (playback_history_loaded_ && !status_loading_ && !liked_loading_ &&
+        (status_received_ || !bound) && (last_offline_url_.empty() || offline_scanned_)) {
+        pending_voice_resume_ = false;
+        toggle_play_pause();
     }
 }
 
 void ScreenNetease::fetch_daily_recommend(bool force)
 {
     if (!logged_in_ || daily_loading_ || (!force && !daily_songs_.empty())) return;
+    if (!is_network_available()) {
+        if (daily_songs_.empty()) last_error_ = "当前无网络，每日推荐需要联网";
+        if (force || !daily_songs_.empty()) show_toast("当前无网络，需要联网");
+        if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu) rebuild_active_tab();
+        return;
+    }
     daily_loading_ = true;
     last_error_.clear();
     if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu) rebuild_active_tab();
@@ -4493,6 +5964,12 @@ void ScreenNetease::fetch_daily_recommend(bool force)
 void ScreenNetease::fetch_user_playlists(bool force)
 {
     if (!logged_in_ || playlists_loading_ || (!force && !user_playlists_.empty())) return;
+    if (!is_network_available()) {
+        if (user_playlists_.empty()) last_error_ = "当前无网络，我的歌单需要联网";
+        if (force || !user_playlists_.empty()) show_toast("当前无网络，需要联网");
+        if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu) rebuild_active_tab();
+        return;
+    }
     playlists_loading_ = true;
     last_error_.clear();
     if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu) rebuild_active_tab();
@@ -4542,6 +6019,12 @@ void ScreenNetease::fetch_user_playlists(bool force)
 void ScreenNetease::fetch_charts()
 {
     if (!logged_in_ || charts_loading_) return;
+    if (!is_network_available()) {
+        if (charts_.empty()) last_error_ = "当前无网络，排行榜需要联网";
+        else show_toast("当前无网络，需要联网");
+        if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu) rebuild_active_tab();
+        return;
+    }
     charts_loading_ = true;
     last_error_.clear();
     const auto gen_ptr = req_gen_;
@@ -4581,15 +6064,36 @@ void ScreenNetease::fetch_charts()
     if (!queued) charts_loading_ = false;
 }
 
-void ScreenNetease::load_playlist_tracks(int64_t pid, const std::string &name, int offset, bool refresh)
+void ScreenNetease::load_playlist_tracks(int64_t pid, const std::string &name, int offset, bool refresh,
+                                         PlaylistFetch use)
 {
-    if (!logged_in_ || pid <= 0 || pl_tracks_loading_) return;
-    const bool changed = selected_pl_id_ != pid;
-    selected_pl_id_ = pid;
-    selected_pl_name_ = name;
-    pl_tracks_loading_ = true;
+    const bool browse = use == PlaylistFetch::Browse;
+    if (!logged_in_ || pid <= 0 || (browse && pl_tracks_loading_)) return;
+    if (!is_network_available()) {
+        queue_auto_advance_ = false;
+        if (browse && selected_pl_id_ != pid) {
+            selected_pl_id_ = pid;
+            selected_pl_name_ = name;
+            pl_tracks_.clear();
+        }
+        last_error_ = "当前无网络，需联网加载歌单";
+        show_toast("当前无网络，需联网加载歌单");
+        if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu) rebuild_active_tab();
+        return;
+    }
+    // Browsing a different playlist must not redirect or truncate the playing queue.
+    if (browse) {
+        if (selected_pl_id_ != pid) pl_tracks_.clear();
+        selected_pl_id_ = pid;
+        selected_pl_name_ = name;
+        pl_tracks_loading_ = true;
+    }
+    const bool queue_only = use == PlaylistFetch::Queue || use == PlaylistFetch::QueuePrevious;
+    const auto page_seq = browse ? 0u : (queue_only ? playlist_page_seq_ : ++playlist_page_seq_);
+    // A restored window can start less than a full page from the beginning.
+    const int previous_end = use == PlaylistFetch::Previous || use == PlaylistFetch::QueuePrevious
+                           ? active_playlist_base_ : -1;
     last_error_.clear();
-    if (changed) pl_tracks_.clear();
     if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu) rebuild_active_tab();
 
     const auto gen_ptr = req_gen_;
@@ -4597,11 +6101,21 @@ void ScreenNetease::load_playlist_tracks(int64_t pid, const std::string &name, i
     const int safe_off = std::max(0, offset);
     const int ref_flag = refresh ? 1 : 0;
 
-    Display::get_instance().post_backend_task([this, gen_ptr, gen, pid, safe_off, ref_flag]() {
+    const auto uid = ne_uid_;
+    const auto request = play_request_.load();
+    auto &session = media::MusicSession::get_instance();
+    const auto before = browse || queue_only ? media::MusicSnapshot{} : session.snapshot(false);
+    const auto epoch = before.session_epoch;
+    const bool was_paused = before.state == media::PlayStatus::Paused;
+    const int queue_start = queue_view_start_;
+    const auto stop_generation = session.playback_stop_generation();
+    const bool queued = Display::get_instance().post_backend_task(
+        [this, gen_ptr, gen, pid, safe_off, ref_flag, use, uid, request, epoch, stop_generation, page_seq,
+         previous_end, queue_only, queue_start, was_paused]() {
         if (gen_ptr->load(std::memory_order_acquire) != gen) return;
         char extra[80], payload[48];
-        snprintf(extra, sizeof(extra), "pid=%lld&offset=%d&limit=20&refresh=%d",
-                 static_cast<long long>(pid), safe_off, ref_flag);
+        snprintf(extra, sizeof(extra), "pid=%lld&offset=%d&limit=%d&refresh=%d",
+                 static_cast<long long>(pid), safe_off, previous_end > 0 ? previous_end - safe_off : kLikedFetchCount, ref_flag);
         snprintf(payload, sizeof(payload), "netease:playlist:%lld", static_cast<long long>(pid));
         const std::string url = watch_cloud::build_signed_device_url(
             "/api/device/netease/playlist-tracks", extra, payload);
@@ -4624,10 +6138,90 @@ void ScreenNetease::load_playlist_tracks(int64_t pid, const std::string &name, i
             err = "歌单解析失败";
         }
         Display::get_instance().send_display_task(
-            [this, gen_ptr, gen, pid, safe_off, total, has_more, err = std::move(err), page = std::move(page)]() mutable {
+            [this, gen_ptr, gen, pid, safe_off, total, has_more, use, uid, request, epoch, stop_generation, page_seq,
+             previous_end, queue_only, queue_start, was_paused, err = std::move(err), page = std::move(page)]() mutable {
                 if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+                if (use != PlaylistFetch::Browse) {
+                    if (page_seq != playlist_page_seq_) return;
+                    if (queue_only && (queue_start != queue_view_start_ || view_ != View::Menu || tab_ != Tab::Queue)) return;
+                    if (!logged_in_ || uid != ne_uid_ || !using_playlist_queue_ || !active_is_online_ ||
+                        active_playlist_id_ != pid || request != play_request_) return;
+                    auto &music = media::MusicSession::get_instance();
+                    const auto snap = music.snapshot(false);
+                    const bool advance = !queue_only;
+                    if (advance && (snap.session_epoch != epoch || snap.explicitly_stopped ||
+                        (!was_paused && snap.state == media::PlayStatus::Paused) ||
+                        stop_generation != music.playback_stop_generation() || play_mode_ == PlayMode::Shuffle ||
+                        (use == PlaylistFetch::AutoNext && play_mode_ == PlayMode::SingleLoop))) return;
+                    const bool wrap = safe_off == 0;
+                    if (!err.empty() || page.empty()) {
+                        last_error_ = err.empty() ? "歌单暂无歌曲" : err;
+                        if (is_active_.load()) show_toast(last_error_.c_str());
+                    } else if (previous_end >= 0) {
+                        if (previous_end == active_playlist_base_) {
+                            // Queue browsing must keep the playing song, even at the far end of the window.
+                            if (previous_end == 0) { // previous at the very first song: loop to the last page
+                                active_songs_.clear();
+                                active_idx_ = -1;
+                                active_playlist_has_more_ = has_more;
+                                active_playlist_next_offset_ = safe_off + kLikedFetchCount;
+                            } else if (advance && active_songs_.size() + page.size() > kMaxSavedQueueSongs) {
+                                active_songs_.resize(kMaxSavedQueueSongs - kLikedFetchCount);
+                                active_playlist_next_offset_ = previous_end + static_cast<int>(active_songs_.size());
+                                active_playlist_has_more_ = true;
+                            }
+                            const int count = static_cast<int>(page.size());
+                            active_songs_.insert(active_songs_.begin(), std::make_move_iterator(page.begin()),
+                                                 std::make_move_iterator(page.end()));
+                            if (active_idx_ >= 0) active_idx_ += count;
+                            active_playlist_base_ = safe_off;
+                            active_playlist_total_ = total;
+                            queue_view_start_ = (count - 1) / kLikedRows * kLikedRows;
+                            if (queue_only) {
+                                queue_focus_current_ = false;
+                                save_playback_queue();
+                            }
+                        }
+                        // A concurrent queue page may already have prepended the requested songs.
+                        if (advance && (active_idx_ > 0 || (previous_end == 0 && active_idx_ < 0))) step_track(-1);
+                    } else if (wrap || safe_off == active_playlist_next_offset_) {
+                        if (wrap) {
+                            active_playlist_base_ = 0;
+                            active_songs_.clear();
+                            active_idx_ = -1;
+                        }
+                        // Keep automatic playback bounded even for very long server playlists.
+                        if (advance && active_songs_.size() >= kMaxSavedQueueSongs) {
+                            const int trim = static_cast<int>(active_songs_.size()) - static_cast<int>(kMaxSavedQueueSongs) + kLikedFetchCount;
+                            active_songs_.erase(active_songs_.begin(), active_songs_.begin() + trim);
+                            active_idx_ -= trim;
+                            active_playlist_base_ += trim;
+                            queue_view_start_ = std::max(0, queue_view_start_ - trim);
+                        }
+                        active_songs_.insert(active_songs_.end(), std::make_move_iterator(page.begin()),
+                                             std::make_move_iterator(page.end()));
+                        active_playlist_total_ = total;
+                        active_playlist_has_more_ = has_more;
+                        active_playlist_next_offset_ = safe_off + kLikedFetchCount;
+                        if (!advance) {
+                            queue_focus_current_ = false;
+                            queue_view_start_ += kLikedRows;
+                            save_playback_queue();
+                        }
+                    }
+                    if (advance && previous_end < 0 && err.empty() && !page.empty() &&
+                        active_idx_ + 1 < static_cast<int>(active_songs_.size())) {
+                        // A concurrent UI page fetch may already have appended the same page.
+                        step_track(1);
+                        if (use == PlaylistFetch::AutoNext && play_request_ != request) {
+                            auto_next_request_ = play_request_.load();
+                        }
+                    }
+                    if (is_active_.load() && view_ == View::Menu && tab_ == Tab::Queue) rebuild_active_tab();
+                    return;
+                }
                 pl_tracks_loading_ = false;
-                if (selected_pl_id_ != pid) return;
+                if (!logged_in_ || uid != ne_uid_ || selected_pl_id_ != pid) return;
                 last_error_ = err;
                 if (err.empty()) {
                     pl_offset_ = safe_off;
@@ -4637,12 +6231,39 @@ void ScreenNetease::load_playlist_tracks(int64_t pid, const std::string &name, i
                     else pl_tracks_.insert(pl_tracks_.end(),
                                            std::make_move_iterator(page.begin()),
                                            std::make_move_iterator(page.end()));
+                    if (using_playlist_queue_ && active_playlist_id_ == pid &&
+                        active_is_online_ && (!playing_queued_song_ || pre_queue_online_) &&
+                        (active_songs_.empty() || safe_off + kLikedFetchCount >= active_playlist_next_offset_)) {
+                        active_songs_ = pl_tracks_;
+                        active_playlist_base_ = 0;
+                        active_playlist_next_offset_ = safe_off + kLikedFetchCount;
+                        active_playlist_total_ = total;
+                        active_playlist_has_more_ = has_more;
+                        const auto cur_it = std::find_if(active_songs_.begin(), active_songs_.end(),
+                            [this](const OnlineSong &s) {
+                                return s.id == (playing_queued_song_ ? pre_queue_song_.id : current_online_.id);
+                            });
+                        active_idx_ = cur_it == active_songs_.end() ? -1
+                            : static_cast<int>(cur_it - active_songs_.begin());
+                        save_playback_queue();
+                        if (queue_focus_current_ && active_idx_ < 0 && has_more && active_songs_.size() < 200) {
+                            load_playlist_tracks(pid, active_playlist_name_, active_playlist_next_offset_, false);
+                        }
+                    }
+                } else {
+                    queue_auto_advance_ = false;
                 }
-                if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu && tab_ == Tab::Playlist) {
+                if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu &&
+                    (tab_ == Tab::Playlist || tab_ == Tab::Queue)) {
                     rebuild_active_tab();
                 }
             });
     });
+    if (!queued) {
+        if (browse) pl_tracks_loading_ = false;
+        last_error_ = "请稍后重试";
+        if (is_active_.load()) show_toast(last_error_.c_str());
+    }
 }
 
 std::vector<ScreenNetease::OnlineSong> ScreenNetease::query_catalog(const std::string &query, std::string &error,
@@ -4731,15 +6352,18 @@ void ScreenNetease::play_voice_online(OnlineSong song, std::vector<OnlineSong> q
     }
     active_songs_ = std::move(queue);
     using_liked_queue_ = false;
+    using_playlist_queue_ = false;
     voice_liked_offset_ = liked_offset;
     voice_liked_total_ = favorites ? liked_total : 0;
     voice_liked_loading_ = false;
     const auto found = std::find_if(active_songs_.begin(), active_songs_.end(),
                                     [&](const OnlineSong &item) { return item.id == song.id; });
     active_idx_ = found == active_songs_.end() ? -1 : static_cast<int>(found - active_songs_.begin());
+    current_liked_global_idx_ = (favorites && active_idx_ >= 0) ? (liked_offset + active_idx_) : -1;
     active_is_online_ = true;
     current_local_ = {};
     current_online_ = std::move(song);
+    save_playback_queue();
     resolve_and_play(current_online_, false, std::move(local_url));
 }
 
@@ -4759,7 +6383,23 @@ void ScreenNetease::resume_voice_player()
 {
     const auto session = media::MusicSession::get_instance().snapshot(false);
     if (session.source == media::MusicSource::Netease &&
-        (session.state == media::PlayStatus::Playing || session.state == media::PlayStatus::Buffering)) return;
+        (session.state == media::PlayStatus::Playing || session.state == media::PlayStatus::Buffering)) {
+        pending_voice_resume_ = false;
+        return;
+    }
+    const bool bound = watch_cloud::CloudClient::get_instance().snapshot().bound;
+    if (!playback_history_loaded_ ||
+        (!last_offline_url_.empty() && !offline_scanned_ && current_local_.url.empty()) ||
+        (current_online_.id == 0 && current_local_.url.empty() &&
+         (status_loading_ || liked_loading_ || (!status_received_ && bound)))) {
+        pending_voice_resume_ = true;
+        load_local_caches();
+        if (bound && !status_received_ && !status_loading_) {
+            fetch_status_and_liked(false);
+        }
+        return;
+    }
+    pending_voice_resume_ = false;
     toggle_play_pause();
 }
 
@@ -4772,8 +6412,21 @@ void ScreenNetease::show_current_lyrics()
 void ScreenNetease::start_online_search(const std::string &query)
 {
     if (query.empty()) return;
-    if (!watch_cloud::CloudClient::get_instance().snapshot().bound || !logged_in_) {
+    const auto access = media::netease_offline::classify_online_feature(cloud_binding_state(), logged_in_);
+    if (access == media::netease_offline::OnlineFeatureDecision::Offline) {
+        show_toast("当前无网络，搜歌需要联网");
+        return;
+    }
+    if (access == media::netease_offline::OnlineFeatureDecision::CloudConnecting) {
+        show_toast("云端连接中，请稍候重试");
+        return;
+    }
+    if (access == media::netease_offline::OnlineFeatureDecision::NeedBind) {
         show_bind_prompt_overlay();
+        return;
+    }
+    if (access == media::netease_offline::OnlineFeatureDecision::NeedLogin) {
+        start_qr_login();
         return;
     }
     active_search_query_ = query;
@@ -4838,12 +6491,28 @@ void ScreenNetease::fetch_song_lyric(int64_t song_id)
             }
         }
         bool failed = false;
-        if (id > 0 && (body.empty() || body.find("\"lines\"") == std::string::npos)) {
-            body = request_lyric_json(id);
-            failed = body.empty();
-            if (downloaded && !body.empty()) {
-                media::netease_cache::refresh_download_lyrics(file_url, id, sd_generation, body);
+        const bool cached_ok = !body.empty() && is_lyric_cache_complete(body, id);
+        if (id > 0 && !cached_ok) {
+            std::string cache_lrc;
+            if (media::netease_cache::load_cached_lyric(id, cache_lrc) && is_lyric_cache_complete(cache_lrc, id)) {
+                body = std::move(cache_lrc);
+            } else if (AI_Agents::get_instance().is_wifi_connected() &&
+                       !watch_cloud::CloudClient::get_instance().snapshot().internet_offline) {
+                if (!body.empty()) {
+                    ESP_LOGW("Netease", "Downloaded lyric metadata incomplete for song %lld, refreshing",
+                             static_cast<long long>(id));
+                }
+                std::string fresh = request_lyric_json(id);
+                if (!fresh.empty() && (body.empty() || is_lyric_cache_complete(fresh, id))) {
+                    body = std::move(fresh);
+                    if (downloaded && is_lyric_cache_complete(body, id)) {
+                        media::netease_cache::refresh_download_lyrics(file_url, id, sd_generation, body);
+                    }
+                }
+            } else if (body.empty() && !cache_lrc.empty()) {
+                body = std::move(cache_lrc);
             }
+            failed = body.empty();
         }
         Display::get_instance().send_display_task([this, gen_ptr, gen, song_id, id, selection, local, failed, body = std::move(body)]() {
             if (gen_ptr->load(std::memory_order_acquire) != gen ||
@@ -4886,7 +6555,7 @@ void ScreenNetease::parse_and_set_lyrics(int64_t song_id, const std::string &jso
                     prefix.erase(prefix.find_last_not_of(" \t") + 1);
                     if (prefix == "作词" || prefix == "作曲" || prefix == "编曲" || prefix == "制作人" ||
                         prefix == "混音" || prefix == "母带" || prefix == "监制") continue;
-                    ln.text = watch_ui::sanitize_text(raw, &font_ui_14);
+                    ln.text = watch_ui::normalize_lyric_text(raw);
                     if (ln.text.find_first_not_of(" \t,.!?-") != std::string::npos) lyrics_.push_back(std::move(ln));
                 }
             }
@@ -4894,6 +6563,7 @@ void ScreenNetease::parse_and_set_lyrics(int64_t song_id, const std::string &jso
         }
     }
     sync_active_lyric_line();
+    update_lyric_tick_timer();
     if (is_active_.load(std::memory_order_acquire) && view_ == View::Lyrics) {
         update_lyrics_ui(true);
     } else if (is_active_.load(std::memory_order_acquire) && view_ == View::Player) {
@@ -4920,8 +6590,14 @@ void ScreenNetease::stop_qr_timer()
 
 void ScreenNetease::start_qr_login()
 {
-    if (!watch_cloud::CloudClient::get_instance().snapshot().bound) {
-        show_bind_prompt_overlay();
+    const auto cloud = cloud_binding_state();
+    if (!media::netease_offline::is_network_available(cloud)) {
+        show_toast("当前无网络，请联网后登录");
+        return;
+    }
+    if (!ne_state::binding_active(cloud)) {
+        if (cloud.binding_verified) show_bind_prompt_overlay();
+        else show_toast("云端连接中，请稍候重试");
         return;
     }
     stop_qr_timer();
@@ -4933,7 +6609,7 @@ void ScreenNetease::start_qr_login()
 
     const auto gen_ptr = req_gen_;
     const uint32_t gen = req_gen_->load(std::memory_order_acquire);
-    Display::get_instance().post_backend_task([this, gen_ptr, gen]() {
+    Display::get_instance().post_backend_task([this, gen_ptr, gen, cloud]() {
         if (gen_ptr->load(std::memory_order_acquire) != gen) return;
         const std::string url = watch_cloud::build_signed_device_url("/api/device/netease/qr/start", "", "netease:qr_start");
         int code = 0;
@@ -4951,13 +6627,15 @@ void ScreenNetease::start_qr_login()
             err = "二维码解析失败";
         }
         Display::get_instance().send_display_task(
-            [this, gen_ptr, gen, key = std::move(key), qurl = std::move(qurl), err = std::move(err)]() {
+            [this, gen_ptr, gen, cloud, key = std::move(key), qurl = std::move(qurl), err = std::move(err)]() {
                 if (gen_ptr->load(std::memory_order_acquire) != gen ||
-                    !is_active_.load(std::memory_order_acquire) || view_ != View::QrLogin) return;
+                    !is_active_.load(std::memory_order_acquire) || view_ != View::QrLogin ||
+                    !ne_state::same_active_binding(cloud, cloud_binding_state())) return;
                 if (!err.empty()) {
                     if (qr_status_lbl_) lv_label_set_text(qr_status_lbl_, err.c_str());
                     return;
                 }
+                qr_binding = cloud;
                 qr_unikey_ = key;
                 qr_url_ = qurl;
                 destroy_qr_widget();
@@ -4986,6 +6664,12 @@ void ScreenNetease::poll_qr_status()
 {
     if (qr_poll_in_flight_ || qr_unikey_.empty() || view_ != View::QrLogin ||
         !is_active_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!ne_state::same_active_binding(qr_binding, cloud_binding_state())) {
+        stop_qr_timer();
+        destroy_qr_widget();
+        set_view(View::Player);
         return;
     }
     qr_poll_in_flight_ = true;
@@ -5024,7 +6708,7 @@ void ScreenNetease::poll_qr_status()
                 qr_poll_in_flight_ = false;
                 if (gen_ptr->load(std::memory_order_acquire) != gen ||
                     !is_active_.load(std::memory_order_acquire) || view_ != View::QrLogin ||
-                    key != qr_unikey_) return;
+                    key != qr_unikey_ || !ne_state::same_active_binding(qr_binding, cloud_binding_state())) return;
                 if (!err.empty()) {
                     if (qr_status_lbl_) lv_label_set_text(qr_status_lbl_, err.c_str());
                     return;
@@ -5036,9 +6720,13 @@ void ScreenNetease::poll_qr_status()
                 } else if (st == "expired") {
                     stop_qr_timer();
                     if (qr_status_lbl_) lv_label_set_text(qr_status_lbl_, "二维码已过期，请刷新");
-                } else if (st == "authorized") {
+                } else if (st == "authorized" && uid > 0) {
                     stop_qr_timer();
                     destroy_qr_widget();
+                    ++account_revision;
+                    cached_profile_owner_ = qr_binding.owner;
+                    cached_profile_binding_ = qr_binding.binding_generation;
+                    profile_cached_ = false;
                     logged_in_ = true;
                     ne_uid_ = uid;
                     nickname_ = nick;
@@ -5059,39 +6747,31 @@ void ScreenNetease::poll_qr_status()
 
 void ScreenNetease::perform_logout()
 {
-    if (!watch_cloud::CloudClient::get_instance().snapshot().bound) return;
+    if (!is_network_available()) {
+        show_toast("当前无网络，需联网退出账号");
+        return;
+    }
+    const auto binding = cloud_binding_state();
+    if (!ne_state::binding_active(binding) || cached_profile_binding_ != binding.binding_generation ||
+        cached_profile_owner_ != binding.owner || ne_uid_ <= 0) return;
+    const auto revision = account_revision.load();
+    const auto uid = ne_uid_;
     const auto gen_ptr = req_gen_;
     const uint32_t gen = req_gen_->load(std::memory_order_acquire);
-    Display::get_instance().post_backend_task([this, gen_ptr, gen]() {
+    Display::get_instance().post_backend_task([this, gen_ptr, gen, binding, revision, uid]() {
+        if (gen_ptr->load() != gen || revision != account_revision.load() ||
+            !ne_state::same_active_binding(binding, cache_binding())) return;
         const std::string url = watch_cloud::build_signed_device_url("/api/device/netease/logout", "", "netease:logout");
         int code = 0;
         std::string body;
         const bool ok = !url.empty() && http_json_call(url, HTTP_METHOD_POST, code, body) && code == 200;
-        Display::get_instance().send_display_task([this, gen_ptr, gen, ok]() {
-            if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+        Display::get_instance().send_display_task([this, gen_ptr, gen, ok, binding, revision, uid]() {
+            if (gen_ptr->load(std::memory_order_acquire) != gen || revision != account_revision.load() ||
+                uid != ne_uid_ || !ne_state::same_active_binding(binding, cloud_binding_state())) return;
             if (ok) {
-                logged_in_ = false;
-                ne_uid_ = 0;
-                nickname_.clear();
-                vip_type_ = 0;
-                liked_total_ = 0;
-                liked_etag_.clear();
-                liked_songs_.clear();
-                liked_ids_.clear();
-                daily_songs_.clear();
-                user_playlists_.clear();
-                charts_.clear();
-                pl_tracks_.clear();
-                recent_plays_.clear();
-                last_offline_url_.clear();
-                if (!play_state_ && !player_resolving_) {
-                    current_online_ = {};
-                    current_local_ = {};
-                }
+                purge_cached_session(true);
                 status_received_ = true;
-                profile_cached_ = false;
                 last_status_attempt_us_ = 0;
-                liked_has_more_ = false;
                 set_tab(Tab::Offline);
             } else {
                 last_error_ = "退出失败，请重试";
@@ -5103,6 +6783,11 @@ void ScreenNetease::perform_logout()
 
 void ScreenNetease::play_offline_index(int idx)
 {
+    if (!watch_audio::can_start_music()) return;
+    if (!storage::sd_ready()) {
+        if (is_active_.load()) show_toast(storage::sd_unavailable_message());
+        return;
+    }
     if (idx < 0 || idx >= static_cast<int>(offline_songs_.size()) || !AudioPlaybackHelper::is_running()) return;
     ++play_request_;
     media::MusicSession::get_instance().note_user_action();
@@ -5113,11 +6798,17 @@ void ScreenNetease::play_offline_index(int idx)
 
     active_is_online_ = false;
     playing_queued_song_ = false;
+    pending_voice_resume_ = false;
+    queue_anchoring_ = false;
+    queue_window_loading_ = false;
     voice_liked_total_ = 0;
+    current_liked_global_idx_ = -1;
     voice_liked_loading_ = false;
     active_idx_ = idx;
     current_local_ = offline_songs_[idx];
+    last_offline_url_ = current_local_.url;
     current_online_ = OnlineSong{};
+    save_playback_queue();
     current_play_url_ = current_local_.url;
     current_stream_direct_url_.clear();
     current_use_proxy_ = false;
@@ -5126,8 +6817,11 @@ void ScreenNetease::play_offline_index(int idx)
     interruption_epoch_ = 0;
     local_elapsed_ms_ = 0;
     local_duration_ms_ = 0;
+    set_elapsed_anchor(0, false);
+    update_lyric_tick_timer();
     buffering_ = false;
     expect_auto_next_ = true;
+    if (refresh_timer_) lv_timer_resume(refresh_timer_);
     lyrics_.clear();
     lyric_target_y_ = -1;
     lyric_song_id_ = 0;
@@ -5161,6 +6855,7 @@ void ScreenNetease::play_offline_index(int idx)
 
 void ScreenNetease::play_online_from(ActiveList list_kind, int idx)
 {
+    if (!watch_audio::can_start_music()) return;
     if (!AudioPlaybackHelper::is_running()) return;
     const auto &vec = list_kind == ActiveList::Recent ? recent_plays_
                     : (list_kind == ActiveList::Daily) ? daily_songs_
@@ -5169,35 +6864,62 @@ void ScreenNetease::play_online_from(ActiveList list_kind, int idx)
     if (idx < 0 || idx >= static_cast<int>(vec.size())) return;
     active_is_online_ = true;
     playing_queued_song_ = false;
+    pending_voice_resume_ = false;
+    queue_anchoring_ = false;
+    queue_window_loading_ = false;
     voice_liked_total_ = 0;
+    current_liked_global_idx_ = -1;
     voice_liked_loading_ = false;
     active_idx_ = idx;
     current_online_ = vec[idx];
     current_local_ = LocalSong{};
     using_liked_queue_ = list_kind == ActiveList::Recent || list_kind == ActiveList::Liked;
+    using_playlist_queue_ = list_kind == ActiveList::Playlist && selected_pl_id_ > 0;
+    if (using_playlist_queue_) {
+        active_playlist_id_ = selected_pl_id_;
+        active_playlist_name_ = selected_pl_name_;
+        active_playlist_total_ = pl_total_;
+        active_playlist_base_ = 0;
+        active_playlist_next_offset_ = pl_offset_ + kLikedFetchCount;
+        active_playlist_has_more_ = pl_has_more_;
+    } else {
+        active_playlist_id_ = 0;
+        active_playlist_name_.clear();
+        active_playlist_total_ = 0;
+        active_playlist_has_more_ = false;
+    }
+    queue_focus_current_ = true;
     if (using_liked_queue_) sync_liked_queue();
     else active_songs_ = vec;
+    save_playback_queue();
     resolve_and_play(current_online_);
 }
 
 void ScreenNetease::resolve_and_play(const OnlineSong &song, bool legacy_resolve, std::string local_url)
 {
+    if (!watch_audio::can_start_music()) return;
     if (!AudioPlaybackHelper::is_running() || song.id <= 0) return;
     ESP_LOGI(TAG, "Playback request song=%lld legacy=%d", static_cast<long long>(song.id), legacy_resolve);
     auto &session = media::MusicSession::get_instance();
+    const auto stop_generation = session.playback_stop_generation();
     const auto previous = session.snapshot(false);
+    const uint32_t request = ++play_request_;
+    ai_agents_music_resolving(request, song.title);
     if (!player_resolving_ && previous.source == media::MusicSource::Netease &&
             (previous.can_pause || previous.state == media::PlayStatus::Paused)) {
         session.clear_proxy_fallback();
         AudioPlaybackHelper::call_function_async(AudioPlaybackHelper::FunctionId::Stop);
     }
     player_resolving_ = true;
+    pending_voice_resume_ = false;
     player_note_ = "准备播放";
     interruption_epoch_ = 0;
     current_play_url_.clear();
     current_stream_direct_url_.clear();
     local_elapsed_ms_ = 0;
     local_duration_ms_ = song.duration_ms;
+    set_elapsed_anchor(0, false);
+    update_lyric_tick_timer();
     recent_recorded_song_ = 0;
     lyrics_.clear();
     lyric_target_y_ = -1;
@@ -5219,15 +6941,15 @@ void ScreenNetease::resolve_and_play(const OnlineSong &song, bool legacy_resolve
     const auto gen_ptr = req_gen_;
     const uint32_t gen = req_gen_->load(std::memory_order_acquire);
     const OnlineSong target = song;
-    const uint32_t request = ++play_request_;
     const uint32_t owner = previous.session_epoch;
     const bool high_quality = !legacy_resolve && watch_config::get().netease_high_quality;
     netease_trace::mark(netease_trace::Step::StreamQuality, high_quality, legacy_resolve);
 
-    const bool queued = Display::get_instance().post_backend_task([this, gen_ptr, gen, request, owner, target, legacy_resolve, high_quality,
+    const bool queued = Display::get_instance().post_backend_task([this, gen_ptr, gen, request, owner, stop_generation, target, legacy_resolve, high_quality,
                                                                  local_url = std::move(local_url)]() {
         if (gen_ptr->load(std::memory_order_acquire) != gen || play_request_ != request) return;
-        const std::string dl_url = !local_url.empty() ? local_url : media::MusicDownloader::get_instance().find_downloaded_url(
+        const std::string dl_url = !local_url.empty() && (!local_url.starts_with("file://sdcard/") || storage::sd_ready()) ? local_url :
+            media::MusicDownloader::get_instance().find_downloaded_url(
             target.title, "", target.artist, "netease");
         const std::string cached_url = dl_url.empty() ? media::netease_cache::find_cached_audio_url(target.id) : "";
 
@@ -5236,20 +6958,37 @@ void ScreenNetease::resolve_and_play(const OnlineSong &song, bool legacy_resolve
         bool is_downloaded_file = false;
         bool direct_mp3 = false;
         bool by_song_id = false;
+        bool show_toast_on_err = false;
         std::string raw_url, fallback_url, reason;
 
-        if (!dl_url.empty()) {
+        const auto route = media::netease_offline::classify_playback_route(
+            !dl_url.empty(), !cached_url.empty(), cloud_binding_state());
+
+        if (route == media::netease_offline::PlaybackRouteDecision::PlayDownload) {
             ok = is_local_file = is_downloaded_file = true;
             raw_url = dl_url;
             reason = "已下载";
-        } else if (!cached_url.empty()) {
+        } else if (route == media::netease_offline::PlaybackRouteDecision::PlayCache) {
             ok = is_local_file = true;
             raw_url = cached_url;
             reason = "已缓存";
-        } else if (!watch_cloud::CloudClient::get_instance().snapshot().bound) {
-            Display::get_instance().send_display_task([this, gen_ptr, gen, request, target]() {
+        } else if (route == media::netease_offline::PlaybackRouteDecision::OfflineUncached) {
+            reason = "无网络未缓存，需联网播放";
+            show_toast_on_err = true;
+        } else if (route == media::netease_offline::PlaybackRouteDecision::CloudConnecting) {
+            watch_cloud::CloudClient::get_instance().reconnect_now();
+            reason = "云端连接中，请稍候重试";
+            show_toast_on_err = true;
+        } else if (route == media::netease_offline::PlaybackRouteDecision::NeedBind) {
+            Display::get_instance().send_display_task([this, gen_ptr, gen, request, stop_generation]() {
                 if (gen_ptr->load(std::memory_order_acquire) != gen || play_request_ != request) return;
                 player_resolving_ = false;
+                ai_agents_music_resolved(request);
+                if (media::MusicSession::get_instance().playback_stop_generation() != stop_generation) {
+                    player_note_.clear();
+                    if (is_active_.load(std::memory_order_acquire)) update_player_ui();
+                    return;
+                }
                 if (is_active_.load(std::memory_order_acquire)) {
                     show_bind_prompt_overlay();
                     update_player_ui();
@@ -5280,7 +7019,15 @@ void ScreenNetease::resolve_and_play(const OnlineSong &song, bool legacy_resolve
                 std::string body;
                 const bool ok_http = !req_url.empty() && http_json_call(req_url, HTTP_METHOD_GET, code, body);
                 if (!ok_http || code != 200) {
-                    reason = ok_http ? parse_detail_err(body, "获取播放链接失败") : "网络请求失败";
+                    if (!is_network_available()) {
+                        reason = "无网络未缓存，需联网播放";
+                        show_toast_on_err = true;
+                    } else if (req_url.empty() && std::time(nullptr) < 1700000000) {
+                        reason = "时间同步中，请稍候重试";
+                        show_toast_on_err = true;
+                    } else {
+                        reason = ok_http ? parse_detail_err(body, "获取播放链接失败") : "网络请求失败";
+                    }
                 } else if (cJSON *root = cJSON_ParseWithOpts(body.c_str(), nullptr, true)) {
                     ok = json_bool(root, "ok", false) && !json_bool(root, "is_trial", false);
                     raw_url = json_str(root, "url");
@@ -5298,16 +7045,28 @@ void ScreenNetease::resolve_and_play(const OnlineSong &song, bool legacy_resolve
         }
 
         Display::get_instance().send_display_task(
-            [this, gen_ptr, gen, request, owner, target, ok, is_local_file, is_downloaded_file, direct_mp3, by_song_id,
+            [this, gen_ptr, gen, request, owner, stop_generation, target, ok, is_local_file, is_downloaded_file,
+             direct_mp3, by_song_id, show_toast_on_err,
              raw_url = std::move(raw_url), fallback_url = std::move(fallback_url), reason = std::move(reason)]() {
                 if (gen_ptr->load(std::memory_order_acquire) != gen || play_request_ != request) return;
                 player_resolving_ = false;
+                lib_utils::FunctionGuard clear_pending([request] { ai_agents_music_resolved(request); });
+                if (!watch_audio::can_start_music() ||
+                        media::MusicSession::get_instance().playback_stop_generation() != stop_generation) {
+                    expect_auto_next_ = false;
+                    player_note_.clear();
+                    if (is_active_.load(std::memory_order_acquire)) update_player_ui();
+                    return;
+                }
                 const auto current = media::MusicSession::get_instance().snapshot(false);
                 if (!active_is_online_ || current_online_.id != target.id ||
                         (current.session_epoch != owner && current.source != media::MusicSource::Netease)) return;
                 if (!ok) {
                     player_note_ = reason.empty() ? "无法播放此曲" : reason;
-                    if (is_active_.load(std::memory_order_acquire)) update_player_ui();
+                    if (is_active_.load(std::memory_order_acquire)) {
+                        update_player_ui();
+                        if (show_toast_on_err) show_toast(player_note_.c_str());
+                    }
                     return;
                 }
 
@@ -5383,6 +7142,7 @@ void ScreenNetease::resolve_and_play(const OnlineSong &song, bool legacy_resolve
     });
     if (!queued) {
         player_resolving_ = false;
+        ai_agents_music_resolved(request);
         player_note_ = "请稍后重试";
         if (is_active_.load(std::memory_order_acquire)) update_player_ui();
     }
@@ -5390,8 +7150,23 @@ void ScreenNetease::resolve_and_play(const OnlineSong &song, bool legacy_resolve
 
 void ScreenNetease::download_or_promote_song(const OnlineSong &song, bool toggle)
 {
+    // Bind to the card at the tap, but don't pin the mount across network requests.
+    const auto sd_generation = storage::sd_generation();
     if (song.id <= 0 || is_song_downloaded(song.title, song.artist)) return;
     if (!pending_download_title_.empty()) return;
+    const auto auto_dl = media::netease_cache::auto_download_status();
+    if (auto_dl.active && auto_dl.song_id == song.id) {
+        if (!toggle) return;
+        media::netease_cache::cancel_stream_auto_download(song.id);
+        update_downloads(media::MusicDownloader::get_instance().status());
+        if (is_active_.load(std::memory_order_acquire)) {
+            if (view_ == View::Menu) rebuild_active_tab();
+            else if (view_ == View::SearchResults) rebuild_search_results();
+            else if (view_ == View::Player && more_open_) set_more_popup(true);
+            show_toast("已取消下载", 1400);
+        }
+        return;
+    }
     const auto dl = media::MusicDownloader::get_instance().status();
     if (dl.state == media::DownloadState::Downloading && dl.song_name == song.title) {
         if (!toggle) return;
@@ -5399,27 +7174,31 @@ void ScreenNetease::download_or_promote_song(const OnlineSong &song, bool toggle
         if (is_active_.load(std::memory_order_acquire)) {
             if (view_ == View::Menu) rebuild_active_tab();
             else if (view_ == View::SearchResults) rebuild_search_results();
-            else if (view_ == View::Player) update_player_ui();
+            else if (view_ == View::Player && more_open_) set_more_popup(true);
         }
         return;
     }
-    if (dl.state == media::DownloadState::Downloading && dl.song_name != song.title) {
-        player_note_ = "已有其他下载任务";
-        if (is_active_.load(std::memory_order_acquire) && view_ == View::Player) update_player_ui();
+    if (!storage::sd_ready()) {
+        if (is_active_.load()) show_toast(storage::sd_unavailable_message());
+        return;
+    }
+    if ((dl.state == media::DownloadState::Downloading && dl.song_name != song.title) ||
+        (auto_dl.active && auto_dl.song_id != song.id)) {
+        if (is_active_.load(std::memory_order_acquire)) show_toast("已有其他下载任务", 1500);
         return;
     }
 
     last_dl_done_seen_ = false;
+    pending_download_song_id_ = song.id;
     pending_download_title_ = song.title.empty() ? "正在下载" : song.title;
     update_downloads(dl);
-    player_note_ = "准备下载...";
-    if (is_active_.load(std::memory_order_acquire) && view_ == View::Player) update_player_ui();
+    if (is_active_.load(std::memory_order_acquire) && view_ == View::Player && more_open_) set_more_popup(true);
     const auto gen_ptr = req_gen_;
     const uint32_t gen = req_gen_->load(std::memory_order_acquire);
     const OnlineSong target = song;
     const bool high_quality = watch_config::get().netease_high_quality;
 
-    const bool queued = Display::get_instance().post_backend_task([this, gen_ptr, gen, target, high_quality]() {
+    const bool queued = Display::get_instance().post_backend_task([this, gen_ptr, gen, target, high_quality, sd_generation]() {
         if (gen_ptr->load(std::memory_order_acquire) != gen) return;
         std::string promoted_url;
         const auto record_quality = [target, high_quality](std::string metadata) {
@@ -5440,8 +7219,11 @@ void ScreenNetease::download_or_promote_song(const OnlineSong &song, bool toggle
             cJSON_Delete(root);
             return result;
         };
-        const auto sd_generation = storage::sd_generation();
-        if (media::netease_cache::promote_cache_to_download(target.id, target.title, target.artist, high_quality, promoted_url)) {
+        storage::SdAccess card;
+        const bool promoted = card && sd_generation == storage::sd_generation() &&
+            media::netease_cache::promote_cache_to_download(target.id, target.title, target.artist, high_quality, promoted_url);
+        card.reset();
+        if (promoted) {
             std::string metadata;
             if (!media::netease_cache::load_cached_lyric(target.id, metadata)) {
                 metadata = "{\"song_id\":" + std::to_string(target.id) + "}";
@@ -5456,27 +7238,92 @@ void ScreenNetease::download_or_promote_song(const OnlineSong &song, bool toggle
             media::MusicSession::get_instance().scan_local_tracks();
             Display::get_instance().send_display_task([this, gen_ptr, gen, info_saved]() {
                 if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+                pending_download_song_id_ = 0;
                 pending_download_title_.clear();
                 scan_offline_songs();
-                player_note_ = info_saved ? "已保存到网易云目录" : "已下载，歌曲信息保存失败";
                 update_downloads(media::MusicDownloader::get_instance().status());
-                if (is_active_.load(std::memory_order_acquire)) update_player_ui();
+                if (is_active_.load(std::memory_order_acquire)) {
+                    if (view_ == View::Player && more_open_) set_more_popup(true);
+                    else if (view_ == View::Menu) rebuild_active_tab();
+                    else if (view_ == View::SearchResults) rebuild_search_results();
+                    show_toast(info_saved ? "已保存到已下载" : "已下载，歌曲信息保存失败", 1600);
+                }
             });
-            if (metadata.find("\"lines\"") == std::string::npos &&
+            if (!is_lyric_cache_complete(metadata, target.id) &&
                 watch_cloud::CloudClient::get_instance().snapshot().connected) {
-                metadata = request_lyric_json(target.id);
-                if (!metadata.empty()) {
-                    media::netease_cache::refresh_download_lyrics(promoted_url, target.id, sd_generation, record_quality(metadata));
+                std::string fresh = request_lyric_json(target.id);
+                if (is_lyric_cache_complete(fresh, target.id)) {
+                    media::netease_cache::refresh_download_lyrics(promoted_url, target.id, sd_generation, record_quality(fresh));
                 }
             }
             return;
         }
-        if (!watch_cloud::CloudClient::get_instance().snapshot().bound) {
+
+        /* Same-song listen-while-downloading: attach to the active stream cache so we reuse its
+           paced TCP flow with zero extra bandwidth/window contention, and auto-promote on completion. */
+        {
+            std::string stream_meta;
+            if (!media::netease_cache::load_cached_lyric(target.id, stream_meta) &&
+                watch_cloud::CloudClient::get_instance().snapshot().connected) {
+                stream_meta = request_lyric_json(target.id);
+            }
+            stream_meta = record_quality(std::move(stream_meta));
+            auto fallback = [target, high_quality, stream_meta, sd_generation]() {
+                Display::get_instance().post_backend_task([target, high_quality, stream_meta, sd_generation]() {
+                    storage::SdAccess sd;
+                    if (!sd || sd_generation != storage::sd_generation()) return;
+                    auto &dlm = media::MusicDownloader::get_instance();
+                    if (!dlm.find_downloaded_url(target.title, "", target.artist, "netease").empty()) return;
+                    const auto url = media::netease_cache::signed_offline_audio_url(target.id, high_quality);
+                    if (!url.empty()) {
+                        (void)dlm.start_or_resume(target.title, url, target.artist, "netease", true, stream_meta);
+                    }
+                });
+            };
+            storage::SdAccess sd;
+            if (sd && sd_generation == storage::sd_generation() && media::netease_cache::request_stream_auto_download(
+                    target.id, target.title, target.artist, high_quality, stream_meta, std::move(fallback))) {
+                Display::get_instance().send_display_task([this, gen_ptr, gen]() {
+                    if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+                    pending_download_song_id_ = 0;
+                    pending_download_title_.clear();
+                    update_downloads(media::MusicDownloader::get_instance().status());
+                    if (is_active_.load(std::memory_order_acquire)) {
+                        if (view_ == View::Player && more_open_) set_more_popup(true);
+                        else if (view_ == View::Menu) rebuild_active_tab();
+                        else if (view_ == View::SearchResults) rebuild_search_results();
+                    }
+                });
+                return;
+            }
+        }
+
+        const auto cloud_dl = cloud_binding_state();
+        if (!media::netease_offline::is_network_available(cloud_dl)) {
             Display::get_instance().send_display_task([this, gen_ptr, gen]() {
                 if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+                pending_download_song_id_ = 0;
                 pending_download_title_.clear();
                 update_downloads(media::MusicDownloader::get_instance().status());
-                if (is_active_.load(std::memory_order_acquire)) show_bind_prompt_overlay();
+                if (is_active_.load(std::memory_order_acquire)) {
+                    if (view_ == View::Player && more_open_) set_more_popup(true);
+                    show_toast("无网络未缓存，需联网下载");
+                }
+            });
+            return;
+        }
+        if (!ne_state::binding_active(cloud_dl)) {
+            const bool verified = cloud_dl.binding_verified;
+            Display::get_instance().send_display_task([this, gen_ptr, gen, verified]() {
+                if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+                pending_download_song_id_ = 0;
+                pending_download_title_.clear();
+                update_downloads(media::MusicDownloader::get_instance().status());
+                if (is_active_.load(std::memory_order_acquire)) {
+                    if (view_ == View::Player && more_open_) set_more_popup(true);
+                    if (verified) show_bind_prompt_overlay();
+                    else show_toast("云端连接中，请稍候重试");
+                }
             });
             return;
         }
@@ -5484,29 +7331,40 @@ void ScreenNetease::download_or_promote_song(const OnlineSong &song, bool toggle
         auto metadata = record_quality(request_lyric_json(target.id));
         auto raw_url = media::netease_cache::signed_offline_audio_url(target.id, high_quality);
         Display::get_instance().send_display_task(
-            [this, gen_ptr, gen, target, raw_url = std::move(raw_url), metadata = std::move(metadata)]() mutable {
+            [this, gen_ptr, gen, target, sd_generation, raw_url = std::move(raw_url), metadata = std::move(metadata)]() mutable {
                 if (gen_ptr->load(std::memory_order_acquire) != gen) return;
+                pending_download_song_id_ = 0;
                 pending_download_title_.clear();
-                if (!raw_url.empty()) {
+                std::string toast_err;
+                storage::SdAccess sd;
+                if (!sd || sd_generation != storage::sd_generation()) {
+                    toast_err = storage::sd_unavailable_message();
+                } else if (!raw_url.empty()) {
                     const auto job = media::MusicDownloader::get_instance().start_or_resume(
                         target.title, raw_url, target.artist, "netease", true, std::move(metadata));
-                    player_note_ = job.message;
+                    if (job.state == media::DownloadState::Error || job.state == media::DownloadState::Idle) {
+                        toast_err = job.message;
+                    }
                 } else {
-                    player_note_ = "无法获取下载地址";
+                    toast_err = "无法获取下载地址";
                 }
                 update_downloads(media::MusicDownloader::get_instance().status());
                 if (is_active_.load(std::memory_order_acquire)) {
                     if (view_ == View::Menu) rebuild_active_tab();
                     else if (view_ == View::SearchResults) rebuild_search_results();
-                    else if (view_ == View::Player) update_player_ui();
+                    else if (view_ == View::Player && more_open_) set_more_popup(true);
+                    if (!toast_err.empty()) show_toast(toast_err.c_str(), 1800);
                 }
             });
     });
     if (!queued) {
+        pending_download_song_id_ = 0;
         pending_download_title_.clear();
-        player_note_ = "请稍后重试";
         update_downloads(media::MusicDownloader::get_instance().status());
-        if (is_active_.load(std::memory_order_acquire) && view_ == View::Player) update_player_ui();
+        if (is_active_.load(std::memory_order_acquire)) {
+            if (view_ == View::Player && more_open_) set_more_popup(true);
+            show_toast("请稍后重试", 1400);
+        }
     }
 }
 
@@ -5518,12 +7376,18 @@ void ScreenNetease::toggle_player_download()
 
 void ScreenNetease::toggle_play_pause()
 {
+    if (!watch_audio::can_start_music()) return;
     const int64_t now_us = esp_timer_get_time();
     if (now_us < toggle_guard_until_us_) return;
     toggle_guard_until_us_ = now_us + 320000LL;
     media::MusicSession::get_instance().note_user_action();
 
     const auto snap = media::MusicSession::get_instance().snapshot(false);
+    if (!active_is_online_ && current_local_.url.starts_with("file://sdcard/") &&
+        play_state_ != 1 && !buffering_ && !storage::sd_ready()) {
+        show_toast(storage::sd_unavailable_message());
+        return;
+    }
     if (snap.source == media::MusicSource::Netease && (play_state_ != 0 || buffering_)) {
         // Use the same transport as the notification card. Calling Resume
         // directly leaves XiaoZhi's music state paused after a card pause.
@@ -5537,7 +7401,8 @@ void ScreenNetease::toggle_play_pause()
     }
 
     if (!logged_in_ && current_online_.id == 0 && current_local_.url.empty()) {
-        start_qr_login();
+        if (!offline_songs_.empty()) play_offline_index(0);
+        else start_qr_login();
     } else if (active_is_online_ && current_online_.id > 0) {
         resolve_and_play(current_online_);
     } else if (!active_is_online_ && active_idx_ >= 0 && active_idx_ < static_cast<int>(offline_songs_.size())) {
@@ -5549,6 +7414,7 @@ void ScreenNetease::toggle_play_pause()
 
 void ScreenNetease::play_queued_song(size_t index)
 {
+    if (!watch_audio::can_start_music()) return;
     if (index >= next_songs_.size()) return;
     if (!playing_queued_song_) {
         pre_queue_online_ = active_is_online_;
@@ -5558,6 +7424,7 @@ void ScreenNetease::play_queued_song(size_t index)
     current_online_ = std::move(next_songs_[index]);
     next_songs_.erase(next_songs_.begin() + index);
     active_is_online_ = true;
+    save_playback_queue();
     resolve_and_play(current_online_);
 }
 
@@ -5577,8 +7444,9 @@ std::vector<int> ScreenNetease::playback_order(int size) const
     return order;
 }
 
-void ScreenNetease::step_track(int delta)
+void ScreenNetease::step_track(int delta, bool natural_end)
 {
+    if (!watch_audio::can_start_music()) return;
     if (delta > 0 && !next_songs_.empty()) {
         play_queued_song(0);
         return;
@@ -5588,8 +7456,12 @@ void ScreenNetease::step_track(int delta)
         active_is_online_ = pre_queue_online_;
         current_online_ = std::move(pre_queue_song_);
         if (delta < 0) {
-            if (active_is_online_ && current_online_.id > 0) resolve_and_play(current_online_);
-            else if (active_idx_ >= 0) play_offline_index(active_idx_);
+            if (active_is_online_ && current_online_.id > 0) {
+                save_playback_queue();
+                resolve_and_play(current_online_);
+            } else if (active_idx_ >= 0) {
+                play_offline_index(active_idx_);
+            }
             return;
         }
     }
@@ -5607,8 +7479,11 @@ void ScreenNetease::step_track(int delta)
 
     if (active_is_online_) {
         if (active_songs_.empty()) return;
-        if (voice_liked_total_ > 0 && active_idx_ >= 0 && play_mode_ != PlayMode::Shuffle) {
-            const int absolute = (voice_liked_offset_ + active_idx_ + delta + voice_liked_total_) % voice_liked_total_;
+        const bool online = is_network_available();
+        if (online && voice_liked_total_ > 0 && play_mode_ != PlayMode::Shuffle &&
+            (active_idx_ >= 0 || current_liked_global_idx_ >= 0)) {
+            const int cur_global = active_idx_ >= 0 ? (voice_liked_offset_ + active_idx_) : current_liked_global_idx_;
+            const int absolute = (cur_global + delta + voice_liked_total_) % voice_liked_total_;
             const int index = absolute - voice_liked_offset_;
             if (index < 0 || index >= static_cast<int>(active_songs_.size())) {
                 if (voice_liked_loading_) return;
@@ -5632,17 +7507,41 @@ void ScreenNetease::step_track(int delta)
                 return;
             }
             active_idx_ = index;
+            current_liked_global_idx_ = voice_liked_offset_ + active_idx_;
             current_online_ = active_songs_[active_idx_];
+            save_playback_queue();
             resolve_and_play(current_online_);
             return;
         }
-        if (delta > 0 && play_mode_ != PlayMode::Shuffle && using_liked_queue_ && liked_has_more_ &&
+        if (online && delta > 0 && play_mode_ != PlayMode::Shuffle && using_playlist_queue_ &&
+            active_playlist_id_ > 0 && active_idx_ == static_cast<int>(active_songs_.size()) - 1 &&
+            (active_playlist_has_more_ || active_playlist_base_ > 0)) {
+            load_playlist_tracks(active_playlist_id_, active_playlist_name_,
+                                 active_playlist_has_more_ ? active_playlist_next_offset_ : 0, false,
+                                 natural_end ? PlaylistFetch::AutoNext : PlaylistFetch::Next);
+            return;
+        }
+        if (online && delta < 0 && play_mode_ != PlayMode::Shuffle && using_playlist_queue_ &&
+            active_playlist_id_ > 0 && active_idx_ == 0 &&
+            (active_playlist_base_ > 0 || (active_playlist_has_more_ && active_playlist_total_ > 0))) {
+            const int offset = active_playlist_base_ > 0 ? std::max(0, active_playlist_base_ - kLikedFetchCount)
+                             : (active_playlist_total_ - 1) / kLikedFetchCount * kLikedFetchCount;
+            load_playlist_tracks(active_playlist_id_, active_playlist_name_, offset, false, PlaylistFetch::Previous);
+            return;
+        }
+        if (online && delta > 0 && play_mode_ != PlayMode::Shuffle && using_liked_queue_ && liked_has_more_ &&
             active_idx_ == static_cast<int>(active_songs_.size()) - 1) {
             load_liked_page(liked_next_offset_, false, false, current_online_.id);
             return;
         }
+        if (online && play_mode_ == PlayMode::Shuffle && using_liked_queue_ && liked_has_more_ &&
+            !liked_loading_ && liked_songs_.size() < 200) {
+            load_liked_page(liked_next_offset_, false, false);
+        }
         active_idx_ = pick_idx(static_cast<int>(active_songs_.size()), active_idx_);
+        if (voice_liked_total_ > 0) current_liked_global_idx_ = voice_liked_offset_ + active_idx_;
         current_online_ = active_songs_[active_idx_];
+        save_playback_queue();
         resolve_and_play(current_online_);
         return;
     }
@@ -5678,11 +7577,41 @@ void ScreenNetease::set_volume_direct(int val, bool finished)
 
 void ScreenNetease::refresh_playback_status()
 {
+    if (is_active_.load(std::memory_order_acquire) && view_ == View::Menu &&
+        Display::get_instance().is_scroll_or_drag_active()) {
+        return;
+    }
     if (rebuild_after_scroll_ && is_active_.load() && view_ == View::Menu && list_container_ &&
         !Display::get_instance().pointer_pressed_ && !lv_obj_is_scrolling(list_container_)) {
         rebuild_active_tab();
     }
     refresh_account_if_idle();
+    const bool online_now = is_network_available();
+    if (online_now != last_online_state_) {
+        last_online_state_ = online_now;
+        if (is_active_.load(std::memory_order_acquire)) {
+            if (view_ == View::Menu) rebuild_active_tab();
+            else if (view_ == View::Player) update_player_ui();
+        }
+    }
+    const auto card = storage::sd_generation();
+    if (media_sd_generation_ != card) {
+        media_sd_generation_ = card;
+        offline_songs_.clear();
+        cached_song_ids_.clear();
+        quality_upgrades_.clear();
+        quality_loading_ = false;
+        if (!active_is_online_ || (playing_queued_song_ && !pre_queue_online_)) active_idx_ = -1;
+        if (storage::sd_ready()) {
+            refresh_cached_song_ids();
+            scan_offline_songs();
+            if (tab_ == Tab::CacheQuality) scan_quality_upgrades();
+        }
+        if (is_active_.load() && view_ == View::Menu) rebuild_active_tab();
+    } else if (storage::sd_ready() && loaded_cache_generation_ != media::netease_cache::cache_generation()) {
+        refresh_cached_song_ids();
+        scan_offline_songs();
+    }
     const auto dl = media::MusicDownloader::get_instance().status();
     update_downloads(dl);
     if (dl.state == media::DownloadState::Done && !last_dl_done_seen_ &&
@@ -5691,7 +7620,9 @@ void ScreenNetease::refresh_playback_status()
         scan_offline_songs();
     } else if (dl.state == media::DownloadState::Downloading) {
         last_dl_done_seen_ = false;
-        if (is_active_.load(std::memory_order_acquire) && view_ == View::Player && more_open_) set_more_popup(true);
+    }
+    if (is_active_.load(std::memory_order_acquire) && view_ == View::Player && more_open_) {
+        set_more_popup(true);
     }
 
     const auto gen_ptr = req_gen_;
@@ -5739,6 +7670,9 @@ void ScreenNetease::refresh_playback_status()
             buffer_percent_ = snap.buffer_percent;
             if (!buffering_ && !progress_dragging_ && esp_timer_get_time() >= seek_guard_until_us_) {
                 local_elapsed_ms_ = st.elapsed_ms;
+                set_elapsed_anchor(st.elapsed_ms, play_state_ == 1);
+            } else {
+                elapsed_anchor_running_ = (play_state_ == 1 && !buffering_ && !progress_dragging_);
             }
             if (local_duration_ms_ == 0 && st.stream_bytes > 0 && next_state != 0) {
                 local_duration_ms_ = static_cast<uint32_t>(std::min<uint64_t>(
@@ -5807,7 +7741,7 @@ void ScreenNetease::refresh_playback_status()
                     else if (!active_is_online_ && active_idx_ >= 0) play_offline_index(active_idx_);
                 } else {
                     const auto ended_id = current_online_.id;
-                    step_track(1);
+                    step_track(1, true);
                     if (active_is_online_ && current_online_.id != ended_id && play_request_ != request) {
                         auto_next_request_ = play_request_.load();
                     }
@@ -5834,12 +7768,15 @@ void ScreenNetease::refresh_playback_status()
             buffering_ = snap.buffering;
             buffer_percent_ = snap.buffer_percent;
             local_elapsed_ms_ = st.elapsed_ms;
+            set_elapsed_anchor(st.elapsed_ms, play_state_ == 1 && !buffering_);
         } else if (!player_resolving_) {
             play_state_ = 0;
             buffering_ = false;
             expect_auto_next_ = false;
+            set_elapsed_anchor(local_elapsed_ms_, false);
         }
 
+        update_lyric_tick_timer();
         if (play_state_ == 1 || !lyrics_.empty()) {
             sync_active_lyric_line();
         }
@@ -5867,7 +7804,8 @@ void ScreenNetease::refresh_playback_status()
 
 bool ScreenNetease::handle_media_control(const std::string &action)
 {
-    if (action == "next" || action == "previous" || action == "prev" || action == "like" || action == "sync") {
+    if (action == "next" || action == "previous" || action == "prev" || action == "like" ||
+        action == "sync" || action == "play" || action == "resume") {
         const auto gen_ptr = req_gen_;
         const uint32_t gen = req_gen_->load(std::memory_order_acquire);
         return Display::get_instance().send_display_task([this, gen_ptr, gen, action]() {
@@ -5881,7 +7819,8 @@ bool ScreenNetease::handle_media_control(const std::string &action)
                 poll_deadline_us_ = 0;
                 if (expect_auto_next_ && refresh_timer_) lv_timer_resume(refresh_timer_);
                 refresh_playback_status();
-            } else if (action == "next") step_track(1);
+            } else if (action == "play" || action == "resume") resume_voice_player();
+            else if (action == "next") step_track(1);
             else if (action == "previous" || action == "prev") step_track(-1);
             else if (action == "like") {
                 if (active_is_online_ && current_online_.id > 0) {

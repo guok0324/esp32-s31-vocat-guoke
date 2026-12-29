@@ -25,6 +25,7 @@ public:
 
     bool is_editor_open() const { return editor_open_; }
     void handle_back();
+    lv_obj_t *root_obj() const { return root_; }
 
 private:
     void build_ui();
@@ -32,7 +33,7 @@ private:
     void rebuild_list();
     void open_editor(const watch_alarm::AlarmItem *existing);
     void close_editor();
-    void update_editor_labels();
+    void update_editor_ui();
 
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
@@ -45,10 +46,14 @@ private:
 
     lv_obj_t *editor_view_ = nullptr;
     lv_obj_t *ed_title_label_ = nullptr;
-    lv_obj_t *ed_hour_label_ = nullptr;
-    lv_obj_t *ed_min_label_ = nullptr;
+    lv_obj_t *ed_hour_roller_ = nullptr;
+    lv_obj_t *ed_min_roller_ = nullptr;
+    lv_obj_t *ed_day_btns_[7]{};
+    lv_obj_t *ed_day_lbls_[7]{};
     lv_obj_t *ed_repeat_label_ = nullptr;
     lv_obj_t *ed_delete_btn_ = nullptr;
+    lv_obj_t *ed_cancel_btn_ = nullptr;
+    lv_obj_t *ed_save_btn_ = nullptr;
 
     bool editor_open_ = false;
     watch_alarm::AlarmItem editing_{};
@@ -67,12 +72,15 @@ public:
     bool is_subview_open() const;
     void handle_back();
     void handle_swipe_left();
+    lv_obj_t *root_obj() const { return root_; }
 
 private:
     void build_ui();
     void destroy_ui();
     void open_city_view(bool open);
+    void open_hourly_24h_view(bool open);
     void rebuild_city_list();
+    void rebuild_hourly_24h_list();
     void refresh_weather_ui();
     void update_page_dots();
 
@@ -80,38 +88,42 @@ private:
     lv_obj_t *root_ = nullptr;
     lv_obj_t *panel_ = nullptr;
 
-    /* Main 4-page vertical paged weather view (Photos 2, 3, 4, 5) */
+    /* 4 discrete non-nested swipe-up sub-pages */
     lv_obj_t *main_scroll_ = nullptr;
-    lv_obj_t *clock_label_ = nullptr;
     lv_obj_t *page_dots_[4]{};
 
-    /* Page 0: Realtime hero (Orbital Kinetic v4.0) */
+    /* Page 0: Realtime hero */
     lv_obj_t *city_pill_ = nullptr;
     lv_obj_t *city_label_ = nullptr;
-    lv_obj_t *hero_cond_label_ = nullptr;
+    lv_obj_t *hero_icon_box_ = nullptr;
     lv_obj_t *hero_temp_label_ = nullptr;
-    lv_obj_t *thermal_bars_[5]{};
-    lv_obj_t *hero_desc_label_ = nullptr;
+    lv_obj_t *hero_cond_pill_ = nullptr;
+    lv_obj_t *hero_cond_dot_ = nullptr;
+    lv_obj_t *hero_cond_label_ = nullptr;
+    lv_obj_t *hero_range_label_ = nullptr;
+    lv_obj_t *hero_hum_label_ = nullptr;
+    lv_obj_t *hero_wind_label_ = nullptr;
     lv_obj_t *status_hint_label_ = nullptr;
 
-    /* Page 1: Hourly forecast (Photo 3) */
+    /* Page 1: Hourly forecast (5 static rows + dedicated 24h overlay) */
     lv_obj_t *hourly_box_ = nullptr;
     lv_obj_t *hourly_more_btn_ = nullptr;
     lv_obj_t *hourly_more_lbl_ = nullptr;
-    bool hourly_expanded_ = false;
 
-    /* Page 2: Daily forecast (Photo 4) */
+    /* Page 2: Daily forecast (static rows) */
     lv_obj_t *daily_box_ = nullptr;
 
-    /* Page 3: AQI / UV / Wind / Humidity & 4 Life Indices (Photo 5) */
+    /* Page 3: Compact 2x2 Metrics + 2x2 Life Indices (non-scrollable) */
     lv_obj_t *metrics_box_ = nullptr;
 
-    /* City Switcher View (Photo 6 — opened from top-left button on Page 0) */
+    /* Dedicated full-screen overlays */
+    lv_obj_t *hourly_24h_view_ = nullptr;
+    lv_obj_t *hourly_24h_list_ = nullptr;
     lv_obj_t *city_view_ = nullptr;
-    lv_obj_t *city_clock_label_ = nullptr;
     lv_obj_t *city_list_ = nullptr;
 
     bool city_view_open_ = false;
+    bool hourly_24h_open_ = false;
     int64_t last_rendered_update_us_ = -1;
     bool last_rendered_fetching_ = false;
     std::string last_rendered_city_;

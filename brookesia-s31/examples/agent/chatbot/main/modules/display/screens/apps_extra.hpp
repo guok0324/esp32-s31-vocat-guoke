@@ -35,6 +35,7 @@ public:
     void handle_swipe_left();
     void show_player(bool bluetooth);
     void show_voice_search(const std::string &query, const media::TrackItem *track, const std::string &error);
+    lv_obj_t *root_obj() const { return root_; }
 
 private:
     enum class Mode : uint8_t {
@@ -269,6 +270,7 @@ private:
     int play_state_ = 0; /* 0: Idle, 1: Playing, 2: Paused */
     bool playlist_dirty_ = true;
     bool tracks_scanned_ = false;
+    uint32_t tracks_sd_generation_ = 0;
     int playlist_active_idx_ = -1;
     int playlist_active_state_ = -1;
     uint32_t applied_theme_ = 0xFFFFFFFFu;
@@ -320,6 +322,63 @@ private:
     esp_brookesia::service::EventRegistry::SignalConnection bt_state_conn_;
 };
 
+class ScreenStopwatch : public esp_brookesia::lib_utils::StateBase {
+public:
+    struct Snapshot {
+        bool running = false;
+        uint64_t elapsed_ms = 0;
+        uint32_t lap_count = 0;
+    };
+
+    ScreenStopwatch();
+    ~ScreenStopwatch();
+
+    bool on_enter(const std::string &from_state, const std::string &action) override;
+    bool on_exit(const std::string &to_state, const std::string &action) override;
+    bool control(const std::string &action);
+    Snapshot snapshot() const;
+    lv_obj_t *root_obj() const { return root_; }
+
+private:
+    struct LapEntry {
+        uint32_t idx = 0;
+        uint64_t split_ms = 0;
+        uint64_t total_ms = 0;
+    };
+
+    void build_ui();
+    void destroy_ui();
+    void tick();
+    void toggle_running();
+    void lap_or_reset();
+    void rebuild_laps();
+    void update_ui(bool update_controls = true);
+
+    lv_obj_t *init_screen_ = nullptr;
+    lv_obj_t *root_ = nullptr;
+    lv_obj_t *panel_ = nullptr;
+    watch_ui::OrbitalRing orbital_ring_{};
+    lv_obj_t *min_label_ = nullptr;
+    lv_obj_t *sec_label_ = nullptr;
+    lv_obj_t *cs_label_ = nullptr;
+    lv_obj_t *sub_label_ = nullptr;
+    lv_obj_t *lap_list_ = nullptr;
+    lv_obj_t *start_btn_ = nullptr;
+    lv_obj_t *start_label_ = nullptr;
+    lv_obj_t *aux_btn_ = nullptr;
+    lv_obj_t *aux_label_ = nullptr;
+    lv_timer_t *timer_ = nullptr;
+    uint32_t theme_listener_ = 0;
+
+    bool is_running_ = false;
+    uint64_t elapsed_ms_ = 0;
+    uint64_t last_lap_ms_ = 0;
+    uint32_t lap_count_ = 0;
+    std::vector<LapEntry> laps_;
+    int64_t last_tick_us_ = 0;
+    std::atomic<bool> is_active_{false};
+};
+
 class ScreenTimer : public esp_brookesia::lib_utils::StateBase {
 public:
     ScreenTimer();
@@ -338,53 +397,82 @@ public:
         uint64_t remaining_ms = 0;
         uint64_t target_ms = 0;
     };
-    TimerSnapshot snapshot() const;
+    // Background readers must not wait on the LVGL render lock.
+    static TimerSnapshot snapshot();
     void control(const std::string &action, uint32_t seconds);
+    bool is_subview_open() const { return picker_open_; }
+    void handle_back();
+    lv_obj_t *root_obj() const { return root_; }
 
 private:
+    void publish_snapshot() const;
     enum class Mode : uint8_t {
-        Stopwatch = 0,
-        Countdown = 1,
-        Pomodoro = 2,
+        Countdown = 0,
+        Pomodoro = 1,
     };
 
     void build_ui();
     void destroy_ui();
     void tick();
     void toggle_running();
+    void skip_pomo_phase();
     void schedule_alarm();
     void cancel_alarm();
     void start_emote_sync_timer();
     void stop_emote_sync_timer();
+    void rebuild_presets();
+    void open_picker(bool open);
+    void apply_picker();
     void update_ui(bool update_controls = true);
     void set_mode(Mode mode);
-    void cycle_preset();
+    void select_countdown_sec(uint32_t sec, int preset_idx);
+    void select_pomodoro_cfg(uint32_t focus_sec, uint32_t break_sec, uint8_t rounds, int preset_idx);
 
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
     lv_obj_t *panel_ = nullptr;
+    lv_obj_t *main_view_ = nullptr;
     watch_ui::OrbitalRing orbital_ring_{};
-    lv_obj_t *arc_ = nullptr;
-    lv_obj_t *tab_sw_ = nullptr;
     lv_obj_t *tab_cd_ = nullptr;
     lv_obj_t *tab_pomo_ = nullptr;
-    lv_obj_t *time_label_ = nullptr;
+    lv_obj_t *mm_ss_row_ = nullptr;
+    lv_obj_t *min_label_ = nullptr;
+    lv_obj_t *colon_dot1_ = nullptr;
+    lv_obj_t *colon_dot2_ = nullptr;
+    lv_obj_t *sec_label_ = nullptr;
+    lv_obj_t *hms_label_ = nullptr;
     lv_obj_t *sub_label_ = nullptr;
-    lv_obj_t *preset_btn_ = nullptr;
-    lv_obj_t *preset_label_ = nullptr;
+    lv_obj_t *pomo_dots_row_ = nullptr;
+    lv_obj_t *pomo_dots_[8]{};
+    lv_obj_t *preset_strip_ = nullptr;
+    lv_obj_t *skip_btn_ = nullptr;
     lv_obj_t *start_btn_ = nullptr;
     lv_obj_t *start_label_ = nullptr;
     lv_obj_t *reset_btn_ = nullptr;
+
+    /* Compact Custom Picker Sub-View (3-column lv_roller) */
+    lv_obj_t *picker_view_ = nullptr;
+    lv_obj_t *picker_title_ = nullptr;
+    lv_obj_t *picker_col_lbls_[3]{};
+    lv_obj_t *picker_rollers_[3]{};
+    lv_obj_t *picker_ok_btn_ = nullptr;
+    lv_obj_t *picker_ok_lbl_ = nullptr;
+
     lv_timer_t *timer_ = nullptr;
     esp_timer_handle_t emote_sync_timer_ = nullptr;
+    uint32_t theme_listener_ = 0;
 
-    Mode mode_ = Mode::Stopwatch;
+    Mode mode_ = Mode::Countdown;
+    bool picker_open_ = false;
     bool is_running_ = false;
     bool finished_ = false;
     bool pomo_is_break_ = false;
     uint8_t pomo_round_ = 1;
-    int preset_idx_ = 1; /* 1: 3 min */
-    int pomo_preset_idx_ = 0; /* 0: 25/5 min */
+    uint8_t pomo_total_rounds_ = 4;
+    uint32_t pomo_focus_sec_ = 25 * 60;
+    uint32_t pomo_break_sec_ = 5 * 60;
+    int preset_idx_ = 2;      /* 2: 3 min */
+    int pomo_preset_idx_ = 0; /* 0: 25/5 min, -1: custom */
     uint64_t elapsed_ms_ = 0;
     uint64_t target_ms_ = 180000;
     int64_t last_tick_us_ = 0;
@@ -395,38 +483,269 @@ private:
 
 class ScreenGame : public esp_brookesia::lib_utils::StateBase {
 public:
+    enum class GameEntry : uint8_t {
+        Hub = 0,
+        G2048,
+        Pin,
+        Snake,
+        Reflex,
+        Schulte,
+        Wheel,
+        Dice,
+        Coin,
+        Records,
+    };
+
     ScreenGame();
     ~ScreenGame();
 
     bool on_enter(const std::string &from_state, const std::string &action) override;
     bool on_exit(const std::string &to_state, const std::string &action) override;
 
+    bool is_subview_open() const { return active_view_ != View::Hub; }
+    bool wants_4way_swipe() const { return active_view_ == View::G2048 || active_view_ == View::Snake; }
+    bool wants_h_swipe() const { return active_view_ == View::Hub || active_view_ == View::Wheel; }
+    bool can_handle_h_swipe(int delta) const;
+    bool can_handle_back_internally() const;
+    bool handle_h_swipe(int delta);
+    bool handle_back();
+
     /* dir: 0=Left, 1=Right, 2=Up, 3=Down */
     void move_dir(int dir);
+    static const char *entry_name(GameEntry entry);
+    void open_game_direct(GameEntry entry, bool auto_spin = false);
+    void open_wheel_direct(bool auto_spin = false);
+    void reload_wheel_config();
+    lv_obj_t *root_obj() const { return root_; }
 
 private:
+    enum class View : uint8_t {
+        Hub = 0,
+        G2048 = 1,
+        Pin = 2,
+        Snake = 3,
+        Reflex = 4,
+        Schulte = 5,
+        Wheel = 6,
+        RecordMenu = 7,
+        RecordDetail = 8,
+    };
+
     void build_ui();
     void destroy_ui();
-    void reset_game();
-    void spawn_tile();
-    bool slide_board(int dir);
-    bool can_move() const;
-    void render_board();
+    void open_view(View v, lv_obj_t *reveal_anchor = nullptr);
+    void request_exit_to_caller();
+    void stop_active_timers();
+    bool make_canvas(lv_obj_t *parent, int size, int y, lv_obj_t *&image, uint16_t *&pixels, int height = 0);
+    void free_game_canvases();
+    void free_hub_icon();
+
+    /* Hub (Plan B Cover-Card Carousel) & Records */
+    void build_hub_view();
+    void render_hub_card(int anim_dir = 0);
+    void refresh_hub_badges();
+    void build_record_menu_view();
+    void build_record_detail_view(uint8_t game_idx);
+    void refresh_record_best(bool initial);
+
+    /* 0. 2048 */
+    void add_back_button();
+    void save_2048();
+    void build_2048_view();
+    void reset_2048();
+    void spawn_2048_tile();
+    bool slide_2048(int dir);
+    bool can_move_2048() const;
+    void render_2048();
+
+    /* 1. Orbit Pin (见缝插针) */
+    void build_pin_view();
+    void start_pin_level(int lv);
+    void fire_pin();
+    void tick_pin();
+    void advance_pin(int64_t now);
+    void render_pin();
+    void open_pin_picker();
+    void close_pin_picker();
+
+    /* 2. Snake (贪吃蛇) */
+    void build_snake_view();
+    void reset_snake();
+    bool place_snake_item(bool bonus);
+    void tick_snake();
+    void render_snake();
+
+    /* 3. Reflex Ring (极速反应) */
+    void build_reflex_view();
+    void reset_reflex();
+    void start_reflex_round();
+    void tap_reflex_pad(int idx);
+    void tick_reflex();
+
+    /* 4. Schulte Grid (舒尔特方格) */
+    void build_schulte_view();
+    void reset_schulte();
+    void tap_schulte_cell(int cell_idx);
+    void tick_schulte();
+
+    /* 5. Spin Wheel + 3D Dice + 3D Coin (幸运转盘) */
+    void build_wheel_view();
+    void load_wheel_items();
+    void set_wheel_mode(int mode, int anim_dir = 0);
+    void trigger_wheel_spin();
+    void tick_wheel();
+    void draw_wheel_canvas();
+    void draw_dice_canvas(float t, bool rolling);
+    void draw_coin_canvas(float t, bool flipping);
 
     lv_obj_t *init_screen_ = nullptr;
     lv_obj_t *root_ = nullptr;
     lv_obj_t *panel_ = nullptr;
-    lv_obj_t *score_label_ = nullptr;
-    lv_obj_t *status_label_ = nullptr;
-    lv_obj_t *cells_[4][4]{};
-    lv_obj_t *cell_labels_[4][4]{};
+    lv_obj_t *hub_view_ = nullptr;
+    lv_obj_t *hub_arc_ = nullptr;
+    lv_obj_t *hub_card_ = nullptr;
+    lv_obj_t *hub_stage_top_ = nullptr;
+    lv_obj_t *hub_icon_img_ = nullptr;
+    uint16_t *hub_icon_buf_ = nullptr;
+    lv_image_dsc_t hub_icon_dsc_{};
+    lv_obj_t *hub_name_lbl_ = nullptr;
+    lv_obj_t *hub_best_lbl_ = nullptr;
+    lv_obj_t *hub_rec_sub_ = nullptr;
+    lv_obj_t *hub_peek_l_ = nullptr;
+    lv_obj_t *hub_peek_r_ = nullptr;
+    lv_obj_t *hub_dots_[6]{};
+    int hub_idx_ = 0;
 
-    int board_[4][4]{};
-    int rendered_board_[4][4]{};
-    int score_ = 0;
-    int rendered_score_ = -1;
-    bool game_over_ = false;
-    int rendered_game_over_ = -1;
+    lv_obj_t *sub_view_ = nullptr;
+    lv_timer_t *game_timer_ = nullptr;
+    lv_image_dsc_t canvas_dsc_{};
+    uint32_t theme_listener_ = 0;
+
+    View active_view_ = View::Hub;
+    uint8_t record_detail_idx_ = 0;
+    struct RecordLabels {
+        lv_obj_t *score = nullptr;
+        lv_obj_t *holder = nullptr;
+    };
+    RecordLabels record_labels_[6]{}; // Four games, then Schulte 3x3 and 4x4.
+    uint32_t record_revision_ = 0;
+    int32_t record_scroll_ = 0;
+    bool direct_entry_ = false;
+
+    /* 2048 state */
+    lv_obj_t *g2048_score_lbl_ = nullptr;
+    lv_obj_t *g2048_over_pill_ = nullptr;
+    lv_obj_t *g2048_cells_[4][4]{};
+    lv_obj_t *g2048_lbls_[4][4]{};
+    int g2048_board_[4][4]{};
+    bool g2048_merged_[4][4]{};
+    int g2048_score_ = 0;
+    bool g2048_over_ = false;
+    bool g2048_recorded_ = false;
+
+    /* Orbit Pin state */
+    lv_obj_t *pin_result_ = nullptr;
+    lv_obj_t *pin_lv_lbl_ = nullptr;
+    lv_obj_t *pin_core_lbl_ = nullptr;
+    lv_obj_t *pin_canvas_ = nullptr;
+    lv_obj_t *pin_picker_modal_ = nullptr;
+    uint16_t *pin_buf_ = nullptr;
+    int pin_level_ = 1;
+    int pin_remaining_ = 6;
+    float pin_angle_ = 0.0f;
+    float pin_speed_ = 0.045f;
+    int64_t pin_update_us_ = 0;
+    int pin_flight_us_ = 0;
+    int pin_effect_us_ = 0;
+    std::vector<float> pin_stuck_;
+    int pin_state_ = 0; /* 0=playing, 1=passed, 2=crashed */
+    int pin_flash_ = 0;
+    bool pin_flying_ = false;
+    float pin_fly_y_ = 0.0f;
+    int pin_shake_ = 0;
+    int pin_hit_ring_ = 0;
+
+    /* Snake state */
+    lv_obj_t *snake_pill_lbl_ = nullptr;
+    lv_obj_t *snake_hint_lbl_ = nullptr;
+    lv_obj_t *snake_canvas_ = nullptr;
+    uint16_t *snake_buf_ = nullptr;
+    static constexpr int kSnakeGrid = 14;
+    std::vector<std::pair<int8_t, int8_t>> snake_body_;
+    int8_t snake_dir_ = 1;      /* 0=L,1=R,2=U,3=D */
+    int8_t snake_next_dir_ = 1;
+    int8_t snake_queued_ = -1;
+    int8_t snake_food_x_ = 9;
+    int8_t snake_food_y_ = 7;
+    int8_t snake_bonus_x_ = -1;
+    int8_t snake_bonus_y_ = -1;
+    int snake_bonus_ttl_ = 0;
+    int8_t snake_fx_x_ = -1;
+    int8_t snake_fx_y_ = -1;
+    int snake_fx_ticks_ = 0;
+    uint8_t snake_pulse_ = 0;
+    lv_area_t piece_bounds_{}; // Shared by mutually exclusive snake and wheel canvases.
+    int snake_score_ = 0;
+    bool snake_started_ = false;
+    bool snake_over_ = false;
+    int64_t snake_last_step_us_ = 0;
+
+    /* Reflex Ring state */
+    lv_obj_t *rfx_pill_lbl_ = nullptr;
+    lv_obj_t *rfx_arc_ = nullptr;
+    lv_obj_t *rfx_center_lbl_ = nullptr;
+    lv_obj_t *rfx_sub_lbl_ = nullptr;
+    lv_obj_t *rfx_pads_[8]{};
+    int rfx_lit_ = -1;
+    int rfx_hits_ = 0;
+    int rfx_total_rounds_ = 10;
+    int rfx_best_single_ms_ = 0;
+    int64_t rfx_sum_ms_ = 0;
+    int64_t rfx_lit_us_ = 0;
+    int64_t rfx_next_us_ = 0;
+    int rfx_state_ = 0; /* 0=idle, 1=waiting, 2=lit, 3=done */
+
+    /* Schulte Grid state */
+    lv_obj_t *sch_pill_lbl_ = nullptr;
+    lv_obj_t *sch_mode_lbl_ = nullptr;
+    lv_obj_t *sch_grid_box_ = nullptr;
+    lv_obj_t *sch_cells_[16]{};
+    uint8_t sch_nums_[16]{};
+    uint8_t sch_n_ = 3;
+    uint8_t sch_next_ = 1;
+    bool sch_running_ = false;
+    bool sch_done_ = false;
+    int64_t sch_start_us_ = 0;
+    int sch_err_idx_ = -1;
+    int sch_err_ticks_ = 0;
+
+    /* Spin Wheel + 3D Dice + 3D Coin state */
+    lv_obj_t *whl_title_lbl_ = nullptr;
+    lv_obj_t *whl_stage_ = nullptr;
+    void clear_wheel_piece(int x, int y, int rx, int ry, bool sparks);
+    lv_obj_t *whl_canvas_ = nullptr;
+    uint16_t *whl_buf_ = nullptr;
+    lv_obj_t *whl_slice_lbls_[8]{};
+    lv_obj_t *whl_center_btn_ = nullptr;
+    lv_obj_t *whl_result_pill_ = nullptr;
+    lv_obj_t *whl_result_lbl_ = nullptr;
+    lv_obj_t *whl_dots_[4]{};
+    std::string whl_custom_title_;
+    std::vector<std::string> whl_items_;
+    int whl_mode_ = 0; /* 0=Custom, 1=YesNo, 2=Dice, 3=Coin */
+    float whl_angle_ = 0.0f;
+    float whl_start_angle_ = 0.0f;
+    float whl_travel_ = 0.0f;
+    int64_t whl_start_us_ = 0;
+    bool whl_reload_ = false;
+    bool whl_spinning_ = false;
+    int whl_alt_ticks_ = 0;
+    int whl_alt_total_ = 28;
+    int whl_dice_face_ = 6;
+    int whl_coin_face_ = 0;
+    int whl_alt_final_ = 0;
+    int whl_sparkle_ = 0;
+
     std::atomic<bool> is_active_{false};
 };
 
@@ -437,6 +756,7 @@ public:
 
     bool on_enter(const std::string &from_state, const std::string &action) override;
     bool on_exit(const std::string &to_state, const std::string &action) override;
+    lv_obj_t *root_obj() const { return root_; }
 
 private:
     void build_ui();

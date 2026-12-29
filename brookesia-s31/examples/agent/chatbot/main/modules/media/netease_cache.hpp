@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,22 @@ void recover_download(const std::string &path);
 bool promote_cache_to_download(int64_t song_id, const std::string &title,
                                const std::string &artist, bool high, std::string &out_local_url);
 
+struct AutoDownloadStatus {
+    bool active = false;
+    int64_t song_id = 0;
+    std::string title;
+    int percent = 0;
+};
+
+/* Attach an auto-save download request to the currently active playback stream for song_id.
+ * Returns true if the active stream is capturing this song (so no competing TCP download is needed).
+ * If the stream finishes completely, the cache is promoted automatically; if interrupted early,
+ * on_incomplete is invoked so the caller can hand off to the paced background downloader. */
+bool request_stream_auto_download(int64_t song_id, const std::string &title, const std::string &artist,
+                                  bool high, std::string metadata, std::function<void()> on_incomplete);
+bool cancel_stream_auto_download(int64_t song_id = 0);
+AutoDownloadStatus auto_download_status();
+
 bool load_cached_lyric(int64_t song_id, std::string &out_json);
 bool load_download_info(const std::string &file_url, std::string &out_json);
 int64_t download_song_id(const std::string &file_url);
@@ -44,6 +61,12 @@ void save_cached_lyric(int64_t song_id, const std::string &json);
 
 bool load_cached_file(const char *name, std::string &out_json);
 void save_cached_file(const char *name, const std::string &json);
+void remove_cached_file(const char *name);
+
+/* Lists song IDs with complete cached audio (>= 32 KB) in /sdcard/music/.netease_cache/. */
+std::vector<int64_t> list_cached_song_ids();
+/* Monotonic counter incremented whenever an audio file is committed to or cleared from cache. */
+uint32_t cache_generation();
 
 CacheStats stats();
 void clear_audio_cache();

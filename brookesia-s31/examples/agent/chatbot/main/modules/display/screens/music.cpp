@@ -1,3 +1,4 @@
+#include "modules/audio/media_focus.hpp"
 /*
  * Minimalist Smartwatch Music Suite (ScreenMusic):
  * - Ultra-clean Now Playing screen (only Song Title + Artist, sleek 3px white progress bar,
@@ -866,7 +867,7 @@ void ScreenMusic::build_ext_view()
     local_count_label_ = lv_label_create(p_list);
     lv_obj_set_style_text_font(local_count_label_, &font_ui_14, 0);
     lv_obj_set_style_text_color(local_count_label_, col(t.text_sub), 0);
-    lv_label_set_text(local_count_label_, "0 首曲目");
+    lv_label_set_text(local_count_label_, storage::sd_ready() ? "0 首曲目" : storage::sd_unavailable_message());
     lv_obj_align(local_count_label_, LV_ALIGN_TOP_MID, 0, 0);
 
     local_list_ = lv_obj_create(p_list);
@@ -2186,6 +2187,7 @@ void ScreenMusic::set_view(View v)
 
 void ScreenMusic::scan_tracks()
 {
+    tracks_sd_generation_ = storage::sd_generation();
     const auto generation = track_scan_request_;
     const uint32_t request = ++*generation;
     Display::get_instance().send_storage_task([this, generation, request]() {
@@ -2218,7 +2220,7 @@ void ScreenMusic::scan_tracks()
                 return !selected.empty() && track.url == selected;
             });
             current_idx_ = match == tracks_.end() ? 0 : static_cast<int>(match - tracks_.begin());
-            if (list_changed) {
+            if (list_changed || tracks_.empty()) {
                 playlist_dirty_ = true;
             }
             if (view_ == View::Extension && ext_tab_ == ExtTab::Playlist) {
@@ -2283,9 +2285,10 @@ void ScreenMusic::rebuild_local_list()
     if (local_count_label_) {
         char cbuf[32];
         snprintf(cbuf, sizeof(cbuf), "%d 首曲目", static_cast<int>(tracks_.size()));
-        lv_label_set_text(local_count_label_, cbuf);
+        lv_label_set_text(local_count_label_, storage::sd_ready() ? cbuf : storage::sd_unavailable_message());
         lv_obj_set_style_text_color(local_count_label_, col(th.text_sub), 0);
     }
+    if (!storage::sd_ready()) return;
 
     for (int i = 0; i < static_cast<int>(tracks_.size()); ++i) {
         const auto &t = tracks_[i];
@@ -2420,7 +2423,12 @@ void ScreenMusic::sync_bt_position(uint32_t position_ms, int64_t time_us, bool r
 
 void ScreenMusic::play_current_local()
 {
+    if (!watch_audio::can_start_music()) return;
     if (tracks_.empty() || !AudioPlaybackHelper::is_running()) return;
+    if (!storage::sd_ready()) {
+        update_ui();
+        return;
+    }
     media::MusicSession::get_instance().note_user_action();
     media::MusicSession::get_instance().clear_proxy_fallback();
     if (bt_connected_ && bt_playing_ && BtSpeakerHelper::is_available()) {
@@ -2460,6 +2468,7 @@ void ScreenMusic::play_current_local()
 
 void ScreenMusic::play_online_result(bool skip_bind_prompt)
 {
+    if (!watch_audio::can_start_music()) return;
     if (!search_result_.valid || search_result_.url.empty() || !AudioPlaybackHelper::is_running()) {
         return;
     }
@@ -2644,6 +2653,10 @@ void ScreenMusic::toggle_online_download(bool skip_bind_prompt)
         set_view(View::HandwritingSearch);
         return;
     }
+    if (!storage::sd_ready()) {
+        update_result_ui();
+        return;
+    }
     const auto dl = media::MusicDownloader::get_instance().status();
     const bool same_active = (!dl.url.empty() && dl.url == target.url &&
                               (dl.state == media::DownloadState::Downloading || dl.state == media::DownloadState::Paused));
@@ -2677,6 +2690,7 @@ void ScreenMusic::toggle_online_download(bool skip_bind_prompt)
 
 void ScreenMusic::toggle_play_pause()
 {
+    if (!watch_audio::can_start_music()) return;
     const int64_t now_us = esp_timer_get_time();
     if ((mode_ == Mode::Watch && toggle_deadline_us_ != 0) || now_us < toggle_guard_until_us_) {
         return;
@@ -2701,6 +2715,10 @@ void ScreenMusic::toggle_play_pause()
     }
 
     if (play_state_ == 1 || play_state_ == 2) {
+        if (play_state_ == 2 && playback_url_.starts_with("file://sdcard/") && !storage::sd_ready()) {
+            update_ui();
+            return;
+        }
         const auto command = play_state_ == 1 ? AudioPlaybackHelper::FunctionId::Pause
                                              : AudioPlaybackHelper::FunctionId::Resume;
         // GMF allows five seconds for the command, plus time for the UI status poll.
@@ -2757,6 +2775,7 @@ void ScreenMusic::stop_playback()
 
 void ScreenMusic::step_track(int delta)
 {
+    if (!watch_audio::can_start_music()) return;
     if (mode_ == Mode::Bluetooth) {
         if (bt_connected_ && BtSpeakerHelper::is_available()) {
             BtSpeakerHelper::call_function_async(
@@ -2921,7 +2940,10 @@ void ScreenMusic::refresh_playback_status(bool state_changed)
 void ScreenMusic::sync_emote_music_banner()
 {
     std::string title;
-    const bool playing = play_state_ == 1;
+    const auto session = media::MusicSession::get_instance().snapshot(false);
+    if (session.source == media::MusicSource::Netease) return;
+    const bool playing = play_state_ == 1 || (play_state_ != 2 && !session.explicitly_stopped &&
+        session.state == media::PlayStatus::Buffering && !session.play_url.empty() && session.play_url == playback_url_);
     if (playing || play_state_ == 2) {
         if (playing_is_online_ && online_playing_.valid && !online_playing_.name.empty()) {
             title = online_playing_.name;
@@ -2936,8 +2958,8 @@ void ScreenMusic::sync_emote_music_banner()
                 std::string dummy_artist;
                 split_local_filename_meta(playback_url_, title, dummy_artist);
             }
-        } else if (const auto snap = media::MusicSession::get_instance().snapshot(false); !snap.title.empty()) {
-            title = snap.title;
+        } else if (!session.title.empty()) {
+            title = session.title;
         } else if (!tracks_.empty() && current_idx_ < static_cast<int>(tracks_.size())) {
             title = tracks_[current_idx_].title;
         }
@@ -2991,7 +3013,11 @@ void ScreenMusic::update_result_ui()
     const bool already_on_sd = !media::MusicDownloader::get_instance().find_downloaded_url(
                                    search_result_.name, search_result_.url, search_result_.artist).empty();
 
-    if (match_dl && dl.state == media::DownloadState::Downloading) {
+    if (!storage::sd_ready()) {
+        lv_label_set_text(res_status_label_, storage::sd_unavailable_message());
+        if (res_dl_label_) lv_label_set_text(res_dl_label_, "下载");
+        if (res_dl_btn_) lv_obj_set_style_bg_color(res_dl_btn_, col(kSurface), 0);
+    } else if (match_dl && dl.state == media::DownloadState::Downloading) {
         char sbuf[56];
         if (dl.percent >= 0) {
             snprintf(sbuf, sizeof(sbuf), "下载中 %d%% (%dKB/s)", dl.percent, dl.speed_kbps);
@@ -3015,7 +3041,7 @@ void ScreenMusic::update_result_ui()
         lv_label_set_text(res_status_label_, sbuf);
         if (res_dl_label_) lv_label_set_text(res_dl_label_, "继续下载");
         if (res_dl_btn_) lv_obj_set_style_bg_color(res_dl_btn_, col(kSurfHi), 0);
-    } else if ((match_dl && dl.state == media::DownloadState::Done) || already_on_sd) {
+    } else if (already_on_sd) {
         lv_label_set_text(res_status_label_, "已保存在SD卡");
         if (res_dl_label_) lv_label_set_text(res_dl_label_, "已下载");
         if (res_dl_btn_) lv_obj_set_style_bg_color(res_dl_btn_, col(kGreen), 0);
@@ -3126,6 +3152,8 @@ void ScreenMusic::update_ui()
             raw_artist = bbuf;
         } else if (playing_is_online_ && online_playing_.valid) {
             raw_artist = !online_playing_.artist.empty() ? online_playing_.artist : "在线音乐";
+        } else if (!storage::sd_ready() && (active_local || !fb_title.empty() || !search_result_.valid)) {
+            raw_artist = storage::sd_unavailable_message();
         } else if (active_local) {
             raw_artist = !active_local->artist.empty() ? active_local->artist : "SD卡音乐";
         } else if (!fb_title.empty()) {
@@ -3276,6 +3304,7 @@ bool ScreenMusic::on_enter(const std::string &from_state, const std::string &)
         anim_timer_ = lv_timer_create([](lv_timer_t *t) {
             auto *self = static_cast<ScreenMusic *>(lv_timer_get_user_data(t));
             if (!self || !self->is_active_.load(std::memory_order_acquire)) return;
+            if (self->view_ == View::LocalList && Display::get_instance().is_scroll_or_drag_active()) return;
 #if CONFIG_BT_AVRCP_ENABLED
             if (self->mode_ == Mode::Bluetooth && self->view_ == View::Player && self->bt_connected_) {
                 const int64_t now = esp_timer_get_time();
@@ -3293,6 +3322,7 @@ bool ScreenMusic::on_enter(const std::string &from_state, const std::string &)
                                                       self->bt_duration_ms_ ? self->bt_duration_ms_ : UINT32_MAX);
             }
             self->bt_elapsed_tick_us_ = esp_timer_get_time();
+            if (self->tracks_sd_generation_ != storage::sd_generation()) self->scan_tracks();
             if (self->view_ == View::Player) {
                 if (self->mode_ == Mode::Watch) self->refresh_playback_status(
                     self->playback_refresh_requested_.exchange(false, std::memory_order_acq_rel));

@@ -11,6 +11,8 @@
 
 extern "C" uint32_t esp_asp_http_buffer_get_wait_ms() __attribute__((weak));
 
+extern "C" bool vocat_music_stop_due() __attribute__((weak));
+
 namespace esp_brookesia::service {
 
 static uint32_t http_wait_ms(const std::string &url)
@@ -153,6 +155,7 @@ std::expected<void, std::string> AudioPlayback::submit_playback_request(Playback
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
+    if (helper::playback_focus.held()) return std::unexpected("Audio output is reserved");
     if (request.config.only_if_idle) {
         if (request.config.interrupt) {
             return std::unexpected("Only-if-idle playback cannot interrupt");
@@ -211,10 +214,53 @@ std::expected<void, std::string> AudioPlayback::submit_interrupt_playback_reques
 }
 
 
+// Serialized with Play, Stop, Seek, UI commands and HAL state notifications.
+// Never identify a playback by its URL: the same song may have been reselected.
+std::expected<void, std::string> AudioPlayback::sync_playback_focus()
+{
+    auto &focus = helper::playback_focus;
+    const auto session = playlist_state_.session_id;
+    if (focus.held() && play_state_ == AudioPlayState::Playing && !pause_requested_ &&
+            !stop_for_pending_interrupt_ && playlist_state_.phase == PlaylistPhase::PlayingCurrentItem) {
+        const auto intent = focus.intent();
+        if (auto result = function_pause(); !result) return result;
+        focus_ticket_.remember(session, intent);
+        BROOKESIA_LOGI("Focus paused session %1%, mask=%2%", session, focus.mask());
+    }
+    if (applied_output_ != focus.output_volume(desired_mute_ ? 0 : desired_volume_) &&
+            !apply_control_state_to_hal()) return std::unexpected("Audio gain unavailable");
+    if (focus.held()) return {};
+    if (!focus_ticket_.active()) return {};
+    if (!focus_ticket_.matches(session, focus) || (vocat_music_stop_due && vocat_music_stop_due())) {
+        focus_ticket_.clear();
+        if (focus_deferred_) cancel_playlist_scheduled_task();
+        return {};
+    }
+    if (focus.held()) return {};
+    if (focus_deferred_) {
+        focus_ticket_.clear();
+        focus_deferred_ = false;
+        play_playlist_url_at_index(playlist_state_.current_url_index);
+        return {};
+    }
+    // A short owner can end before the HAL has acknowledged Pause. The
+    // Paused event below will retry, without resuming a subsequent manual pause.
+    if (play_state_ != AudioPlayState::Paused || pause_requested_) return {};
+    auto result = function_resume();
+    if (result) BROOKESIA_LOGI("Focus resumed session %1%", session);
+    return result;
+}
+
 std::expected<void, std::string> AudioPlayback::function_pause()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
+    focus_ticket_.clear();
+    if (focus_deferred_) {
+        cancel_playlist_scheduled_task();
+        return {};
+    }
+    if (play_state_ == AudioPlayState::Paused || pause_requested_) return {};
     pause_requested_ = true;
     const bool pause_ok = playback_iface_ && playback_iface_->pause();
     if (!pause_ok) {
@@ -231,6 +277,7 @@ std::expected<void, std::string> AudioPlayback::function_resume()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
+    if (helper::playback_focus.held()) return std::unexpected("Audio output is reserved");
     pause_requested_ = false;
     if (!playback_iface_ || !playback_iface_->resume()) {
         return std::unexpected("Failed to resume playback");
@@ -238,6 +285,7 @@ std::expected<void, std::string> AudioPlayback::function_resume()
     if (!stop_for_pending_interrupt_) {
         pending_interrupt_request_.reset();
     }
+    focus_ticket_.clear();
     resume_playlist_scheduled_task();
 
     return {};
@@ -265,6 +313,7 @@ std::expected<void, std::string> AudioPlayback::function_seek(double position_ms
     if (!playback_iface_) {
         return std::unexpected("Playback interface is not available");
     }
+    if (helper::playback_focus.held()) return std::unexpected("Audio output is reserved");
     if (play_state_ != AudioPlayState::Playing && play_state_ != AudioPlayState::Paused) {
         return std::unexpected("Playback is not active");
     }
@@ -370,6 +419,8 @@ void AudioPlayback::start_playlist(
     uint32_t total_loops = (config.loop_count == 0) ? 1 : config.loop_count;
     uint32_t new_session_id = 0;
 
+    focus_ticket_.clear();
+    focus_deferred_ = false;
     playlist_state_.urls = std::move(urls);
     playlist_state_.config = config;
     playlist_state_.current_url_index = 0;
@@ -448,10 +499,17 @@ void AudioPlayback::play_playlist_url_at_index(size_t index)
 
     size_t url_count = playlist_state_.urls.size();
     auto do_play = [this, url, session_id, index, current_loop, total_loops, url_count]() {
-        if (playlist_state_.session_id != session_id) {
+        if (playlist_state_.session_id != session_id || playlist_state_.phase != PlaylistPhase::WaitingToStart) {
             BROOKESIA_LOGD(
                 "Playlist playback cancelled (session %1% vs current %2%)", session_id, playlist_state_.session_id
             );
+            return;
+        }
+        if (helper::playback_focus.held()) {
+            // An already accepted request raced a new owner. Start only when released.
+            playlist_state_.scheduled_task_id = 0;
+            focus_deferred_ = true;
+            focus_ticket_.remember(session_id, helper::playback_focus.intent());
             return;
         }
         if (index == 0 && current_loop == 0) {
@@ -583,6 +641,8 @@ void AudioPlayback::cancel_playlist_scheduled_task()
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
     lib_utils::TaskScheduler::TaskId task_id = playlist_state_.scheduled_task_id;
+    focus_ticket_.clear();
+    focus_deferred_ = false;
     playlist_state_.scheduled_task_id = 0;
     playlist_state_.phase = PlaylistPhase::Inactive;
     playlist_state_.allow_gap_idle_before_start = false;
@@ -749,7 +809,13 @@ void AudioPlayback::on_playback_event(AudioPlayState event)
             });
         }
 
+        if (new_state == AudioPlayState::Playing && helper::playback_focus.held()) {
+            (void)sync_playback_focus();
+        } else if (new_state == AudioPlayState::Paused && !helper::playback_focus.held()) {
+            (void)sync_playback_focus();
+        }
         if (new_state == AudioPlayState::Idle) {
+            if (!focus_deferred_) focus_ticket_.clear();
             if (playlist_phase == PlaylistPhase::PlayingCurrentItem) {
                 advance_playlist();
             } else if ((playlist_state_.phase == PlaylistPhase::Inactive) && is_processing_queue_) {

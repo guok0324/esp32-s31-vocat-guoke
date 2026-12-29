@@ -255,11 +255,15 @@ bool upload(const std::string &path, const cJSON *request, uint8_t *buffer, size
     const auto total = static_cast<size_t>(amount->valuedouble);
     const auto expected_crc = static_cast<uint32_t>(checksum->valuedouble);
     if (total != amount->valuedouble || expected_crc != checksum->valuedouble) return reply("Invalid file size or checksum", false);
-    if (static_cast<uint64_t>(storage::free_kb()) * 1024 < total) return reply("Not enough SD space", false);
+    const auto space = storage::check_sd_space(total);
+    if (space != storage::SdSpace::Ready) {
+        return reply(space == storage::SdSpace::Insufficient ? "Not enough SD space (4 MiB reserve required)" :
+                     storage::sd_space_message(space), false);
+    }
     struct stat exists{};
     if (!stat(path.c_str(), &exists)) return reply("File already exists", false);
     const auto slash = path.rfind('/');
-    const std::string temporary = path.substr(0, slash + 1) + ".vocat-usb-" + std::to_string(esp_timer_get_time()) + ".upload.part";
+    const std::string temporary = storage::kUsbUploadTemp;
     const int file = open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (file < 0) return reply("Cannot create temporary file", false);
     const std::string fname = (slash != std::string::npos) ? path.substr(slash + 1) : path;
@@ -315,12 +319,17 @@ bool upload(const std::string &path, const cJSON *request, uint8_t *buffer, size
     }
     const auto finish_started = esp_timer_get_time();
     const bool closed = close(file) == 0;
-    if (!failure && (!closed || !storage::sd_ready())) failure = "SD card became unavailable";
+    if (!failure && !storage::sd_ready()) failure = storage::sd_unavailable_message();
+    if (!failure && !closed) failure = "Cannot close SD file";
     if (!failure && remaining) failure = "USB upload incomplete";
     if (!failure && crc != expected_crc) failure = "USB upload checksum mismatch";
+    if (connected && !failure) {
+        const auto final_space = storage::check_sd_space(0);
+        if (final_space != storage::SdSpace::Ready) failure = storage::sd_space_message(final_space);
+    }
     if (!connected || failure) {
-        unlink(temporary.c_str());
-        am.push_notification("USB 上传失败", fname, "USB传输");
+        if (storage::sd_ready()) unlink(temporary.c_str());
+        am.push_notification("USB 上传失败", storage::sd_ready() ? fname : storage::sd_unavailable_message(), "USB传输");
         if (!connected) return false;
         // The browser reconnects after this legacy error because unread payload may still be queued.
         if (remaining) {
@@ -332,7 +341,7 @@ bool upload(const std::string &path, const cJSON *request, uint8_t *buffer, size
     const auto saved = storage::publish_new_file(temporary, path, total);
     timing.finish_us = esp_timer_get_time() - finish_started;
     if (saved != storage::PublishResult::Saved) {
-        unlink(temporary.c_str());
+        if (storage::sd_ready()) unlink(temporary.c_str());
         return reply(saved == storage::PublishResult::Exists ? "File already exists" : "Cannot finalize SD file", false);
     }
     if (media::MusicSession::is_indexed_sd_track(path)) {
@@ -387,7 +396,7 @@ void run_session()
         }
         storage::SdAccess sd;
         if (!sd) {
-            if (!reply("SD card not mounted", false)) return;
+            if (!reply(storage::sd_unavailable_message(), false)) return;
         } else if (!strcmp(operation, "list")) {
             if (!list_files(path)) return;
         } else if (!strcmp(operation, "get")) {

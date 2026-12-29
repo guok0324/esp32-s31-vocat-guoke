@@ -226,6 +226,37 @@ bool AudioDevice::is_encoder_started() const
     return processor_core_ && processor_core_->is_encoder_started();
 }
 
+bool AudioDevice::has_recorder_handle() const
+{
+    return processor_core_ && processor_core_->has_recorder_handle();
+}
+
+bool AudioDevice::force_close_recorder()
+{
+    return !processor_core_ || processor_core_->force_close_recorder();
+}
+
+void AudioDevice::set_speaker_dsp_enabled(bool enabled)
+{
+    AudioCodecPlayerImpl::set_speaker_dsp_enabled(enabled);
+}
+
+bool AudioDevice::is_speaker_dsp_enabled() const
+{
+    return AudioCodecPlayerImpl::is_speaker_dsp_enabled();
+}
+
+void AudioDevice::set_wakenet_sensitivity(int level)
+{
+    AudioProcessorCore::set_wakenet_sensitivity_default(level);
+    if (processor_core_) processor_core_->apply_wakenet_sensitivity();
+}
+
+void AudioDevice::reset_afe_wakeup(bool flush_buffer)
+{
+    if (processor_core_) processor_core_->reset_afe_wakeup(flush_buffer);
+}
+
 bool AudioDevice::init_processor()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();

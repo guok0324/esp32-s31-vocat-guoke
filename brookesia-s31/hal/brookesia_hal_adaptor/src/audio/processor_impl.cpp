@@ -99,6 +99,29 @@ void set_recorder_afe_suspended(audio_recorder_handle_t recorder, bool suspended
     }
 }
 
+std::atomic<int> s_wakenet_sensitivity{0}; // 0=standard(0.63, default), 1=high(0.58), 2=ultra(0.55)
+
+float wakenet_threshold_for_level(int level)
+{
+    switch (level) {
+    case 1:  return 0.58f; // high sensitivity
+    case 2:  return 0.55f; // ultra sensitivity
+    default: return 0.63f; // standard sensitivity (default)
+    }
+}
+
+void apply_recorder_wakenet_sensitivity(audio_recorder_handle_t recorder)
+{
+    if (!recorder) return;
+    esp_gmf_afe_manager_handle_t afe = nullptr;
+    if (audio_recorder_get_afe_manager_handle(recorder, &afe) == ESP_OK && afe != nullptr) {
+        const int lvl = s_wakenet_sensitivity.load(std::memory_order_acquire);
+        const float thr = wakenet_threshold_for_level(lvl);
+        const auto ret = esp_gmf_afe_manager_set_wakenet_threshold(afe, thr);
+        BROOKESIA_LOGI("WakeNet sensitivity applied: level=%1% thr=%2% ret=%3%", lvl, thr, static_cast<int>(ret));
+    }
+}
+
 } // namespace
 #endif
 
@@ -201,6 +224,8 @@ bool AudioProcessorCore::inside_playback_callback() const
 void AudioProcessorCore::reset_rx_decimator()
 {
     std::memset(decim_buf_, 0, sizeof(decim_buf_));
+    wake_hpf_x1_ = 0.0f;
+    wake_hpf_y1_ = 0.0f;
     rx_cal_frames_ = 0;
     rx_cal_logged_ = false;
     std::memset(rx_cal_peak_, 0, sizeof(rx_cal_peak_));
@@ -243,26 +268,39 @@ bool AudioProcessorCore::read_and_decimate_48k_to_16k(uint8_t *data, size_t size
             in_samples[k] >>= 16;
         }
 
+        static_assert(kDecimSlots == 2, "Unrolled 48k->16k FIR assumes 2 I2S RX slots");
         for (size_t j = 0; j < chunk_out; ++j) {
-            const size_t base = j * 3;
-            for (size_t ch = 0; ch < kDecimSlots; ++ch) {
-                int32_t acc = decim_buf_[(base + 10) * kDecimSlots + ch] * kFirCoeff[10];
-                for (size_t t = 0; t < 10; ++t) {
-                    const int32_t pair_sum =
-                        decim_buf_[(base + t) * kDecimSlots + ch] +
-                        decim_buf_[(base + 20 - t) * kDecimSlots + ch];
-                    acc += pair_sum * kFirCoeff[t];
-                }
-                int32_t s16 = (acc + 16384) >> 15;
-                if (s16 > INT16_MAX) {
-                    s16 = INT16_MAX;
-                } else if (s16 < INT16_MIN) {
-                    s16 = INT16_MIN;
-                }
-                out32[j * kDecimSlots + ch] = static_cast<int32_t>(static_cast<uint32_t>(s16) << 16);
-            }
+            const int32_t *p = decim_buf_ + j * 6;
+            int32_t acc0 = p[20] * kFirCoeff[10];
+            int32_t acc1 = p[21] * kFirCoeff[10];
+            acc0 += (p[0]  + p[40]) * kFirCoeff[0];
+            acc1 += (p[1]  + p[41]) * kFirCoeff[0];
+            acc0 += (p[2]  + p[38]) * kFirCoeff[1];
+            acc1 += (p[3]  + p[39]) * kFirCoeff[1];
+            acc0 += (p[4]  + p[36]) * kFirCoeff[2];
+            acc1 += (p[5]  + p[37]) * kFirCoeff[2];
+            acc0 += (p[6]  + p[34]) * kFirCoeff[3];
+            acc1 += (p[7]  + p[35]) * kFirCoeff[3];
+            acc0 += (p[8]  + p[32]) * kFirCoeff[4];
+            acc1 += (p[9]  + p[33]) * kFirCoeff[4];
+            acc0 += (p[10] + p[30]) * kFirCoeff[5];
+            acc1 += (p[11] + p[31]) * kFirCoeff[5];
+            acc0 += (p[12] + p[28]) * kFirCoeff[6];
+            acc1 += (p[13] + p[29]) * kFirCoeff[6];
+            acc0 += (p[14] + p[26]) * kFirCoeff[7];
+            acc1 += (p[15] + p[27]) * kFirCoeff[7];
+            acc0 += (p[16] + p[24]) * kFirCoeff[8];
+            acc1 += (p[17] + p[25]) * kFirCoeff[8];
+            acc0 += (p[18] + p[22]) * kFirCoeff[9];
+            acc1 += (p[19] + p[23]) * kFirCoeff[9];
+            const int32_t s0 = std::clamp<int32_t>((acc0 + 16384) >> 15, INT16_MIN, INT16_MAX);
+            const int32_t s1 = std::clamp<int32_t>((acc1 + 16384) >> 15, INT16_MIN, INT16_MAX);
+            out32[j * 2]     = static_cast<int32_t>(static_cast<uint32_t>(s0) << 16);
+            out32[j * 2 + 1] = static_cast<int32_t>(static_cast<uint32_t>(s1) << 16);
+        }
 
-            if (!rx_cal_logged_) {
+        if (!rx_cal_logged_) {
+            for (size_t j = 0; j < chunk_out; ++j) {
                 const auto *lanes = reinterpret_cast<const int16_t *>(out32 + j * kDecimSlots);
                 for (size_t l = 0; l < 4; ++l) {
                     const int32_t v = lanes[l];
@@ -380,18 +418,35 @@ bool AudioProcessorCore::open_common(audio::PlaybackIface::EventCallback callbac
 #if BROOKESIA_HAL_ADAPTOR_AUDIO_ENABLE_PROCESSOR_RECORDING_IMPL
         if (result) {
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && BROOKESIA_HAL_ADAPTOR_AUDIO_HIFI_48K_MODE
-            // Preserve the wake model's former input level without raising the analog
-            // gain or amplifying the DAC reference used by echo cancellation.
+            // Keep WakeNet far-field sensitivity crisp:
+            // 1) 1st-order ~100 Hz high-pass strips DC bias & low-frequency enclosure/speaker rumble;
+            // 2) 4x digital pre-gain with smooth soft knee above +/-16000 lifts soft speech into
+            //    WakeNet9's optimal dynamic range without clipping close speech or low music.
             if (self->decimate_48k_to_16k_ && self->config_.afe.wakenet.has_value()) {
                 const auto mic = self->recorder_iface_->get_info().mic_layout.find('M');
                 constexpr size_t kLanes = kDecimSlots * 2;
                 if (mic < kLanes) {
                     auto *pcm = reinterpret_cast<int16_t *>(data);
                     const size_t frames = static_cast<size_t>(size) / (kLanes * sizeof(int16_t));
+                    float hx1 = self->wake_hpf_x1_;
+                    float hy1 = self->wake_hpf_y1_;
                     for (size_t i = 0; i < frames; ++i) {
                         int16_t &sample = pcm[i * kLanes + mic];
-                        sample = static_cast<int16_t>(std::clamp<int>(2 * sample, INT16_MIN, INT16_MAX));
+                        const float x = static_cast<float>(sample);
+                        const float y = 0.961f * (hy1 + x - hx1);
+                        hx1 = x;
+                        hy1 = y;
+                        const int v = static_cast<int>(y * 4.0f);
+                        int out = v;
+                        if (v > 16000) {
+                            out = 16000 + (v - 16000) / 4;
+                        } else if (v < -16000) {
+                            out = -16000 + (v + 16000) / 4;
+                        }
+                        sample = static_cast<int16_t>(std::clamp<int>(out, INT16_MIN, INT16_MAX));
                     }
+                    self->wake_hpf_x1_ = hx1;
+                    self->wake_hpf_y1_ = hy1;
                 }
             }
 #endif
@@ -436,11 +491,11 @@ bool AudioProcessorCore::open_common(audio::PlaybackIface::EventCallback callbac
     const char *afe_mic_layout = recorder_info.mic_layout.c_str();
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT && BROOKESIA_HAL_ADAPTOR_AUDIO_HIFI_48K_MODE
     if (decimate_48k_to_16k_ && config_.afe.wakenet.has_value() && recorder_info.mic_layout == "NMNR") {
-        // The decimator clears lane 0. Lane 3 has tracked the microphone's gain
-        // and noise floor even with the speaker idle, so keep it out of WakeNet AEC.
-        // Raw capture consumers continue to use the codec's physical lane layout.
-        afe_mic_layout = "RMNN";
-        BROOKESIA_LOGI("Wake AFE uses mic lane 1 and a silent reference");
+        // Lane 3 carries the second ear microphone, not a DAC reference.
+        // Use single-mic layout "NMNN" (0 ref channels) so AFE skips AEC cleanly without
+        // self-cancelling voice or wasting CPU/PSRAM on a missing loopback signal.
+        afe_mic_layout = "NMNN";
+        BROOKESIA_LOGI("Wake AFE uses clean single-mic layout (NMNN, lane 1)");
     }
 #endif
     if (*afe_mic_layout) {
@@ -713,6 +768,9 @@ bool AudioProcessorCore::start_encoder(
             is_encoder_started_ = true;
             if (recorder_config_.enable_afe) {
                 set_recorder_afe_suspended(parked, false, config_.afe.wakenet.has_value());
+                if (config_.afe.wakenet.has_value()) {
+                    apply_recorder_wakenet_sensitivity(parked);
+                }
             }
             BROOKESIA_LOGI("Resumed recorder after raw voice capture");
             return true;
@@ -720,6 +778,7 @@ bool AudioProcessorCore::start_encoder(
         BROOKESIA_CHECK_FALSE_RETURN(audio_recorder_close_wrapper(parked), false, "Failed to close parked recorder");
         recorder_handle_ = nullptr;
         recorder_parked_ = false;
+        recorder_alive_.store(false, std::memory_order_release);
         release();
     }
 
@@ -759,8 +818,12 @@ bool AudioProcessorCore::start_encoder(
 
     close_recorder_guard.release();
     release_guard.release();
+    recorder_alive_.store(true, std::memory_order_release);
     is_encoder_started_ = true;
     is_encoder_paused_ = false;
+    if (dynamic_config.enable_afe && config_.afe.wakenet.has_value()) {
+        apply_recorder_wakenet_sensitivity(recorder_handle);
+    }
 
     return true;
 }
@@ -808,6 +871,7 @@ void AudioProcessorCore::stop_encoder()
     BROOKESIA_CHECK_FALSE_EXIT(audio_recorder_close_wrapper(recorder_handle), "Failed to close recorder");
     recorder_handle_ = nullptr;
     recorder_parked_ = false;
+    recorder_alive_.store(false, std::memory_order_release);
     {
         std::lock_guard lock(mutex_);
         encoder_callbacks_ = {};
@@ -815,6 +879,31 @@ void AudioProcessorCore::stop_encoder()
     is_encoder_started_ = false;
     is_encoder_paused_ = false;
     release();
+}
+
+bool AudioProcessorCore::force_close_recorder()
+{
+    BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
+    std::lock_guard recorder_lock(recorder_mutex_);
+    if (!recorder_handle_) {
+        recorder_parked_ = false;
+        recorder_alive_.store(false, std::memory_order_release);
+        return true;
+    }
+    auto recorder_handle = AudioProcessorTypeConverter::to_recorder_handle(recorder_handle_);
+    BROOKESIA_CHECK_FALSE_RETURN(audio_recorder_close_wrapper(recorder_handle), false, "Failed to force-close recorder");
+    recorder_handle_ = nullptr;
+    recorder_parked_ = false;
+    recorder_alive_.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(mutex_);
+        encoder_callbacks_ = {};
+    }
+    is_encoder_started_ = false;
+    is_encoder_paused_ = false;
+    release();
+    BROOKESIA_LOGI("Force-closed audio recorder handle");
+    return true;
 }
 
 void AudioProcessorCore::pause_encoder()
@@ -829,6 +918,44 @@ void AudioProcessorCore::resume_encoder()
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
     is_encoder_paused_ = false;
+}
+
+void AudioProcessorCore::set_wakenet_sensitivity_default(int level)
+{
+    s_wakenet_sensitivity.store(std::clamp(level, 0, 2), std::memory_order_release);
+}
+
+void AudioProcessorCore::apply_wakenet_sensitivity()
+{
+    std::lock_guard recorder_lock(recorder_mutex_);
+    if (!recorder_handle_ || !is_encoder_started_ || recorder_parked_ ||
+            !recorder_config_.enable_afe || !config_.afe.wakenet.has_value()) {
+        return;
+    }
+    apply_recorder_wakenet_sensitivity(AudioProcessorTypeConverter::to_recorder_handle(recorder_handle_));
+}
+
+void AudioProcessorCore::reset_afe_wakeup(bool flush_buffer)
+{
+    std::lock_guard recorder_lock(recorder_mutex_);
+    if (!recorder_handle_ || !is_encoder_started_ || recorder_parked_ || !recorder_config_.enable_afe) {
+        return;
+    }
+    auto rec = AudioProcessorTypeConverter::to_recorder_handle(recorder_handle_);
+    esp_gmf_element_handle_t afe_el = nullptr;
+    if (audio_recorder_get_afe_element_handle(rec, &afe_el) == ESP_OK && afe_el != nullptr) {
+        (void)esp_gmf_afe_trigger_sleep(afe_el);
+    }
+    esp_gmf_afe_manager_handle_t afe_mgr = nullptr;
+    if (audio_recorder_get_afe_manager_handle(rec, &afe_mgr) == ESP_OK && afe_mgr != nullptr) {
+        if (config_.afe.wakenet.has_value()) {
+            (void)esp_gmf_afe_manager_enable_features(afe_mgr, ESP_AFE_FEATURE_WAKENET, true);
+        }
+        if (flush_buffer) {
+            (void)esp_gmf_afe_manager_reset_buffer(afe_mgr);
+        }
+    }
+    BROOKESIA_LOGI("AFE wakeup reset (flush=%1%)", flush_buffer ? 1 : 0);
 }
 
 bool AudioProcessorCore::start_decoder(const audio::DecoderDynamicConfig &dynamic_config)
@@ -965,6 +1092,11 @@ void AudioProcessorCore::on_recorder_event(void *event)
 
     switch (afe_evt->type) {
     case ESP_GMF_AFE_EVT_WAKEUP_START:
+        if (afe_evt->event_data && afe_evt->data_len >= sizeof(esp_gmf_afe_wakeup_info_t)) {
+            const auto *info = static_cast<const esp_gmf_afe_wakeup_info_t *>(afe_evt->event_data);
+            BROOKESIA_LOGI("AFE WakeStart: word=%1% model=%2% vol=%3% dBFS",
+                           info->wake_word_index, info->wakenet_model_index, info->data_volume);
+        }
         emit_afe_event(audio::AfeEvent::WakeStart);
         break;
     case ESP_GMF_AFE_EVT_VAD_START:

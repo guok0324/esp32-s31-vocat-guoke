@@ -302,26 +302,6 @@ void GeneralServices::toggle_mute()
     set_muted(!is_muted());
 }
 
-void GeneralServices::set_alarm_audio_override(bool active, int min_volume)
-{
-    if (active) {
-        if (!alarm_override_active_) {
-            alarm_override_active_ = true;
-            alarm_saved_muted_ = is_muted();
-            alarm_saved_volume_ = user_volume(30);
-        }
-        const int target = std::clamp(std::max(alarm_saved_volume_, min_volume), 20, 100);
-        set_user_volume(target);
-    } else if (alarm_override_active_) {
-        alarm_override_active_ = false;
-        if (alarm_saved_muted_) {
-            set_muted(true);
-        } else {
-            set_user_volume(alarm_saved_volume_);
-        }
-    }
-}
-
 bool GeneralServices::get_playback_status(std::function<void(PlaybackStatus)> callback)
 {
     return AudioPlaybackHelper::is_running() && AudioPlaybackHelper::call_function_async(

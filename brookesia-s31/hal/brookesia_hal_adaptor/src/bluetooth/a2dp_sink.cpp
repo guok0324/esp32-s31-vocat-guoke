@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "sdkconfig.h"
+
+extern "C" bool vocat_external_audio_held() __attribute__((weak));
 #include "brookesia/hal_adaptor/macro_configs.h"
 
 #include <algorithm>
@@ -474,7 +476,8 @@ private:
         };
         const auto release = +[](void *context, esp_gmf_payload_t *block, int) -> esp_gmf_err_io_t {
             auto *sink = static_cast<EspA2dpSink *>(context);
-            if (sink->pcm_paused_.load() || block->valid_size == 0) return ESP_GMF_IO_OK;
+            if (sink->pcm_paused_.load() || block->valid_size == 0 ||
+                (vocat_external_audio_held && vocat_external_audio_held())) return ESP_GMF_IO_OK;
             if (!sink->player_->write_data(block->buf, block->valid_size)) return ESP_GMF_IO_FAIL;
             if (!sink->pcm_paused_.load() && !sink->pcm_reported_.exchange(true)) {
                 sink->player_->set_playback_silenced(false);

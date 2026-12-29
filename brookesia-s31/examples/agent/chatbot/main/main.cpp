@@ -19,11 +19,13 @@
 #include "brookesia/lib_utils.hpp"
 #include "brookesia/service_manager.hpp"
 #include "brookesia/service_display/service_display.hpp"
+#include "brookesia/hal_adaptor/audio/device.hpp"
 #include "modules/wifi_provisioning.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <cstdlib>
+#include <ctime>
 #include <string_view>
 #include "esp_app_format.h"
 #include "esp_ota_ops.h"
@@ -42,6 +44,7 @@
 #include "modules/diag/i2c_probe.hpp"
 #include "modules/diag/netease_trace.hpp"
 #include "modules/power/battery.hpp"
+#include "modules/hardware/status_led.hpp"
 #include "modules/storage/storage_manager.hpp"
 #include "modules/media/music_session.hpp"
 #include "modules/storage/sd_card.hpp"
@@ -64,6 +67,7 @@ int s_shell_active_chan = 0; // 0 = GPIO6 (PAD1), 1 = GPIO7 (PAD2) on shared cop
 std::atomic<int64_t> s_shell_reaction_started_us{0};
 std::atomic<int64_t> s_shell_activity_us{0};
 std::atomic_bool s_shell_sleeping{false};
+std::atomic_bool s_shell_neutral_pending{false};
 enum class ShellCalibration { Idle, Requested, Collecting };
 std::atomic<ShellCalibration> s_shell_calibration{ShellCalibration::Idle};
 // These looping clips are stored at 20 FPS in anim_icon.
@@ -73,14 +77,32 @@ constexpr int64_t kHappyCycleUs = 40 * 50000LL;
 constexpr int64_t kConfusedCycleUs = 78 * 50000LL;
 constexpr int64_t kShellPollUs = 10000;
 constexpr int64_t kDoubleTapUs = 260000;        // Snappier 260 ms single/double-tap disambiguation
+constexpr int64_t kMusicDoubleTapUs = 450000;   // Generous 450 ms double-tap window to pause music & wake XiaoZhi
 constexpr int64_t kPettingHoldUs = 320000;      // Natural 320 ms hold starts gentle petting
 constexpr int64_t kPettingBridgeUs = 320000;    // Brief finger lift <320 ms while rubbing keeps petting continuous
 constexpr int64_t kInterruptSpeakHoldUs = 450000;
 constexpr int64_t kReactionInterruptUs = 400000;// Allow re-trigger/chaining after 400 ms instead of locking 3.9 s
-// 2 full loving animation cycles (~4.3 s): if copper foil stays elevated through 2 cycles,
-// treat the current reading as the new untouched idle baseline so it never triggers a 3rd time.
+// 2 full loving animation cycles (~4.3 s): hard ceiling so a single hold or 2 back-to-back triggers
+// never start a 3rd loving loop; immediately reset baseline + raise adaptive threshold headroom.
 constexpr int64_t kShellStuckHoldUs = 2 * kLovingCycleUs;
-constexpr int64_t kConsecutiveTriggerWindowUs = 12000000; // 12 s window for consecutive false-trigger guard
+constexpr int64_t kConsecutiveLovingWindowUs = 15000000LL; // Rolling 15 s window for consecutive loving triggers
+constexpr int64_t kPostRecalLovingBlockUs = 3000000LL;     // 3 s cooldown after 2x loving cap reset
+constexpr int64_t kAdaptiveBoostStepQ8 = int64_t(160) * 256;
+constexpr int64_t kAdaptiveBoostMaxQ8 = int64_t(480) * 256;
+constexpr int64_t kAdaptiveBoostDecayUs = 15000000LL;
+constexpr int64_t kAdaptiveBoostDecayStepQ8 = int64_t(16) * 256;
+// Only count a loving expression which really started during this hold.
+// A release on the exact boundary must not become the new baseline.
+constexpr bool sustained_pet(int64_t now, int64_t down, int64_t started, bool held, int64_t delta, int64_t threshold)
+{
+    return held && down > 0 && started >= down && now - started >= kShellStuckHoldUs && delta >= threshold;
+}
+static_assert(!sustained_pet(100 + kShellStuckHoldUs, 100, 320100, true, 400, 200));
+static_assert(sustained_pet(320100 + kShellStuckHoldUs, 100, 320100, true, 400, 200));
+static_assert(!sustained_pet(320100 + kShellStuckHoldUs, 100, 320100, true, 100, 200));
+static_assert(!sustained_pet(320100 + kShellStuckHoldUs, 330100, 320100, true, 400, 200));
+static_assert(!sustained_pet(320100 + kShellStuckHoldUs - 1, 100, 320100, true, 400, 200));
+static_assert(!sustained_pet(320100 + kShellStuckHoldUs, 100, 320100, false, 400, 200));
 constexpr int64_t kEmoteIdleUs = 60000000;
 
 void configure_inactive_foil_pin(int active_chan)
@@ -140,6 +162,21 @@ bool can_show_shell_reaction()
     return shell_on_emote() && !ai_agents_is_speaking();
 }
 
+bool can_shell_music_wake()
+{
+    if (!watch_config::get().shell_music_wake) return false;
+    auto &display = Display::get_instance();
+    if (display.booting() || watch_intercom::busy() || watch_intercom::overlay_visible() ||
+        WifiProvisioning::get_instance().setup_open() || ai_agents_conversation_active()) {
+        return false;
+    }
+    const std::string cur = display.current_screen_name();
+    if (cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Camera)) return false;
+    if (ai_agents_is_any_music_playing()) return true;
+    return cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Netease) ||
+           cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Music);
+}
+
 void finish_shell_reaction()
 {
     using Emote = esp_brookesia::service::helper::ExpressionEmote;
@@ -147,17 +184,60 @@ void finish_shell_reaction()
     if (started <= 0 || !s_shell_reaction_started_us.compare_exchange_strong(started, -1)) return;
     if (!Display::get_instance().send_display_task([started] {
             if (!can_show_shell_reaction()) {
+                // If user navigated away from Emote before the looping reaction ended (e.g. opened
+                // Settings/ControlCenter), mark neutral restore pending so returning to Emote does
+                // not leave "loving" looping forever.
+                if (!ai_agents_is_speaking() && !ai_agents_conversation_active()) {
+                    s_shell_neutral_pending.store(true);
+                }
                 s_shell_reaction_started_us.store(0);
                 return;
             }
             if (!Emote::call_function_async(Emote::FunctionId::SetEmoji, "neutral",
                     [started](esp_brookesia::service::FunctionResult &&result) {
                         s_shell_reaction_started_us.store(result.success ? 0 : started);
-                        if (result.success && ai_agents_is_any_music_playing()) ai_agents_refresh_bt_emote_banner();
+                        if (result.success) {
+                            s_shell_neutral_pending.store(false);
+                            if (ai_agents_is_any_music_playing()) ai_agents_refresh_bt_emote_banner();
+                        }
                     })) {
                 s_shell_reaction_started_us.store(started);
             }
         })) s_shell_reaction_started_us.store(started);
+}
+
+void flush_pending_neutral_restore()
+{
+    if (!s_shell_neutral_pending.load()) return;
+    if (ai_agents_is_speaking() || ai_agents_conversation_active()) {
+        s_shell_neutral_pending.store(false);
+        return;
+    }
+    if (!can_show_shell_reaction() || s_shell_reaction_started_us.load() != 0) return;
+    if (!s_shell_neutral_pending.exchange(false)) return;
+    using Emote = esp_brookesia::service::helper::ExpressionEmote;
+    if (!Display::get_instance().send_display_task([] {
+            if (ai_agents_is_speaking() || ai_agents_conversation_active() ||
+                s_shell_reaction_started_us.load() != 0) {
+                return;
+            }
+            if (!can_show_shell_reaction() || !Emote::is_running()) {
+                s_shell_neutral_pending.store(true);
+                return;
+            }
+            if (!Emote::call_function_async(Emote::FunctionId::SetEmoji, "neutral",
+                    [](esp_brookesia::service::FunctionResult &&result) {
+                        if (!result.success) {
+                            s_shell_neutral_pending.store(true);
+                        } else if (ai_agents_is_any_music_playing()) {
+                            ai_agents_refresh_bt_emote_banner();
+                        }
+                    })) {
+                s_shell_neutral_pending.store(true);
+            }
+        })) {
+        s_shell_neutral_pending.store(true);
+    }
 }
 
 void play_shell_reaction(const char *face, bool allow_interrupt = false)
@@ -175,6 +255,7 @@ void play_shell_reaction(const char *face, bool allow_interrupt = false)
                     s_shell_reaction_started_us.store(result.success ? esp_timer_get_time() : prev);
                     if (result.success) {
                         s_shell_sleeping.store(false);
+                        s_shell_neutral_pending.store(false);
                         ESP_LOGI("VoCatIO", "Shell expression: %s", face);
                     }
                 })) s_shell_reaction_started_us.store(prev);
@@ -187,7 +268,7 @@ void update_shell_idle(int64_t now)
     if (now < next_check) return;
     next_check = now + 500000;
     const auto activity = s_shell_activity_us.load();
-    const bool should_sleep = now - activity >= kEmoteIdleUs;
+    const bool should_sleep = now - activity >= (watch_config::power_saver() ? kEmoteIdleUs / 4 : kEmoteIdleUs);
     if (!should_sleep && !s_shell_sleeping.load()) return;
     using Emote = esp_brookesia::service::helper::ExpressionEmote;
     if (ai_agents_conversation_active() || ai_agents_is_any_music_playing() ||
@@ -217,6 +298,8 @@ void poll_shell_touch(void *)
     static int64_t pressed_us = 0;
     static int64_t contact_us = 0;
     static int64_t first_tap_us = 0;
+    static int64_t music_first_tap_us = 0;
+    static bool music_wake_tap = false;
     static int64_t last_pet_lift_us = 0;
     static int64_t released_us = 0;
     static int64_t reaction_cycle_us = kLovingCycleUs;
@@ -228,20 +311,43 @@ void poll_shell_touch(void *)
     static unsigned invalid_samples = 0;
     static unsigned recovery_attempts = 0;
     static uint32_t tap_variety = 0;
-    static bool waiting_for_release = false;
-    static unsigned uncertain_holds = 0;
-    static int64_t last_loving_trigger_us = 0;
-    static int64_t quiet_since_us = 0;
-    static unsigned stable_samples = 0;
-    static int64_t stable_candidate_q8 = 0;
+    static int64_t hold_level_q8 = 0;
+    static int64_t rearmed_at = 0;
+    static unsigned consecutive_loving = 0;
+    static int64_t last_loving_us = 0;
+    static int64_t loving_blocked_until_us = 0;
+    static int64_t adaptive_press_boost_q8 = 0;
+    static int64_t last_boost_decay_us = 0;
     const auto now = esp_timer_get_time();
+    flush_pending_neutral_restore();
+    auto reset_for_loving_cap = [&](const char *reason) {
+        consecutive_loving = 0;
+        last_loving_us = 0;
+        loving_blocked_until_us = now + kPostRecalLovingBlockUs;
+        adaptive_press_boost_q8 = std::min(adaptive_press_boost_q8 + kAdaptiveBoostStepQ8, kAdaptiveBoostMaxQ8);
+        last_boost_decay_us = now;
+        settling = 0;
+        rearmed_at = 0;
+        touched = petting = false;
+        pressed_us = first_tap_us = music_first_tap_us = last_pet_lift_us = edge_us = contact_us = 0;
+        music_wake_tap = false;
+        released_us = now;
+        s_shell_activity_us.store(now);
+        finish_shell_reaction();
+        ESP_LOGI("VoCatIO",
+                 "Shell touch 2x loving cap (%s) -> resetting baseline & threshold (CH%d boost=+%lld)",
+                 reason, s_shell_active_chan, adaptive_press_boost_q8 / 256);
+    };
     auto requested = ShellCalibration::Requested;
     if (s_shell_calibration.compare_exchange_strong(requested, ShellCalibration::Collecting)) {
         settling = invalid_samples = recovery_attempts = 0;
-        waiting_for_release = touched = petting = false;
-        uncertain_holds = stable_samples = 0;
-        last_loving_trigger_us = quiet_since_us = 0;
-        pressed_us = first_tap_us = last_pet_lift_us = edge_us = 0;
+        touched = petting = false;
+        contact_us = hold_level_q8 = rearmed_at = 0;
+        pressed_us = first_tap_us = music_first_tap_us = last_pet_lift_us = edge_us = 0;
+        music_wake_tap = false;
+        consecutive_loving = 0;
+        last_loving_us = loving_blocked_until_us = 0;
+        adaptive_press_boost_q8 = 0;
         finish_shell_reaction();
         ESP_LOGI("VoCatIO", "Shell touch manual calibration requested");
     }
@@ -250,10 +356,11 @@ void poll_shell_touch(void *)
     if (!s_shell_electrode || touch_channel_read_data(s_shell_electrode, TOUCH_CHAN_DATA_TYPE_SMOOTH, smooth) != ESP_OK ||
             smooth[0] == 0 || smooth[0] == UINT16_MAX) {
         settling = 0;
-        edge_us = pressed_us = first_tap_us = last_pet_lift_us = 0;
+        edge_us = pressed_us = first_tap_us = music_first_tap_us = last_pet_lift_us = 0;
+        music_wake_tap = false;
         if (petting) released_us = now;
         touched = petting = false;
-        uncertain_holds = stable_samples = 0;
+        contact_us = hold_level_q8 = rearmed_at = 0;
         if (invalid_samples == 0) finish_shell_reaction();
         if (++invalid_samples == settling_samples) {
             invalid_samples = 0;
@@ -281,29 +388,6 @@ void poll_shell_touch(void *)
     const auto sample_q8 = int64_t(smooth[0]) * 256;
     const auto sample_change = std::abs(sample_q8 - previous_sample_q8);
     previous_sample_q8 = sample_q8;
-    if (waiting_for_release) {
-        if (sample_q8 - idle_q8 < release_threshold) {
-            waiting_for_release = false;
-            settling = 0;
-            ESP_LOGI("VoCatIO", "Shell touch released after recovery: sample=%lu", (unsigned long)smooth[0]);
-        } else {
-            // A persistent offset can be the new idle reading after moving the pet or changing its power.
-            // Only relearn a stable plateau after the previous gesture has been suppressed.
-            const int64_t stable_band = std::max<int64_t>(8 * 256, 4 * noise_q8);
-            if (!stable_samples || std::abs(sample_q8 - stable_candidate_q8) > stable_band) {
-                stable_candidate_q8 = sample_q8;
-                stable_samples = 1;
-            } else if (++stable_samples >= settling_samples) {
-                waiting_for_release = false;
-                settling = 0;
-                ESP_LOGI("VoCatIO", "Relearning shell idle after repeated hold: sample=%lu", (unsigned long)smooth[0]);
-            }
-        }
-        if (!waiting_for_release) uncertain_holds = stable_samples = 0;
-        finish_shell_reaction();
-        update_shell_idle(now);
-        return;
-    }
     if (settling < settling_samples) {
         if (!settling || sample_change > sample_q8 / 32) {
             idle_q8 = sample_q8;
@@ -325,47 +409,56 @@ void poll_shell_touch(void *)
     // threshold sensitive to gentle pats (~280-450 counts) while rejecting slow thermal/USB drift.
     const auto delta = sample_q8 - idle_q8;
     const auto raw_press = std::max(idle_q8 / 56, 7 * noise_q8);
-    const auto press = std::clamp<int64_t>(raw_press, int64_t(220) * 256, int64_t(520) * 256);
-    const auto quiet_band = std::max(4 * noise_q8, press / 4);
-    if (!touched && delta < -press) {
+    const auto base_press = std::clamp<int64_t>(raw_press, int64_t(220) * 256, int64_t(520) * 256);
+    const auto press = std::clamp<int64_t>(base_press + adaptive_press_boost_q8,
+                                           int64_t(220) * 256, int64_t(860) * 256);
+    // After accepting a persistently high offset, a real finger lift can
+    // uncover the old baseline. Relearn it promptly, even inside hysteresis.
+    const auto drop = rearmed_at ? std::min(press, release_threshold) : press;
+    if (!touched && delta < -drop) {
+        rearmed_at = 0;
         settling = 0;
-        edge_us = pressed_us = first_tap_us = last_pet_lift_us = 0;
+        consecutive_loving = 0;
+        last_loving_us = loving_blocked_until_us = 0;
+        adaptive_press_boost_q8 = 0;
+        edge_us = pressed_us = first_tap_us = music_first_tap_us = last_pet_lift_us = 0;
+        music_wake_tap = false;
         finish_shell_reaction();
         ESP_LOGI("VoCatIO", "Shell touch recalibrating: sample=%lu idle=%lld", (unsigned long)smooth[0], idle_q8 / 256);
         return;
     }
-    auto anchor_idle_now = [&](const char *reason) {
-        idle_q8 = sample_q8;
-        noise_q8 = std::min(noise_q8, int64_t(12) * 256);
-        waiting_for_release = false;
-        touched = petting = false;
-        uncertain_holds = stable_samples = 0;
-        last_loving_trigger_us = quiet_since_us = 0;
-        pressed_us = first_tap_us = last_pet_lift_us = edge_us = 0;
-        finish_shell_reaction();
-        ESP_LOGW("VoCatIO", "Shell touch re-anchored idle (%s): new_idle=%lu", reason, (unsigned long)smooth[0]);
-    };
-    if (touched && now - contact_us >= kShellStuckHoldUs) {
-        // Two consecutive loving cycles held continuously -> adopt current reading as untouched idle baseline
-        // (normal slow drift tracking continues afterward).
-        anchor_idle_now("2_cycles_continuous_hold");
-        return;
-    }
     const bool active = delta >= (touched ? release_threshold : press);
-    if (!touched && !active && std::abs(delta) <= quiet_band) {
-        if (!quiet_since_us) quiet_since_us = now;
-        if (now - quiet_since_us >= 1500000) {
-            uncertain_holds = 0;
-            last_loving_trigger_us = 0;
+    if (petting && active) {
+        // Smooth the last ~80ms so a single ADC spike cannot set the new idle.
+        hold_level_q8 += (sample_q8 - hold_level_q8) / 8;
+        const auto started = s_shell_reaction_started_us.load();
+        const int64_t max_hold_us = (consecutive_loving >= 2) ? kLovingCycleUs : kShellStuckHoldUs;
+        if (started > 0 && now - started >= max_hold_us) {
+            const bool stuck_hold = sustained_pet(now, contact_us, started, touched, delta, release_threshold);
+            reset_for_loving_cap(stuck_hold ? "2-cycle hold" : "2nd loving cap");
+            return;
         }
-    } else {
-        quiet_since_us = 0;
     }
-    if (!touched && !edge_us && !first_tap_us && !active) {
+    if (rearmed_at) {
+        if (now < rearmed_at) {
+            idle_q8 += (sample_q8 - idle_q8) / 4;
+            return;
+        }
+        rearmed_at = 0;
+    }
+    if (!touched && !edge_us && !first_tap_us && !music_first_tap_us && !active) {
         // Track gentle baseline drift faster in idle (1/160 per 10 ms) so warm hands/USB never cause drift lockout.
         const auto idle_delta = std::clamp(delta, -press / 2, press / 3);
         idle_q8 += idle_delta / 160;
         noise_q8 += (std::min(sample_change, press / 2) - noise_q8) / 200;
+        if (consecutive_loving > 0 && last_loving_us > 0 && now - last_loving_us >= kConsecutiveLovingWindowUs) {
+            consecutive_loving = 0;
+            last_loving_us = 0;
+        }
+        if (adaptive_press_boost_q8 > 0 && now - last_boost_decay_us >= kAdaptiveBoostDecayUs) {
+            adaptive_press_boost_q8 = std::max<int64_t>(0, adaptive_press_boost_q8 - kAdaptiveBoostDecayStepQ8);
+            last_boost_decay_us = now;
+        }
     }
     if (active == touched) {
         edge_us = 0;
@@ -377,74 +470,85 @@ void poll_shell_touch(void *)
                  touched ? "down" : "up", s_shell_active_chan, (unsigned long)smooth[0],
                  idle_q8 / 256, delta / 256, press / 256);
         if (touched) {
+            if (Display::get_instance().is_screen_sleeping()) {
+                Display::get_instance().wake_screen("shell_touch");
+            } else {
+                Display::get_instance().note_activity();
+            }
             release_threshold = std::max(press * 45 / 100, 4 * noise_q8);
             began_speaking = ai_agents_is_speaking();
             const int64_t rstart = s_shell_reaction_started_us.load();
             const bool reaction_ready = (rstart == 0) || (rstart > 0 && now - rstart >= kReactionInterruptUs);
             // If user lifted finger briefly (<320 ms) during stroking/rubbing, resume petting seamlessly!
+            contact_us = edge_us;
             if (last_pet_lift_us && edge_us - last_pet_lift_us <= kPettingBridgeUs &&
-                    !began_speaking && can_show_shell_reaction()) {
+                    rstart > 0 && now - rstart < kShellStuckHoldUs && !began_speaking && can_show_shell_reaction()) {
                 last_pet_lift_us = 0;
                 first_tap_us = 0;
                 pressed_us = 0;
                 petting = true;
+                hold_level_q8 = sample_q8;
                 released_us = 0;
                 s_shell_activity_us.store(now);
             } else {
-                contact_us = edge_us;
                 last_pet_lift_us = 0;
-                pressed_us = shell_on_emote() && (began_speaking || (reaction_ready && can_show_shell_reaction()))
-                                 ? edge_us
-                                 : 0;
+                const bool emote_ready = shell_on_emote() && (began_speaking || (reaction_ready && can_show_shell_reaction()));
+                music_wake_tap = can_shell_music_wake();
+                pressed_us = (emote_ready || music_wake_tap) ? edge_us : 0;
                 if (pressed_us) s_shell_activity_us.store(now);
             }
         } else if (petting) {
             petting = false;
-            if (last_loving_trigger_us && now - last_loving_trigger_us <= kConsecutiveTriggerWindowUs) {
-                ++uncertain_holds;
-            } else {
-                uncertain_holds = 1;
-            }
-            last_loving_trigger_us = now;
-            if (uncertain_holds >= 2) {
-                // Triggered happy/loving petting twice in a row -> adopt current reading as untouched idle baseline
-                // so a drifted foil never loops a 3rd time; normal slow idle drift tracking continues afterward.
-                anchor_idle_now("2x_consecutive_loving");
-                return;
-            }
+            music_wake_tap = false;
             last_pet_lift_us = now;
             released_us = now;
             s_shell_activity_us.store(now);
         } else if (pressed_us) {
             const int64_t held_us = edge_us - pressed_us;
+            const bool allow_music_wake = music_wake_tap && can_shell_music_wake();
+            music_wake_tap = false;
             if (held_us >= kInterruptSpeakHoldUs && shell_on_emote() && ai_agents_is_speaking()) {
-                first_tap_us = 0;
+                first_tap_us = music_first_tap_us = 0;
                 ai_agents_interrupt_speaking();
-            } else if (began_speaking || !can_show_shell_reaction()) {
+            } else if (allow_music_wake && held_us < kPettingHoldUs) {
                 first_tap_us = 0;
-            } else if (held_us >= kPettingHoldUs) {
-                first_tap_us = 0;
-                if (last_loving_trigger_us && now - last_loving_trigger_us <= kConsecutiveTriggerWindowUs) {
-                    ++uncertain_holds;
+                if (music_first_tap_us && pressed_us - music_first_tap_us <= kMusicDoubleTapUs) {
+                    music_first_tap_us = 0;
+                    consecutive_loving = 0;
+                    last_loving_us = 0;
+                    Display::get_instance().post_backend_task([] {
+                        (void)ai_agents_trigger_shell_music_wake();
+                    });
                 } else {
-                    uncertain_holds = 1;
+                    music_first_tap_us = edge_us;
                 }
-                last_loving_trigger_us = now;
-                if (uncertain_holds >= 2) {
-                    anchor_idle_now("2x_consecutive_hold");
-                    pressed_us = 0;
-                    edge_us = 0;
-                    return;
+            } else if (began_speaking || !can_show_shell_reaction()) {
+                first_tap_us = music_first_tap_us = 0;
+            } else if (held_us >= kPettingHoldUs) {
+                first_tap_us = music_first_tap_us = 0;
+                if (now >= loving_blocked_until_us) {
+                    if (last_loving_us > 0 && now - last_loving_us >= kConsecutiveLovingWindowUs) {
+                        consecutive_loving = 0;
+                    }
+                    if (consecutive_loving >= 2) {
+                        reset_for_loving_cap("3rd loving blocked");
+                    } else {
+                        ++consecutive_loving;
+                        last_loving_us = now;
+                        released_us = edge_us;
+                        reaction_cycle_us = kLovingCycleUs;
+                        play_shell_reaction("loving", true);
+                    }
                 }
-                released_us = edge_us;
-                reaction_cycle_us = kLovingCycleUs;
-                play_shell_reaction("loving", true);
             } else if (first_tap_us && pressed_us - first_tap_us <= kDoubleTapUs) {
-                first_tap_us = 0;
+                first_tap_us = music_first_tap_us = 0;
+                consecutive_loving = 0;
+                last_loving_us = 0;
                 const bool alt = (tap_variety++ & 1U) != 0;
                 reaction_cycle_us = alt ? kHappyCycleUs : kConfusedCycleUs;
                 play_shell_reaction(alt ? "happy" : "confused", true);
             } else {
+                music_first_tap_us = 0;
                 first_tap_us = edge_us;
             }
             pressed_us = 0;
@@ -455,19 +559,46 @@ void poll_shell_touch(void *)
         const int64_t held_us = now - pressed_us;
         if (shell_on_emote() && ai_agents_is_speaking()) {
             if (held_us >= kInterruptSpeakHoldUs) {
-                pressed_us = first_tap_us = 0;
+                pressed_us = first_tap_us = music_first_tap_us = 0;
+                music_wake_tap = false;
                 ai_agents_interrupt_speaking();
             }
         } else if (!began_speaking && held_us >= kPettingHoldUs && can_show_shell_reaction()) {
-            pressed_us = first_tap_us = 0;
-            petting = true;
-            released_us = 0;
-            reaction_cycle_us = kLovingCycleUs;
-            play_shell_reaction("loving", true);
+            pressed_us = first_tap_us = music_first_tap_us = 0;
+            music_wake_tap = false;
+            if (now >= loving_blocked_until_us) {
+                if (last_loving_us > 0 && now - last_loving_us >= kConsecutiveLovingWindowUs) {
+                    consecutive_loving = 0;
+                }
+                if (consecutive_loving >= 2) {
+                    reset_for_loving_cap("3rd loving blocked");
+                } else {
+                    ++consecutive_loving;
+                    last_loving_us = now;
+                    petting = true;
+                    hold_level_q8 = sample_q8;
+                    released_us = 0;
+                    reaction_cycle_us = kLovingCycleUs;
+                    play_shell_reaction("loving", true);
+                }
+            }
+        }
+    }
+    if (!active && !touched && music_first_tap_us && now - music_first_tap_us >= kMusicDoubleTapUs) {
+        music_first_tap_us = 0;
+        if (shell_on_emote() && can_show_shell_reaction()) {
+            consecutive_loving = 0;
+            last_loving_us = 0;
+            static constexpr const char *kTapFaces[3] = {"happy", "shocked", "winking"};
+            const uint32_t idx = tap_variety++ % 3U;
+            reaction_cycle_us = (idx == 0) ? kHappyCycleUs : kShockedCycleUs;
+            play_shell_reaction(kTapFaces[idx], true);
         }
     }
     if (!active && !touched && first_tap_us && now - first_tap_us >= kDoubleTapUs) {
         first_tap_us = 0;
+        consecutive_loving = 0;
+        last_loving_us = 0;
         static constexpr const char *kTapFaces[3] = {"happy", "shocked", "winking"};
         const uint32_t idx = tap_variety++ % 3U;
         reaction_cycle_us = (idx == 0) ? kHappyCycleUs : kShockedCycleUs;
@@ -477,7 +608,11 @@ void poll_shell_touch(void *)
     if (started > 0 && !petting &&
         now >= (reaction_cycle_us == kLovingCycleUs ? shell_reaction_end(started, released_us) : started + reaction_cycle_us)) {
         s_shell_activity_us.store(now);
-        finish_shell_reaction();
+        if (reaction_cycle_us == kLovingCycleUs && consecutive_loving >= 2) {
+            reset_for_loving_cap("2 consecutive loving");
+        } else {
+            finish_shell_reaction();
+        }
     }
     if (!touched && !first_tap_us && !s_shell_reaction_started_us.load()) update_shell_idle(now);
 }
@@ -548,11 +683,12 @@ void vocat_shell_screen_activity()
 
 static void log_psram(const char *stage)
 {
-    ESP_LOGI("MEMCHK", "%s: psram free=%u largest=%u | sram free=%u largest=%u", stage,
+    ESP_LOGI("MEMCHK", "%s: psram free=%u largest=%u | sram free=%u largest=%u boot_min=%u", stage,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
 static void log_settled_system_snapshot()
@@ -697,6 +833,13 @@ static bool factory_components_present()
 
 extern "C" void app_main(void)
 {
+    /* Set default local timezone immediately so FAT timestamps and UI clocks stay aligned even before SNTP starts. */
+#ifdef CONFIG_BROOKESIA_SERVICE_SNTP_DEFAULT_TIMEZONE
+    setenv("TZ", CONFIG_BROOKESIA_SERVICE_SNTP_DEFAULT_TIMEZONE, 1);
+#else
+    setenv("TZ", "CST-8", 1);
+#endif
+    tzset();
     netease_trace::init();
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
     // Hold BL low before the LCD and PWM drivers take ownership of GPIO46.
@@ -773,6 +916,8 @@ extern "C" void app_main(void)
 
         /* Load persistent runtime settings (music API, camera params, web stream toggle, UI theme). */
         watch_config::init();
+        esp_brookesia::hal::AudioDevice::get_instance().set_speaker_dsp_enabled(watch_config::get().speaker_anti_clip);
+        esp_brookesia::hal::AudioDevice::get_instance().set_wakenet_sensitivity(watch_config::get().wake_sensitivity);
         watch_cloud::monitor_history::init();
         watch_ui::init_theme_id(watch_config::get().ui_theme);
         /* Initialize watch alarms & notification center store (NVS internal-SRAM safe). */
@@ -786,6 +931,7 @@ extern "C" void app_main(void)
         GeneralServices::get_instance().start_device();
         /* Optional microSD card; media goes to the card when present. */
         storage::mount();
+        netease_trace::log_saved_crashes();
         watch_alarm::AlarmManager::get_instance().prepare_sound();
         log_psram("after device");
 #if CONFIG_EXAMPLE_VOCAT_BMI270_BOOT_DIAGNOSTICS
@@ -796,6 +942,7 @@ extern "C" void app_main(void)
 #endif
         /* 启动 BQ27xxx 电量计采集（复用板级共享 i2c_master 总线） */
         battery::init();
+        status_led::init();
 
         /* Initialize AI agents */
         AI_Agents::get_instance().init({
@@ -811,7 +958,10 @@ extern "C" void app_main(void)
             .task_scheduler = backend_scheduler,
             .factory_components_present = factory_ready,
         });
+        watch_alarm::AlarmManager::get_instance().set_notification_callback(ai_agents_refresh_bt_emote_banner);
         backend_scheduler->post_periodic([] {
+            ai_agents_poll_voice_exit(); // Retry accepted end actions; speech completion belongs to the agent.
+            if (Display::get_instance().current_screen_name() == "Emote") ai_agents_refresh_bt_emote_banner();
             static int settled_ticks = 0;
             if (++settled_ticks == 9) {
                 log_settled_system_snapshot();
@@ -821,6 +971,9 @@ extern "C" void app_main(void)
                 static uint32_t reported_generation = 0;
                 storage::poll_card();
                 netease_trace::save_previous();
+                if (storage::backfill_unsynced_media_times()) {
+                    Display::get_instance().refresh_storage_screens(true);
+                }
                 const auto generation = storage::sd_generation();
                 if (reported_generation != generation && Display::get_instance().refresh_storage_screens()) {
                     reported_generation = generation;

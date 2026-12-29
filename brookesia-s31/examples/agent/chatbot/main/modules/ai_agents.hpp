@@ -13,9 +13,18 @@
 #include "brookesia/service_manager/service/manager.hpp"
 
 bool ai_agents_conversation_active();
+bool ai_agents_is_started();
+bool ai_agents_page_allows_conversation(const std::string &screen_name);
+void ai_agents_refresh_conversation_gate();
+bool ai_agents_trigger_shell_music_wake();
+void ai_agents_prepare_wake_word_flash();
+void ai_agents_finish_wake_word_flash_abort();
+void ai_agents_poll_voice_exit();
 bool ai_agents_is_speaking();
 bool ai_agents_interrupt_speaking();
 void ai_agents_refresh_bt_emote_banner();
+void ai_agents_music_resolving(uint32_t request, const std::string &title);
+void ai_agents_music_resolved(uint32_t request);
 void ai_agents_camera_pause_audio();
 void ai_agents_camera_resume_audio();
 bool ai_agents_start_voice_music_search(
@@ -28,6 +37,11 @@ bool ai_agents_start_voice_memo(
     std::function<void(const std::string &memo_text)> on_memo);
 void ai_agents_release_voice_memo();
 void ai_agents_cancel_voice_memo();
+bool ai_agents_start_camera_voice_shutter(
+    std::function<void(bool is_video)> on_command,
+    std::function<void(const std::string &error)> on_error);
+void ai_agents_stop_camera_voice_shutter();
+int ai_agents_detect_camera_voice_command(const std::string &text); // 0=none, 1=photo, 2=video
 
 class AI_Agents {
 public:
@@ -138,8 +152,6 @@ private:
     std::atomic_bool is_sleeping_{false};
     std::atomic_bool is_stopped_{false};
     std::atomic_bool is_wifi_connected_{false};
-    std::atomic_bool should_resume_bt_speaker_{false};
-    std::atomic_int paused_bt_connection_id_{-1};
 
     // Keep service bindings to avoid frequent start and stop of services
     std::vector<esp_brookesia::service::ServiceBinding> service_bindings_;

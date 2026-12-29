@@ -61,7 +61,18 @@ int orientation();
 void set_fullscreen_crop(bool enable);
 bool is_fullscreen_crop();
 
+/**
+ * @brief Digital zoom factor (1.0x .. 3.2x), applied consistently via HW PPA SRM
+ *        to live preview, HD photo snapshots, and real-time MP4 recording.
+ * @return Quantized active zoom factor applied by hardware.
+ */
+float set_zoom(float zoom);
+float zoom();
+
 bool is_running();
+
+/** True while capture is running, holds a lease, or is starting/stopping. */
+bool is_busy();
 
 /** Returns true if hardware PPA SRM is actively accelerating frame conversion. */
 bool using_hw_ppa();
@@ -101,11 +112,19 @@ bool wait_record_frame(uint8_t *&dst, RecordingFrame &frame);
 uint8_t *stop_record_frames();
 
 /**
- * @brief Capture a single HD RGB565 snapshot (720x720 in fullscreen mode, or
- *        1152x720 in wide mode) from the next V4L2 frame using HW PPA SRM (or
- *        CPU fallback). Caller must free *out_rgb565 with heap_caps_free().
+ * @brief Capture a single HD RGB565 snapshot (1280x720 in wide mode, or
+ *        720x720 in fullscreen mode) from the next V4L2 frame using HW PPA SRM
+ *        (or CPU fallback). Caller MUST release *out_rgb565 with
+ *        release_hd_snapshot().
  */
 bool capture_hd_snapshot(uint16_t **out_rgb565, int *out_w, int *out_h, uint32_t timeout_ms = 500);
+
+/** Release a buffer returned by capture_hd_snapshot() (or any PSRAM fallback buffer). */
+void release_hd_snapshot(uint16_t *buf);
+
+/** Temporarily release the pre-reserved 1280x720 photo pool during HD video recording and restore it after. */
+void suspend_hd_snapshot_pool();
+void resume_hd_snapshot_pool();
 
 /**
  * @brief Capture and JPEG-encode a frame using ESP32-S31 HW JPEG.

@@ -166,7 +166,14 @@ bool IRAM_ATTR on_io_color_trans_done(
         return false;
     }
 
-    return impl->dispatch_event_from_isr(display::PanelIface::EventType::ColorTransDone);
+    const bool wake = impl->dispatch_event_from_isr(display::PanelIface::EventType::ColorTransDone);
+#if CONFIG_IDF_TARGET_ESP32S31
+    // IDF 6.1 SPI invokes this hook from its void post_cb and discards
+    // the return value. Request the switch at interrupt exit so a woken
+    // strip sender doesn't lose a scheduler tick between bursts.
+    if (wake) portYIELD_FROM_ISR();
+#endif
+    return wake;
 }
 
 #if CONFIG_SOC_LCD_RGB_SUPPORTED

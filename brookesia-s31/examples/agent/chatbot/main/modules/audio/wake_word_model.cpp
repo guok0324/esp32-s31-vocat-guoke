@@ -114,7 +114,16 @@ void write_model(FlashJob *job)
         return;
     }
 
-    for (size_t off = 0; off < job->len; off += kChunk) {
+    auto erase_header_sector = [&]() {
+        const esp_err_t e = esp_partition_erase_range(job->part, 0, kChunk);
+        if (e != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to invalidate model header sector: %s", esp_err_to_name(e));
+        }
+    };
+
+    /* Commit tail sectors [kChunk..len) first, then write header sector 0 LAST so
+     * power loss or abort mid-write never leaves a valid-looking header pointing at 0xFF data. */
+    for (size_t off = kChunk; off < job->len; off += kChunk) {
         const size_t n = std::min(kChunk, job->len - off);
         std::memcpy(bounce, job->src + off, n);
         err = esp_partition_write(job->part, off, bounce, n);
@@ -125,10 +134,23 @@ void write_model(FlashJob *job)
             return;
         }
     }
+    {
+        const size_t first_n = std::min(kChunk, job->len);
+        std::memcpy(bounce, job->src, first_n);
+        err = esp_partition_write(job->part, 0, bounce, first_n);
+        if (err != ESP_OK) {
+            *job->err_out = "写入 model 头部扇区失败";
+            ESP_LOGE(TAG, "esp_partition_write failed @ 0: %s", esp_err_to_name(err));
+            erase_header_sector();
+            free(bounce);
+            return;
+        }
+    }
 
     psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
     if (psa_crypto_init() != PSA_SUCCESS || psa_hash_setup(&op, PSA_ALG_SHA_256) != PSA_SUCCESS) {
         *job->err_out = "校验初始化失败";
+        erase_header_sector();
         free(bounce);
         return;
     }
@@ -138,11 +160,13 @@ void write_model(FlashJob *job)
         if (err != ESP_OK) {
             psa_hash_abort(&op);
             *job->err_out = "回读校验失败";
+            erase_header_sector();
             free(bounce);
             return;
         }
         if (psa_hash_update(&op, bounce, n) != PSA_SUCCESS) {
             psa_hash_abort(&op);
+            erase_header_sector();
             free(bounce);
             *job->err_out = "回读摘要计算失败";
             return;
@@ -154,6 +178,7 @@ void write_model(FlashJob *job)
     free(bounce);
 
     if (hr != PSA_SUCCESS || dig_len != sizeof(digest)) {
+        erase_header_sector();
         *job->err_out = "回读摘要计算失败";
         return;
     }
@@ -161,6 +186,7 @@ void write_model(FlashJob *job)
     for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
     if (*job->expected_sha != hex) {
         ESP_LOGE(TAG, "Read-back SHA256 mismatch! exp=%s act=%s", job->expected_sha->c_str(), hex);
+        erase_header_sector();
         *job->err_out = "写入后校验不一致，请重试";
         return;
     }
@@ -208,7 +234,7 @@ bool validate_buffer(const uint8_t *data, size_t len,
             const uint32_t fstart = rd_u32(data + pos);
             const uint32_t flen = rd_u32(data + pos + 4);
             pos += 8;
-            if (fstart < 4 || fstart > len || flen > len - fstart) return false;
+            if (flen == 0 || fstart < 4 || fstart > len || flen > len - fstart) return false;
             if (fname == "_MODEL_INFO_") {
                 has_info = true;
                 if (out_words && flen > 0) {
@@ -237,6 +263,8 @@ void init_from_flash()
             if (model_num >= 1 && model_num <= 3) {
                 bool ok = true;
                 size_t pos = 4;
+                struct SubFileSpan { uint32_t start; uint32_t len; };
+                std::vector<SubFileSpan> spans;
                 for (uint32_t i = 0; i < model_num && ok; ++i) {
                     if (pos + kStrLen + 4 > read_len) { ok = false; break; }
                     const std::string mname = read_fixed_ascii(hdr + pos);
@@ -256,10 +284,11 @@ void init_from_flash()
                         const uint32_t fstart = rd_u32(hdr + pos);
                         const uint32_t flen = rd_u32(hdr + pos + 4);
                         pos += 8;
-                        if (fstart < 4 || fstart > part->size || flen > part->size - fstart) {
+                        if (flen == 0 || fstart < 4 || fstart > part->size || flen > part->size - fstart) {
                             ok = false;
                             break;
                         }
+                        spans.push_back({fstart, flen});
                         if (fname == "_MODEL_INFO_") {
                             has_info = true;
                             info_off = fstart;
@@ -273,6 +302,23 @@ void init_from_flash()
                         const size_t n = std::min(sizeof(ibuf) - 1, static_cast<size_t>(info_len));
                         if (esp_partition_read(part, info_off, ibuf, n) == ESP_OK) {
                             extract_words_from_info(ibuf, n, parsed.words);
+                        }
+                    }
+                }
+                if (ok) {
+                    const size_t header_end = pos;
+                    uint8_t tail[32] = {};
+                    for (const auto &sp : spans) {
+                        if (sp.start < header_end) { ok = false; break; }
+                        const size_t tn = std::min<size_t>(sizeof(tail), sp.len);
+                        const size_t toff = static_cast<size_t>(sp.start) + sp.len - tn;
+                        if (esp_partition_read(part, toff, tail, tn) != ESP_OK) { ok = false; break; }
+                        const bool all_ff = std::all_of(tail, tail + tn, [](uint8_t b) { return b == 0xFF; });
+                        if (all_ff) {
+                            ESP_LOGW(TAG, "Model sub-file @ %u (%u B) ends in erased 0xFF; rejecting half-written pack",
+                                     static_cast<unsigned>(sp.start), static_cast<unsigned>(sp.len));
+                            ok = false;
+                            break;
                         }
                     }
                 }

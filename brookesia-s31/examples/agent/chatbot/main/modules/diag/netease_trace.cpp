@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <unistd.h>
 
 #include "esp_app_desc.h"
@@ -69,6 +70,7 @@ RTC_NOINIT_ATTR Trace live;
 RTC_NOINIT_ATTR PanicSnapshot live_panic;
 Trace previous;
 PanicSnapshot previous_panic;
+netease_trace::BootCrashSummary s_boot_crash;
 esp_reset_reason_t reset_reason;
 portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
@@ -183,12 +185,52 @@ void netease_trace::init()
     case ESP_RST_TASK_WDT:
     case ESP_RST_WDT:
     case ESP_RST_CPU_LOCKUP:
-        if (live.magic == kMagic) previous = live;
+        s_boot_crash = {};
+        s_boot_crash.valid = true;
+        s_boot_crash.reset_reason = static_cast<int>(reset_reason);
+        if (live.magic == kMagic) {
+            previous = live;
+            for (size_t i = 0; i < sizeof(previous.build); ++i) {
+                std::snprintf(s_boot_crash.prev_build + i * 2, 3, "%02x",
+                              static_cast<unsigned>(previous.build[i]));
+            }
+            const uint32_t keep = std::min<uint32_t>(previous.count, 8);
+            const uint32_t start = previous.count - keep;
+            size_t pos = 0;
+            for (uint32_t i = start; i < previous.count && pos + 24 < sizeof(s_boot_crash.recent_steps); ++i) {
+                const auto &e = previous.entries[i % kEntries];
+                const int n = std::snprintf(
+                    s_boot_crash.recent_steps + pos, sizeof(s_boot_crash.recent_steps) - pos,
+                    "%s%lu:%lu:%d:%d", pos ? "," : "",
+                    static_cast<unsigned long>(e.ms), static_cast<unsigned long>(e.step), e.arg, e.detail);
+                if (n <= 0) break;
+                pos += std::min<size_t>(static_cast<size_t>(n), sizeof(s_boot_crash.recent_steps) - pos - 1);
+            }
+        }
         if (live_panic.magic == kPanicMagic) {
             previous_panic = live_panic;
+            const auto &p = previous_panic;
+            s_boot_crash.has_panic = true;
+            s_boot_crash.core = p.core;
+            s_boot_crash.exception = p.exception;
+            s_boot_crash.pc = p.pc;
+            s_boot_crash.ra = p.ra;
+            s_boot_crash.sp = p.sp;
+            s_boot_crash.cause = p.cause;
+            s_boot_crash.value = p.value;
+            std::memcpy(s_boot_crash.task, p.task, sizeof(s_boot_crash.task));
+            s_boot_crash.task[sizeof(s_boot_crash.task) - 1] = '\0';
+            s_boot_crash.core_timeout = p.core_timeout;
+            s_boot_crash.l1_fail = p.l1_fail;
+            s_boot_crash.l1_data_addr = p.l1_data_addr;
+            s_boot_crash.l2_fail = p.l2_fail;
+            s_boot_crash.l2_addr = p.l2_addr;
+            s_boot_crash.stack_pc_count = std::min<size_t>(p.candidate_count, 8);
+            for (size_t i = 0; i < s_boot_crash.stack_pc_count; ++i) {
+                s_boot_crash.stack_pc[i] = p.candidates[i];
+            }
 #if CONFIG_ESP_BOARD_ESP32_S31_VOCAT
             // Early boot failures may recur before the SD card is mounted.
-            const auto &p = previous_panic;
             if (p.cause == 5 || p.cause == 7) {
                 ESP_LOGE("VoCatBoot", "previous memory fault core=%d cause=%lu pc=%08lx addr=%08lx timeout=%08lx l1=%08lx d=%08lx l2=%08lx",
                          p.core, (unsigned long)p.cause, (unsigned long)p.pc, (unsigned long)p.value,
@@ -302,6 +344,38 @@ void netease_trace::save_previous()
         }
     }
     std::remove(kTemp);
+}
+
+void netease_trace::log_saved_crashes()
+{
+    storage::SdAccess sd;
+    if (!sd) return;
+    for (int idx = 0; idx < 2; ++idx) {
+        auto *file = std::fopen(kHistory[idx], "rb");
+        if (!file) continue;
+        ESP_LOGW("VoCatCrash", "=== %s ===", kHistory[idx]);
+        char line[256];
+        int line_no = 0;
+        while (std::fgets(line, sizeof(line), file)) {
+            ++line_no;
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+            if (len == 0) continue;
+            if (line_no == 1 ||
+                strncmp(line, "panic ", 6) == 0 ||
+                strncmp(line, "memory_fault ", 13) == 0 ||
+                strncmp(line, "l1_icache", 9) == 0 ||
+                strncmp(line, "stack_pc=", 9) == 0) {
+                ESP_LOGW("VoCatCrash", "%s", line);
+            }
+        }
+        std::fclose(file);
+    }
+}
+
+const netease_trace::BootCrashSummary &netease_trace::boot_crash_summary()
+{
+    return s_boot_crash;
 }
 
 extern "C" void vocat_lcd_record_error(int operation, int result)

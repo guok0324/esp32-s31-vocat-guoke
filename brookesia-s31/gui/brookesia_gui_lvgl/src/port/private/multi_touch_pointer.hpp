@@ -79,6 +79,8 @@ public:
         last_snapshot_sequence_ = 0;
         has_snapshot_sequence_ = false;
         next_synthetic_track_id_ = 1;
+        pending_single_repress_ = false;
+        pending_single_repress_point_ = {};
     }
 
     lv_indev_t *primary_input() const
@@ -118,7 +120,7 @@ private:
         }
     };
 
-    static constexpr int32_t NEAREST_MATCH_DISTANCE_PX = 96;
+    static constexpr int32_t NEAREST_MATCH_DISTANCE_PX = 110;
 
     static void read_callback(lv_indev_t *input, lv_indev_data_t *data)
     {
@@ -152,6 +154,13 @@ private:
 #endif
 
         auto &slot = slots_[slot_index];
+        if (input_count_ == 1 && slot_index == 0 && !slot.active && !slot.release_pending && pending_single_repress_) {
+            pending_single_repress_ = false;
+            slot.active = true;
+            slot.has_track = true;
+            slot.track_id = next_synthetic_track_id();
+            slot.point = pending_single_repress_point_;
+        }
         data->point = slot.point;
         if (slot.active) {
             data->state = LV_INDEV_STATE_PRESSED;
@@ -192,8 +201,58 @@ private:
 
     void assign_snapshot_points(const std::vector<service::Display::TouchPoint> &points)
     {
-        std::array<bool, MAX_INPUT_COUNT> seen = {};
         const size_t point_count = std::min(points.size(), input_count_);
+        if (input_count_ == 1) {
+            auto &slot = slots_[0];
+            if (point_count == 0) {
+                pending_single_repress_ = false;
+                if (slot.active) {
+                    slot.active = false;
+                    slot.release_pending = true;
+                }
+                return;
+            }
+            const auto &point = points[0];
+            const lv_point_t next_pt = {
+                .x = static_cast<lv_coord_t>(std::max<int16_t>(point.x, 0)),
+                .y = static_cast<lv_coord_t>(std::max<int16_t>(point.y, 0)),
+            };
+            if (slot.release_pending) {
+                // Keep the pending RELEASED visible for one LVGL read tick, then immediately
+                // re-press at next_pt on the next tick so rapid consecutive swipes never drop or merge.
+                pending_single_repress_ = true;
+                pending_single_repress_point_ = next_pt;
+                return;
+            }
+            if (slot.active) {
+                const int64_t dx = static_cast<int64_t>(slot.point.x) - static_cast<int64_t>(next_pt.x);
+                const int64_t dy = static_cast<int64_t>(slot.point.y) - static_cast<int64_t>(next_pt.y);
+                const int64_t max_distance =
+                    static_cast<int64_t>(NEAREST_MATCH_DISTANCE_PX) * static_cast<int64_t>(NEAREST_MATCH_DISTANCE_PX);
+                if (dx * dx + dy * dy > max_distance) {
+                    // Missed lift IRQ between consecutive swipes: emit one clean RELEASED at the old
+                    // point to preserve inertia without a reverse jump, then immediately press at next_pt.
+                    slot.active = false;
+                    slot.release_pending = true;
+                    pending_single_repress_ = true;
+                    pending_single_repress_point_ = next_pt;
+                    return;
+                }
+            }
+            pending_single_repress_ = false;
+            slot.active = true;
+            slot.release_pending = false;
+            slot.has_track = true;
+            if (point.track_id != 0) {
+                slot.track_id = point.track_id;
+            } else if (slot.track_id == 0) {
+                slot.track_id = next_synthetic_track_id();
+            }
+            slot.point = next_pt;
+            return;
+        }
+
+        std::array<bool, MAX_INPUT_COUNT> seen = {};
         for (size_t i = 0; i < point_count; i++) {
             const auto &point = points[i];
             auto slot_index = find_slot_for_point(point, seen);
@@ -280,6 +339,7 @@ private:
 
     void release_all_slots()
     {
+        pending_single_repress_ = false;
         for (auto &slot : slots_) {
             if (slot.active) {
                 slot.active = false;
@@ -342,6 +402,8 @@ private:
     uint32_t last_snapshot_sequence_ = 0;
     bool has_snapshot_sequence_ = false;
     uint8_t next_synthetic_track_id_ = 1;
+    bool pending_single_repress_ = false;
+    lv_point_t pending_single_repress_point_{};
 };
 
 } // namespace esp_brookesia::gui::lvgl

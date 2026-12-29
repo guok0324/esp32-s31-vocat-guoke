@@ -30,6 +30,7 @@ public:
 
     bool is_subview_open() const;
     void handle_back();
+    lv_obj_t *root_obj() const { return root_; }
 
 private:
     enum class FileKind : uint8_t {
@@ -55,12 +56,13 @@ private:
         std::string full_path;
         FileKind kind = FileKind::Other;
         uint64_t size_bytes = 0;
+        uint32_t card_generation = 0;
     };
 
     void build_ui();
     void destroy_ui();
     void set_view(View v);
-    void load_dir(const std::string &dir_path);
+    void load_dir(const std::string &dir_path, size_t offset = 0);
     void render_dir_rows();
     void cancel_dir_load();
     void open_entry(const Entry &e);
@@ -89,6 +91,9 @@ private:
     lv_obj_t *dir_title_ = nullptr;
     lv_obj_t *dir_info_ = nullptr;
     lv_obj_t *file_list_ = nullptr;
+    lv_obj_t *prev_page_ = nullptr;
+    lv_obj_t *next_page_ = nullptr;
+    size_t dir_offset_ = 0;
 
     /* Image / Video (MP4 + MJPG) viewer */
     lv_obj_t *media_view_ = nullptr;
@@ -111,7 +116,6 @@ private:
     media_decoder::FitMode video_fit_mode_ = media_decoder::FitMode::Auto;
     media_decoder::FitMode video_effective_fit_ = media_decoder::FitMode::FillCircle;
     bool video_paused_ = false;
-    bool video_audio_started_ = false;
 
     /* Long-press file/folder action menu, delete confirm modal, and circular rename keyboard */
     lv_obj_t *action_modal_ = nullptr;

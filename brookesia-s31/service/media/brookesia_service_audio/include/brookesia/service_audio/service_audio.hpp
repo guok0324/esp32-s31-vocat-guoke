@@ -23,6 +23,7 @@
 #include "brookesia/hal_interface/interfaces/audio/codec_player.hpp"
 #include "brookesia/hal_interface/interfaces/audio/processor.hpp"
 #include "brookesia/service_helper/media/audio.hpp"
+#include "brookesia/service_helper/media/playback_focus.hpp"
 #include "brookesia/service_helper/system/storage.hpp"
 #include "brookesia/service_manager/dataflow/registration.hpp"
 #include "brookesia/service_manager/macro_configs.h"
@@ -106,6 +107,9 @@ private:
     std::expected<void, std::string> function_pause();
     std::expected<void, std::string> function_resume();
     std::expected<void, std::string> function_stop();
+    std::expected<void, std::string> sync_playback_focus();
+    helper::FocusTicket focus_ticket_;
+    bool focus_deferred_ = false;
     std::expected<void, std::string> function_seek(double position_ms, double duration_ms);
     std::expected<boost::json::object, std::string> function_get_playback_status();
     std::expected<void, std::string> submit_playback_request(PlaybackRequest request);
@@ -131,6 +135,8 @@ private:
 
     FunctionHandlerMap get_function_handlers() override
     {
+        // Positional table: even the zero-argument macros do not bind by name.
+        // Keep entries in PlaybackFunctionId order (tested by test_vocat_focus.py).
         return {
             BROOKESIA_SERVICE_HELPER_FUNC_HANDLER_2(
                 Helper, Helper::FunctionId::Play, std::string, boost::json::object,
@@ -162,6 +168,7 @@ private:
             BROOKESIA_SERVICE_HELPER_FUNC_HANDLER_0(
                 Helper, Helper::FunctionId::GetPlaybackStatus, function_get_playback_status()
             ),
+            BROOKESIA_SERVICE_HELPER_FUNC_HANDLER_0(Helper, Helper::FunctionId::SyncPlaybackFocus, sync_playback_focus()),
         };
     }
 
@@ -196,6 +203,7 @@ private:
 
     hal::InterfaceHandle<hal::audio::PlaybackIface> playback_iface_;
     hal::InterfaceHandle<hal::audio::CodecPlayerIface> player_iface_;
+    int applied_output_ = -1;
     uint8_t desired_volume_ = 0;
     uint8_t last_nonzero_volume_ = BROOKESIA_SERVICE_AUDIO_PLAYBACK_VOLUME_DEFAULT;
     lib_utils::TaskSchedulerTaskId volume_save_task_id_ = 0;

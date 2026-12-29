@@ -5,6 +5,7 @@
  * chip detection and LiPo voltage-curve fallback if SOC is uninitialized.
  */
 #include "battery.hpp"
+#include "charge_session.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -26,7 +27,8 @@ constexpr const char *TAG = "Battery";
 constexpr uint8_t kBqAddr = 0x55;
 constexpr uint32_t kI2cFreqHz = 100000;
 constexpr int kI2cTimeoutMs = 40;
-constexpr uint32_t kRefreshPeriodMs = 5000;
+constexpr uint32_t kRefreshPeriodMs = 1000;
+ChargeSession s_charge;
 
 enum class RegProfile : uint8_t {
     Unknown = 0,
@@ -148,26 +150,20 @@ bool sample_locked(Info &out)
         ok_soc = read_u16_le(0x1C, soc);
     }
 
-    if (!ok_v || !valid_lipo_mv(v)) {
+    if (!ok_v || !ok_i || !ok_f || !valid_lipo_mv(v)) {
         return false;
     }
 
     out.present = true;
     out.valid = true;
     out.voltage_mv = static_cast<int>(v);
-    out.current_ma = ok_i ? static_cast<int>(static_cast<int16_t>(raw_i)) : 0;
-
-    /* Charging detection: positive current (>15 mA) OR DSG flag cleared (bit 0 == 0 on BQ27xxx)
-       while current is not strongly negative. */
-    const bool dsg_bit = ok_f ? ((flags & 0x0001) != 0) : (out.current_ma < 0);
-    out.charging = (out.current_ma > 15) || (!dsg_bit && out.current_ma >= -5 && out.voltage_mv >= 3950);
-
-    if (ok_soc && soc <= 100 && !(soc == 0 && out.voltage_mv > 3500)) {
-        out.percent = static_cast<int>(soc);
-    } else {
-        out.percent = voltage_to_pct(out.voltage_mv);
-    }
-    out.percent = std::clamp(out.percent, 0, 100);
+    out.current_ma = static_cast<int16_t>(raw_i);
+    const bool real_soc = ok_soc && soc <= 100 && (soc != 0 || v <= 3500);
+    const bool fc = s_profile == RegProfile::Bq27220 && (flags & 0x0200u);
+    out.charge_notice = s_charge.sample(out.current_ma, v, flags & 1, real_soc ? int(soc) : -1, fc);
+    out.charging = s_charge.powered;
+    out.full = s_charge.full;
+    out.percent = out.full ? 100 : real_soc ? int(soc) : std::min(out.charging ? 99 : 100, voltage_to_pct(v));
     return true;
 }
 
@@ -176,6 +172,9 @@ void poll_task_fn(void *)
     uint32_t tick = 0;
     bool low_notified = false;
     while (true) {
+        // init() has already sampled once. Do not double-count a
+        // zero-current sample taken while the gauge is still settling.
+        vTaskDelay(pdMS_TO_TICKS(kRefreshPeriodMs));
         refresh();
         const Info info = get();
         if (info.valid) {
@@ -188,12 +187,11 @@ void poll_task_fn(void *)
                 low_notified = false;
             }
         }
-        if ((tick++ % 12U) == 0U && info.valid) {
+        if ((tick++ % 60U) == 0U && info.valid) {
             ESP_LOGI(TAG, "SOC=%d%% V=%dmV I=%dmA %s (id=0x%04X)",
                      info.percent, info.voltage_mv, info.current_ma,
                      info.charging ? "CHG" : "DSG", static_cast<unsigned>(info.device_id));
         }
-        vTaskDelay(pdMS_TO_TICKS(kRefreshPeriodMs));
     }
 }
 
@@ -206,17 +204,23 @@ bool init()
         return true;
     }
 
-    void *raw_bus = nullptr;
-    if (brookesia_hal_board_manager_get_periph_handle("i2c_master", &raw_bus) != ESP_OK || raw_bus == nullptr) {
-        ESP_LOGW(TAG, "No shared i2c_master handle; fuel gauge disabled");
-        return false;
-    }
-    auto bus = static_cast<i2c_master_bus_handle_t>(raw_bus);
+    // Board Manager and the gauge can become ready at different times. Share
+    // one bounded startup budget and never delay with the I2C mutex held.
+    i2c_master_bus_handle_t bus = nullptr;
     esp_err_t probe = ESP_FAIL;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
-        probe = i2c_master_probe(bus, kBqAddr, 50);
-        if (probe == ESP_OK) break;
+        void *raw_bus = nullptr;
+        const auto err = brookesia_hal_board_manager_get_periph_handle("i2c_master", &raw_bus);
+        bus = err == ESP_OK ? static_cast<i2c_master_bus_handle_t>(raw_bus) : nullptr;
+        if (bus) {
+            probe = i2c_master_probe(bus, kBqAddr, 50);
+            if (probe == ESP_OK) break;
+        }
         if (attempt < 2) vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (!bus) {
+        ESP_LOGW(TAG, "No shared i2c_master handle; fuel gauge disabled");
+        return false;
     }
     if (probe != ESP_OK) {
         ESP_LOGW(TAG, "No BQ27xxx found at 0x%02X", kBqAddr);

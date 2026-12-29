@@ -22,6 +22,7 @@ enum class DisplayScreen {
     WifiList,
     Music,
     Files,
+    Stopwatch,
     Timer,
     Alarm,
     Weather,
@@ -29,6 +30,7 @@ enum class DisplayScreen {
     Memo,
     Woodfish,
     Netease,
+    DoodleMail,
     About,
     Max,
 };
@@ -53,6 +55,7 @@ enum class DisplayAction {
     OpenWifiInfo,
     OpenMusic,
     OpenFiles,
+    OpenStopwatch,
     OpenTimer,
     OpenAlarm,
     OpenWeather,
@@ -60,6 +63,7 @@ enum class DisplayAction {
     OpenMemo,
     OpenWoodfish,
     OpenNetease,
+    OpenDoodleMail,
     OpenAbout,
     BackToEmote,
     BackToLauncher,
@@ -74,14 +78,14 @@ enum class DisplayAction {
 
 BROOKESIA_DESCRIBE_ENUM(
     DisplayScreen, Emote, ControlCenter, Notifications, MinusOne, Settings, Launcher, Camera, Album, Wifi, WifiList,
-    Music, Files, Timer, Alarm, Weather, Game, Memo, Woodfish, Netease, About, Max
+    Music, Files, Stopwatch, Timer, Alarm, Weather, Game, Memo, Woodfish, Netease, DoodleMail, About, Max
 )
 BROOKESIA_DESCRIBE_ENUM(
     DisplayAction, ScrollLeft, ScrollRight, ScrollUp, ScrollDown, EdgeScrollLeft, EdgeScrollRight, EdgeScrollUp,
     EdgeScrollDown, OpenControlCenter, OpenNotifications, OpenMinusOne, OpenSettings, OpenCamera, OpenAlbum,
-    OpenWifi, OpenWifiList, OpenWifiInfo, OpenMusic, OpenFiles, OpenTimer, OpenAlarm, OpenWeather, OpenGame,
-    OpenMemo, OpenWoodfish, OpenNetease, OpenAbout, BackToEmote, BackToLauncher, BackToMusic, BackToNetease,
-    BackToCamera, BackToControlCenter, BackToNotifications, BackToMinusOne, Max
+    OpenWifi, OpenWifiList, OpenWifiInfo, OpenMusic, OpenFiles, OpenStopwatch, OpenTimer, OpenAlarm, OpenWeather,
+    OpenGame, OpenMemo, OpenWoodfish, OpenNetease, OpenDoodleMail, OpenAbout, BackToEmote, BackToLauncher, BackToMusic,
+    BackToNetease, BackToCamera, BackToControlCenter, BackToNotifications, BackToMinusOne, Max
 )
 
 #include <cmath>
@@ -110,11 +114,13 @@ extern "C" bool brookesia_emote_get_frozen_frame(const uint8_t **data, uint32_t 
 #define WI_SETTINGS "\xEE\x9C\x93"
 #define WI_VIDEO    "\xEE\x9C\x94"
 #define WI_STOP     "\xEE\x9C\x9A"
+#define WI_MIC      "\xEE\x9C\xA0"
 #define WI_SEARCH   "\xEE\x9C\xA1"
 #define WI_CAMERA   "\xEE\x9C\xA2"
 #define WI_REFRESH  "\xEE\x9C\xAC"
 #define WI_MINUS    "\xEE\x9C\xB8"
 #define WI_CHECK    "\xEE\x9C\xBE"
+#define WI_DELETE   "\xEE\x9D\x8D"
 #define WI_SAVE     "\xEE\x9D\x8E"
 #define WI_MUTE     "\xEE\x9D\x8F"
 #define WI_BACKSP   "\xEE\x9D\x90"
@@ -138,6 +144,19 @@ extern "C" bool brookesia_emote_get_frozen_frame(const uint8_t **data, uint32_t 
 #define WI_INFO     "\xEE\xA5\x86"
 #define WI_ALBUM    "\xEE\xAE\x9F"
 #define WI_HEADPH   "\xEE\xB1\x8F"
+#define WI_MOON      "\xEE\x9C\x88"
+#define WI_TASKS     "\xEE\x9C\x9D"
+#define WI_DEVICE_PC "\xEE\x9D\xB0"
+#define WI_THEME     "\xEE\x9D\xB1"
+#define WI_GLOBE     "\xEE\x9D\xB4"
+#define WI_HEADSET   "\xEE\x9F\xB6"
+#define WI_TOUCH     "\xEE\xA0\x95"
+#define WI_BATTERY   "\xEE\xA1\x90"
+#define WI_BOLT      "\xEE\xA5\x85"
+#define WI_SLIDERS   "\xEE\xA7\xA9"
+#define WI_SHIELD    "\xEE\xA8\x98"
+#define WI_BULB      "\xEE\xAA\x80"
+#define WI_QRCODE    "\xEE\xB4\x94"
 
 namespace watch_ui {
 
@@ -314,6 +333,8 @@ inline std::string sanitize_text(const std::string &in, const lv_font_t *font = 
             } else {
                 out.push_back(' ');
             }
+        } else if (cp >= 0x1F000) {
+            /* Strip unsupported emoji while preserving full UTF-8 script coverage */
         } else {
             out.append(in, i, len);
         }
@@ -338,6 +359,11 @@ inline std::string sanitize_text(const std::string &in, const lv_font_t *font = 
         clean.pop_back();
     }
     return clean;
+}
+
+inline std::string normalize_lyric_text(const std::string &in)
+{
+    return sanitize_text(in, nullptr);
 }
 
 inline uint32_t battery_color(int pct, bool charging)

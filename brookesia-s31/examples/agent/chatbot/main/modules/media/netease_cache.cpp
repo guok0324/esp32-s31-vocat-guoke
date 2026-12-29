@@ -21,6 +21,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "modules/alarm/alarm_manager.hpp"
 #include "modules/display/display.hpp"
 #include "modules/cloud/cloud_client.hpp"
 #include "modules/media/music_session.hpp"
@@ -47,7 +48,10 @@ struct StreamCache {
     uint32_t clear_generation = 0;
     size_t submitted = 0;
     size_t written = 0;
+    std::atomic<size_t> progress_bytes{0};
+    size_t expected_bytes = 0;
     size_t min_complete = kMinValidAudioBytes;
+    bool high_quality = false;
     bool accepting = true;
     bool write_ok = true;
     // StorageIO writes are serialized, but the card poller can unmount between blocks.
@@ -75,8 +79,23 @@ std::string s_stream_url;
 std::string s_stream_alt_url;
 uint32_t s_stream_duration_ms = 0;
 std::string s_stream_title;
+std::weak_ptr<StreamCache> s_active_stream;
+
+struct AutoDownloadState {
+    bool active = false;
+    uint32_t sd_generation = 0;
+    int64_t song_id = 0;
+    std::string title;
+    std::string artist;
+    bool high = false;
+    std::string metadata;
+    std::function<void()> on_incomplete;
+};
+std::mutex s_auto_dl_mu;
+AutoDownloadState s_auto_dl;
 std::atomic<size_t> s_cache_blocks{0};
 std::atomic<uint32_t> s_clear_generation{0};
+std::atomic<uint32_t> s_cache_generation{1};
 // Serialize cache publication, eviction and promotion. Offline recovery must
 // remain independent of a potentially long copy from the cache.
 std::mutex s_cache_file_mu;
@@ -381,12 +400,16 @@ extern "C" void *vocat_music_stream_cache_open(const char *url)
     stream->final = audio_path(s_stream_song, high);
     stream->song_id = s_stream_song;
     stream->title = s_stream_title;
+    stream->high_quality = high;
     // A high-quality upgrade can write <id>.high.mp3.part at the same time.
     stream->partial = stream->final + (s_stream_url == url ? ".stream.part" : ".alt.part");
+    const uint64_t est = static_cast<uint64_t>(s_stream_duration_ms) * (high ? 16ULL : 12ULL);
     if (std::string_view(url).find("/api/device/music/stream.mp3") != std::string_view::npos) {
-        const auto expected = static_cast<uint64_t>(s_stream_duration_ms) * (high ? 16 : 12) * 95 / 100;
+        const auto expected = est * 95 / 100;
         stream->min_complete = std::max<uint64_t>(stream->min_complete, expected);
     }
+    stream->expected_bytes = static_cast<size_t>(std::max<uint64_t>(stream->min_complete, est));
+    s_active_stream = stream;
     return new (std::nothrow) std::shared_ptr<StreamCache>(std::move(stream));
 }
 
@@ -418,6 +441,7 @@ extern "C" void vocat_music_stream_cache_write(void *capture, const uint8_t *dat
             s_cache_blocks.fetch_sub(1);
         })) {
         stream->submitted += size;
+        stream->progress_bytes.store(stream->submitted, std::memory_order_relaxed);
     } else {
         s_cache_blocks.fetch_sub(1);
         stream->accepting = false;
@@ -429,36 +453,77 @@ extern "C" void vocat_music_stream_cache_close(void *capture, bool complete)
     if (!capture) return;
     std::unique_ptr<std::shared_ptr<StreamCache>> handle(static_cast<std::shared_ptr<StreamCache> *>(capture));
     const auto stream = *handle;
+    {
+        std::lock_guard<std::mutex> lock(s_stream_config_mu);
+        if (s_active_stream.lock() == stream) {
+            s_active_stream.reset();
+        }
+    }
     const bool finished = complete && stream->accepting;
     const size_t total = stream->submitted;
     Display::get_instance().send_storage_task([stream, total, finished]() {
-        storage::SdAccess sd;
-        std::lock_guard lock(s_cache_file_mu);
-        if (!sd || !same_card(*stream)) {
-            release_stream_io(*stream, true);
-            return;
-        }
-        if (stream->write_ok && stream->fp && !flush_stream_wbuf(*stream)) {
-            stream->write_ok = false;
-        }
-        const bool can_commit = finished && stream->write_ok && total > 0 &&
-                                total == stream->written && total >= stream->min_complete;
-        release_stream_io(*stream, !can_commit);
         bool cached = false;
-        if (can_commit && stream->write_ok) {
-            cached = std::rename(stream->partial.c_str(), stream->final.c_str()) == 0;
-            if (!cached) {
-                std::remove(stream->partial.c_str());
+        {
+            storage::SdAccess sd;
+            std::lock_guard lock(s_cache_file_mu);
+            if (!sd || !same_card(*stream)) {
+                release_stream_io(*stream, true);
             } else {
-                if (!stream->title.empty()) {
-                    const auto name = std::to_string(stream->song_id) + ".title";
-                    save_cached_file(name.c_str(), stream->title);
+                if (stream->write_ok && stream->fp && !flush_stream_wbuf(*stream)) {
+                    stream->write_ok = false;
                 }
-                evict_cache_lru_locked();
+                const bool can_commit = finished && stream->write_ok && total > 0 &&
+                                        total == stream->written && total >= stream->min_complete;
+                release_stream_io(*stream, !can_commit);
+                if (can_commit && stream->write_ok) {
+                    cached = std::rename(stream->partial.c_str(), stream->final.c_str()) == 0;
+                    if (!cached) {
+                        std::remove(stream->partial.c_str());
+                    } else {
+                        if (!stream->title.empty()) {
+                            const auto name = std::to_string(stream->song_id) + ".title";
+                            save_cached_file(name.c_str(), stream->title);
+                        }
+                        evict_cache_lru_locked();
+                        s_cache_generation.fetch_add(1, std::memory_order_release);
+                    }
+                }
             }
         }
         if (total > 0) {
             ESP_LOGI("NeCache", "Playback cache %s: %zu B", cached ? "complete" : "discarded", total);
+        }
+
+        AutoDownloadState pending;
+        {
+            std::lock_guard<std::mutex> lock(s_auto_dl_mu);
+            if (s_auto_dl.active && s_auto_dl.song_id == stream->song_id &&
+                s_auto_dl.sd_generation == stream->sd_generation) {
+                pending = std::move(s_auto_dl);
+                s_auto_dl = AutoDownloadState{};
+            }
+        }
+        if (pending.active) {
+            storage::SdAccess sd;
+            if (!sd || pending.sd_generation != storage::sd_generation()) return;
+            bool promoted = false;
+            std::string promoted_url;
+            if (cached && promote_cache_to_download(pending.song_id, pending.title, pending.artist,
+                                                    stream->high_quality, promoted_url)) {
+                promoted = true;
+                if (!pending.metadata.empty()) {
+                    save_download_info("/" + promoted_url.substr(7), pending.metadata);
+                }
+                MusicSession::get_instance().scan_local_tracks();
+                s_cache_generation.fetch_add(1, std::memory_order_release);
+                watch_alarm::AlarmManager::get_instance().push_notification(
+                    "音乐下载完成", pending.title, "音乐");
+                ESP_LOGI("NeCache", "Stream auto-download saved: %s", promoted_url.c_str());
+            } else if (!promoted && pending.on_incomplete) {
+                ESP_LOGI("NeCache", "Stream auto-download incomplete (song=%lld), handing off to background downloader",
+                         static_cast<long long>(pending.song_id));
+                pending.on_incomplete();
+            }
         }
     });
 }
@@ -538,6 +603,66 @@ bool promote_cache_to_download(int64_t song_id, const std::string &title,
     }
     std::remove(part.c_str());
     return false;
+}
+
+bool request_stream_auto_download(int64_t song_id, const std::string &title, const std::string &artist,
+                                  bool high, std::string metadata, std::function<void()> on_incomplete)
+{
+    if (song_id <= 0 || !storage::sd_ready()) return false;
+    std::shared_ptr<StreamCache> stream;
+    {
+        std::lock_guard<std::mutex> lock(s_stream_config_mu);
+        stream = s_active_stream.lock();
+    }
+    if (!stream || !same_card(*stream) || stream->song_id != song_id || !stream->accepting || !stream->write_ok) {
+        return false;
+    }
+    if (high && !stream->high_quality) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(s_auto_dl_mu);
+    s_auto_dl.active = true;
+    s_auto_dl.sd_generation = stream->sd_generation;
+    s_auto_dl.song_id = song_id;
+    s_auto_dl.title = title;
+    s_auto_dl.artist = artist;
+    s_auto_dl.high = stream->high_quality;
+    s_auto_dl.metadata = std::move(metadata);
+    s_auto_dl.on_incomplete = std::move(on_incomplete);
+    return true;
+}
+
+bool cancel_stream_auto_download(int64_t song_id)
+{
+    std::lock_guard<std::mutex> lock(s_auto_dl_mu);
+    if (!s_auto_dl.active || (song_id > 0 && s_auto_dl.song_id != song_id)) {
+        return false;
+    }
+    s_auto_dl = AutoDownloadState{};
+    return true;
+}
+
+AutoDownloadStatus auto_download_status()
+{
+    AutoDownloadStatus out{};
+    {
+        std::lock_guard<std::mutex> lock(s_auto_dl_mu);
+        if (!s_auto_dl.active) return out;
+        out.active = true;
+        out.song_id = s_auto_dl.song_id;
+        out.title = s_auto_dl.title;
+    }
+    std::shared_ptr<StreamCache> stream;
+    {
+        std::lock_guard<std::mutex> lock(s_stream_config_mu);
+        stream = s_active_stream.lock();
+    }
+    if (stream && stream->song_id == out.song_id && stream->expected_bytes > 0) {
+        const size_t done = stream->progress_bytes.load(std::memory_order_relaxed);
+        out.percent = std::clamp<int>(static_cast<int>((static_cast<uint64_t>(done) * 100ULL) / stream->expected_bytes),
+                                      0, 99);
+    }
+    return out;
 }
 
 bool load_cached_lyric(int64_t song_id, std::string &out_json)
@@ -651,7 +776,7 @@ void refresh_download_lyrics(const std::string &file_url, int64_t song_id, uint3
 
 void save_cached_lyric(int64_t song_id, const std::string &json)
 {
-    if (song_id <= 0 || json.size() > 24576) return;
+    if (song_id <= 0 || json.size() > 32768) return;
     const std::string name = lyric_filename(song_id);
     save_cached_file(name.c_str(), json);
 }
@@ -700,6 +825,49 @@ void save_cached_file(const char *name, const std::string &json)
     }
 }
 
+void remove_cached_file(const char *name)
+{
+    if (!valid_safe_name(name) || !storage::sd_ready()) return;
+    storage::mount();
+    storage::SdAccess sd;
+    if (!sd) return;
+    const std::string dst = std::string(kCacheDir) + "/" + name;
+    std::remove(dst.c_str());
+    std::remove((dst + ".tmp").c_str());
+}
+
+std::vector<int64_t> list_cached_song_ids()
+{
+    std::vector<int64_t> ids;
+    if (!storage::sd_ready()) return ids;
+    storage::mount();
+    storage::SdAccess sd;
+    if (!sd) return ids;
+    DIR *dir = opendir(kCacheDir);
+    if (!dir) return ids;
+    while (const auto *ent = readdir(dir)) {
+        std::string_view fn(ent->d_name);
+        if (!fn.ends_with(".mp3")) continue;
+        std::string_view stem = fn.substr(0, fn.size() - 4);
+        if (stem.ends_with(".high")) stem.remove_suffix(5);
+        int64_t id = 0;
+        const auto parsed = std::from_chars(stem.data(), stem.data() + stem.size(), id);
+        if (parsed.ec != std::errc{} || parsed.ptr != stem.data() + stem.size() || id <= 0) continue;
+        const std::string full = std::string(kCacheDir) + "/" + std::string(fn);
+        if (!is_complete_audio(full)) continue;
+        ids.push_back(id);
+    }
+    closedir(dir);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+uint32_t cache_generation()
+{
+    return s_cache_generation.load(std::memory_order_acquire);
+}
+
 CacheStats stats()
 {
     CacheStats res{};
@@ -741,6 +909,7 @@ void clear_audio_cache()
         }
     }
     closedir(dir);
+    s_cache_generation.fetch_add(1, std::memory_order_release);
 }
 
 std::string signed_offline_audio_url(int64_t song_id, bool high)
@@ -790,7 +959,10 @@ bool commit_audio(const std::string &part, const std::string &destination, int64
         return false;
     }
     if (replacing) std::remove(backup.c_str());
-    if (is_cache) evict_cache_lru_locked();
+    if (is_cache) {
+        evict_cache_lru_locked();
+        s_cache_generation.fetch_add(1, std::memory_order_release);
+    }
     return true;
 }
 

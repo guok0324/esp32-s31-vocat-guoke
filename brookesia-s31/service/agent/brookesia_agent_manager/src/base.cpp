@@ -128,7 +128,8 @@ bool Base::set_speaking(bool speaking)
     if (audio_capture_operation_ && audio_capture_operation_->is_available()) {
         if (speaking) {
             audio_capture_operation_->pause_wake_end();
-        } else {
+        } else if (!is_general_event_ready(GeneralEvent::Slept) &&
+                   !is_general_action_running(GeneralAction::Sleep)) {
             audio_capture_operation_->resume_wake_end();
         }
     } else {
@@ -351,6 +352,13 @@ void Base::trigger_general_event(GeneralEvent event)
 
 bool Base::feed_audio_decoder_data(const uint8_t *data, size_t data_size)
 {
+    bool submitted;
+    return feed_audio_decoder_data(data, data_size, submitted);
+}
+
+bool Base::feed_audio_decoder_data(const uint8_t *data, size_t data_size, bool &submitted)
+{
+    submitted = false;
     // BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
     // BROOKESIA_LOGD("Params: data(%1%), data_size(%1%)", data, data_size);
@@ -435,6 +443,7 @@ bool Base::feed_audio_decoder_data(const uint8_t *data, size_t data_size)
         return false;
     }
 
+    submitted = true; // Written, not a skipped packet and not a physical DAC completion.
     return true;
 }
 
@@ -585,6 +594,9 @@ bool Base::do_sleep()
     wakeup_guard.release();
 
     set_manual_listening(false);
+    if (audio_capture_operation_ && audio_capture_operation_->is_available()) {
+        audio_capture_operation_->pause_wake_end();
+    }
 
     if (!set_listening(false)) {
         BROOKESIA_LOGW("Failed to set listening to false");

@@ -141,12 +141,40 @@ input:focus,select:focus{border-color:var(--accent)}
   width:100%;max-width:640px;background:#fff;border:1px solid var(--border);
   border-radius:18px;padding:18px;box-shadow:var(--shadow);
 }
+.modal-card{max-height:94vh;overflow:auto}
+#modalTitle{min-width:0;overflow-wrap:anywhere}
 .modal-body{margin-top:12px;text-align:center}
+.local-film canvas,.local-film video{display:block;width:100%;max-height:52vh;object-fit:contain;background:#101820;border-radius:12px}
+.local-film audio{display:none}
+.film-controls{display:flex;align-items:center;gap:10px;margin:12px 0;font-size:12px;font-variant-numeric:tabular-nums}
+.film-controls input{min-width:0;flex:1;width:1px;padding:0;accent-color:#176ca5}
+.film-controls span{white-space:nowrap}
+.film-actions{justify-content:center;flex-wrap:wrap}
+.film-actions a{text-decoration:none}
+.movie-choice{box-sizing:border-box;margin:auto;width:min(414px,calc(100vw - 28px));max-height:90vh;padding:21px;border:0;border-radius:21px;color:var(--text,#142e41);background:var(--surface,#fff);font:inherit;box-shadow:0 20px 58px #0b29402b;overflow:auto;text-align:left}
+.movie-choice::backdrop{background:#0b223b80}
+.movie-choice h2{font-size:20px;font-weight:700;line-height:1.4;margin:0;padding:0}
+.movie-choice p{margin:4px 0 14px;color:var(--sub,#526578);font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.movie-choice .mc-action{display:grid;grid-template-columns:26px minmax(0,1fr) 14px;gap:11px;align-items:center;text-align:left;width:100%;box-sizing:border-box;padding:15px 4px;margin:0;border:0;border-top:1px solid #deE6ee;background:transparent;color:inherit;font:inherit;cursor:pointer;border-radius:0}
+.movie-choice .mc-action svg{width:23px;height:23px;color:var(--accent,#146495)}
+.movie-choice .mc-action b,.movie-choice .mc-action small{display:block;line-height:1.5}
+.movie-choice .mc-action b{font-size:15px;font-weight:650}
+.movie-choice .mc-action small{font-size:13px;color:var(--sub,#526578);margin-top:3px}
+.movie-choice .mc-action::after{content:"";width:7px;height:7px;border-right:2px solid #8195ad;border-top:2px solid #8195ad;transform:rotate(45deg)}
+.movie-choice .mc-action:disabled{cursor:default;opacity:.67}
+.movie-choice .mc-action:disabled::after{display:none}
+.movie-choice .mc-action:enabled:hover b{color:var(--accent,#146495)}
+.movie-choice button:focus-visible{outline:2px solid var(--accent,#146495);outline-offset:2px}
+.movie-choice .mc-cancel{display:block;width:100%;margin:4px 0 0;padding:11px 4px;background:#edf3f8;color:#22415d;border:0;border-radius:12px;font:inherit;font-size:14px;cursor:pointer}
+.movie-choice [role=status]:empty{display:none}
+.movie-choice [role=status]{margin:0 0 9px;color:var(--accent,#146495)}
+
 .modal-body img,.modal-body video{max-width:100%;max-height:60vh;border-radius:12px;background:#000}
 .modal-body audio{width:100%;margin:12px 0}
 .weather-summary{background:#e4f1fa}
 .file-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(228px, .48fr);gap:18px}
 .file-layout h2{margin-bottom:8px}
+.file-pages{position:sticky;top:0;z-index:1;background:var(--card);padding:6px 0;justify-content:center}
 .path-label{font:13px ui-monospace,monospace;color:var(--sub);overflow-wrap:anywhere}
 .dropzone{width:100%;color:var(--accent);font:inherit;font-weight:700}
 .upload-results{list-style:none;margin-top:10px;max-height:260px;overflow:auto}
@@ -631,11 +659,16 @@ function switchTab(name){
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
 
 let statusRequestPending=false;
+let browserClockSynced=false;
 async function refreshStatus(){
   if(uploadingFiles||statusRequestPending) return;
   statusRequestPending=true;
   try{
     const s=await api('/api/status');
+    if(!s.clock_calibrated&&!browserClockSynced){
+      browserClockSynced=true;
+      api('/api/time',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({epoch_ms:Date.now()})}).catch(()=>{browserClockSynced=false;});
+    }
     q('dotNet').className='dot';
     q('bIp').textContent=s.ip||'--';
     if(q('bWeather')) q('bWeather').textContent=(s.weather&&s.weather.valid)?`${s.weather.city} ${s.weather.temp}°C ${s.weather.skycon_cn}`:'天气 --';
@@ -658,7 +691,8 @@ async function refreshStatus(){
       q('vSdSub').textContent=`总容量 ${s.sd.total_mb.toFixed(1)} MB (已用 ${pct}%)`;
       q('barSd').style.width=pct+'%';
     } else {
-      q('vSd').textContent='未挂载'; q('vSdSub').textContent='请插入 FAT32 microSD 卡';
+      q('vSd').textContent='未挂载'; q('vSdSub').textContent=s.sd?.message||'请插入 FAT32 microSD 卡';
+      q('barSd').style.width='0%';
     }
     const pf=(s.psram_free_kb||0)/1024, pt=(s.psram_total_kb||1)/1024;
     q('vMem').textContent=pf.toFixed(1)+' MB';
@@ -800,6 +834,11 @@ async function loadSdTracks(force){
   q('mSdCount').textContent='扫描中...';
   try{
     const r=await api('/api/music/tracks'+(force?'?refresh=1':''));
+    if(r.sd_message){
+      q('mSdCount').textContent='未挂载';
+      q('mSdList').textContent=r.sd_message;
+      return;
+    }
     const list=r.sd_tracks||[];
     q('mSdCount').textContent=`共 ${list.length} 首 SD 歌曲`;
     if(!list.length){
@@ -827,7 +866,7 @@ async function probeBmi270(){
 }
 
 let dirRequest=0;
-async function loadDir(dir,quiet=false){
+async function loadDir(dir,quiet=false,offset=0,generation){
   const requested=dir||'/sdcard';
   const request=++dirRequest;
   curDir=requested;
@@ -835,9 +874,17 @@ async function loadDir(dir,quiet=false){
   q('upDirText').textContent=curDir;
   if(!quiet) q('fileList').innerHTML='<div class="sub">加载中...</div>';
   try{
-    const r=await api('/api/files/list?dir='+encodeURIComponent(requested),{cache:'no-store'});
+    const page=offset?'&offset='+offset+'&generation='+generation:'';
+    const r=await api('/api/files/list?dir='+encodeURIComponent(requested)+page,{cache:'no-store'});
     if(request!==dirRequest) return;
+    if(offset&&!r.entries?.length) return loadDir(requested);
     let html='';
+    if((offset||r.has_more)&&Number.isSafeInteger(r.generation)&&r.page_size>0){
+      const go=(n,label)=>`<button class="btn sm ghost" data-file-page="${n}" data-generation="${r.generation}">${label}</button>`;
+      html+=`<div class="row file-pages">${offset?go(Math.max(0,offset-r.page_size),'上一页'):''}
+        <span class="sub">第 ${Math.floor(offset/r.page_size)+1} 页 · 每页单独排序</span>
+        ${r.has_more&&Number.isSafeInteger(r.next_offset)&&r.next_offset>offset?go(r.next_offset,'下一页'):''}</div>`;
+    }
     if(curDir!=='/sdcard'){
       const parent=curDir.replace(/\/[^\/]+$/,'')||'/sdcard';
       html+=`<div class="item"><div class="meta"><div class="name">上一级目录</div></div><button class="btn sm ghost" data-file-open="${esc(parent)}">返回</button></div>`;
@@ -860,20 +907,19 @@ async function loadDir(dir,quiet=false){
           const isImg=['jpg','jpeg','png','bmp','webp'].includes(ext);
           const isVid=['mp4','webm','mjpg','mjpeg'].includes(ext);
           const icon=isAud?'🎵':isImg?'🖼️':isVid?'🎬':'📄';
-          const isMp4=ext==='mp4';
           const rawUrl='/api/files/raw?path='+encodeURIComponent(full);
           html+=`<div class="item">
             <div class="meta"><div class="name">${icon} ${esc(it.name)}</div><div class="desc">${fmtSize(it.size||0)}</div></div>
             <div class="row">
               ${(isAud||isImg||isVid)?`<button class="btn sm" data-file-preview="${esc(full)}" data-name="${esc(it.name)}" data-kind="${isAud?'aud':isImg?'img':'vid'}">预览</button>`:''}
-              ${isMp4?`<button class="btn sm primary" data-file-mobile="${esc(full)}" data-name="${esc(it.name)}">手机版</button>`:''}
-              <a class="btn sm ghost" style="text-decoration:none" href="${rawUrl}&download=1">下载</a>
+              ${isVid?`<button class="btn sm ghost" data-video-download="${esc(full)}" data-name="${esc(it.name)}">下载</button>`:`<a class="btn sm ghost" style="text-decoration:none" href="${rawUrl}&download=1">下载</a>`}
               <button class="btn sm danger" data-file-delete="${esc(full)}">删除</button>
             </div></div>`;
         }
       }
     }
     q('fileList').innerHTML=html;
+    q('fileList').scrollTop=0;
   }catch(e){
     if(request!==dirRequest) return;
     if(quiet) toast('目录刷新失败：'+e.message);
@@ -883,152 +929,455 @@ async function loadDir(dir,quiet=false){
 q('fileList').addEventListener('click',e=>{
   const button=e.target.closest('button');
   if(!button) return;
-  const {fileOpen,fileDelete,filePreview,fileMobile,name,kind}=button.dataset;
+  const {fileOpen,fileDelete,filePreview,filePage,generation,name,kind}=button.dataset;
+  if(filePage!==undefined) return loadDir(curDir,false,Number(filePage),Number(generation));
   if(fileOpen) loadDir(fileOpen);
   if(fileDelete) delPath(fileDelete);
   if(filePreview) previewFile(filePreview,name,kind);
-  if(fileMobile) exportMobileMp4('/api/files/raw?path='+encodeURIComponent(fileMobile),name,button);
+  if(button.dataset.videoDownload)downloadLocalVideo(button.dataset.videoDownload,name);
 });
-function previewFile(path,name,kind){
-  const url='/api/files/raw?path='+encodeURIComponent(path);
-  q('modalTitle').textContent=name;
-  if(kind==='img') q('modalBody').innerHTML=`<img src="${url}">`;
-  else if(kind==='aud') q('modalBody').innerHTML=`<audio controls autoplay src="${url}"></audio>`;
-  else {
-    const isMp4=name.toLowerCase().endsWith('.mp4');
-    const isWebm=name.toLowerCase().endsWith('.webm');
-    q('modalBody').innerHTML=(isMp4||isWebm)
-      ? `<video controls autoplay src="${url}"></video>${isMp4?`<div class="sub mt">若浏览器只有声音无画面，可在当前浏览器直接转为手机通用 H.264 MP4（不占用手表性能）：</div><div class="row mt"><button class="btn primary" id="mExpBtn">导出手机兼容 MP4</button><a class="btn ghost" style="text-decoration:none" href="${url}&download=1">下载原文件</a></div>`:''}`
-      : `<div class="sub">手表录像为原生 MJPEG 流格式，可直接下载用 VLC / PotPlayer 播放。</div><div class="mt"><a class="btn primary" style="text-decoration:none" href="${url}&download=1">下载视频文件</a></div>`;
-    const expBtn=q('mExpBtn');
-    if(expBtn) expBtn.onclick=()=>exportMobileMp4(url,name,expBtn);
-  }
-  q('modal').classList.add('open');
+let lanPreview = null;
+function chooseMovieDownload({name,raw,format='MP4',detail,disabled=false,convert}){
+  if(document.querySelector('dialog.movie-choice[open]'))return;
+  document.querySelector('dialog.movie-choice:not([open])')?.remove();
+  const dialog=document.createElement('dialog');
+  dialog.className='movie-choice';
+  dialog.setAttribute('aria-labelledby','mc-title');
+  dialog.setAttribute('aria-describedby','mc-name');
+  dialog.innerHTML=`<h2 id="mc-title">下载视频</h2><p id="mc-name"></p>
+    <button type="button" class="mc-action mc-original">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3q0 2 2 2h12q2 0 2-2v-3"/></svg>
+      <span><b>下载原片</b><small>保留原始画质，无需等待转码。部分播放器可能只有声音。</small></span>
+    </button>
+    <button type="button" class="mc-action mc-convert">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="4"/><path d="m10 9 5 3-5 3z"/></svg>
+      <span><b></b><small></small></span>
+    </button>
+    <p role="status" aria-live="polite"></p>
+    <button type="button" class="mc-cancel">取消</button>`;
+  const original=dialog.querySelector('.mc-original'),encoded=dialog.querySelector('.mc-convert');
+  const status=dialog.querySelector('[role=status]');
+  const controller=new AbortController();
+  dialog.querySelector('#mc-name').textContent=name;
+  encoded.querySelector('b').textContent='下载兼容版（'+format+'）';
+  encoded.querySelector('small').textContent=detail;
+  encoded.disabled=disabled;
+  function close(){controller.abort();dialog.close();dialog.remove();}
+  original.onclick=()=>{close();raw();};
+  encoded.onclick=async()=>{
+    if(encoded.disabled)return;
+    original.disabled=encoded.disabled=true;
+    status.textContent='正在准备兼容版…';
+    try{
+      const finish=await convert(controller.signal);
+      if(dialog.open&&!controller.signal.aborted){
+        close();finish?.();
+      }
+    }catch(err){
+      if(dialog.open&&!controller.signal.aborted){
+        status.textContent=err.message||'转换失败，请重试或下载原片';
+        original.disabled=encoded.disabled=false;
+      }
+    }
+  };
+  dialog.querySelector('.mc-cancel').onclick=close;
+  dialog.addEventListener('click',e=>{if(e.target===dialog){
+    const box=dialog.getBoundingClientRect();
+    if(e.clientX<box.left||e.clientX>box.right||e.clientY<box.top||e.clientY>box.bottom)close();
+  }});
+  dialog.addEventListener('keydown',e=>e.stopPropagation());
+  dialog.addEventListener('cancel',e=>{e.preventDefault();close();});
+  dialog.addEventListener('close',()=>{controller.abort();dialog.remove();},{once:true});
+  document.body.append(dialog);
+  dialog.showModal();
 }
-async function exportMobileMp4(url,name,btn){
-  if(typeof VideoEncoder==='undefined'||typeof VideoFrame==='undefined'||typeof createImageBitmap==='undefined'){
-    toast('当前浏览器不支持前端转码，请用 Chrome/Edge 导出或使用云端导出手机版');
+function downloadLocalVideo(path,name,ctx=null){
+  const native=ctx?.native||/\.webm$/i.test(name);
+  const type=ctx?.type??recordingType(!/\.mjp(e)?g$/i.test(name));
+  const mp4=type.startsWith('video/mp4');
+  const raw=()=>{
+    const a=document.createElement('a');
+    a.download=name;
+    a.href=ctx?.original||'/api/files/raw?path='+encodeURIComponent(path)+'&download=1';
+    a.click();
+  };
+  const ready=ctx?.result;
+  chooseMovieDownload({
+    name,raw,format:mp4?'MP4':type?'WebM':'MP4',
+    detail:ready?'已转换完成，直接保存即可。':
+      native?'此视频使用原生播放，请直接下载原片。':
+      ctx?.error?'录像读取或解码失败，暂时只能下载原片。':
+      !type?'当前浏览器不能转码，可在云端相册下载兼容 MP4。':
+      (mp4?'转成 H.264，适合手机和电脑播放。':'此浏览器只能导出 WebM。')+'本机转换约需一遍播放时间，请保持页面在前台。',
+    disabled:!!native||!!ctx?.error||!type,
+    convert:()=>{
+      if(ready)return ()=>ready.click();
+      // Unlock the audio context inside the actual user gesture on mobile.
+      const Audio=window.AudioContext||window.webkitAudioContext;
+      const unlocked=Audio?new Audio():null;
+      unlocked?.resume().catch(()=>{});
+      return ()=>{
+        if(ctx&&ctx!==lanPreview){unlocked?.close().catch(()=>{});return;}
+        if(!ctx){previewFile(path,name,'vid',unlocked,true);return;}
+        ctx.requestExport(unlocked);
+      };
+    }
+  });
+}
+
+function closeModal(){
+  const old=lanPreview;
+  lanPreview=null;
+  if(old){
+    old.unlock?.close().catch(()=>{});
+    old.abort.abort();
+    if(old.cleanup) old.cleanup();
+    for(const u of old.urls) URL.revokeObjectURL(u);
+  }
+  const body=q('modalBody');
+  for(const el of body.querySelectorAll('audio,video')){
+    el.pause(); el.removeAttribute('src'); el.load();
+  }
+  body.replaceChildren();
+  q('modal').classList.remove('open');
+}
+function previewFile(path,name,kind,unlock=null,auto=false){
+  closeModal();
+  const url='/api/files/raw?path='+encodeURIComponent(path);
+  const ctx=lanPreview={unlock,auto,abort:new AbortController(),urls:[],link(blob){
+    const u=URL.createObjectURL(blob);this.urls.push(u);return u;
+  }};
+  const body=q('modalBody');
+  q('modalTitle').textContent=name;
+  q('modal').classList.add('open');
+  if(kind==='img') body.innerHTML='<img alt="照片预览">';
+  else if(kind==='aud') body.innerHTML='<audio controls autoplay></audio>';
+
+  else {
+    body.innerHTML='<div class="local-film"></div><p class="sub mt" role="status">正在从手表读取录像…</p><div class="row mt film-actions"><button class="btn primary film-download">下载</button></div>';
+    const note=body.querySelector('[role=status]');
+    const download=body.querySelector('.film-download');
+    download.onclick=()=>downloadLocalVideo(path,name,ctx);
+    ctx.requestExport=ac=>{
+      if(ctx.unlock!==ac)ctx.unlock?.close().catch(()=>{});
+      ctx.unlock=ac;ctx.auto=true;download.disabled=true;
+      if(ctx.startExport)ctx.startExport();
+      else note.textContent='读取完成后将自动转换，请保持页面在前台';
+    };
+    if(auto)ctx.requestExport(unlock);
+    if(/\.webm$/i.test(name)){
+      const video=document.createElement('video');
+      video.controls=video.playsInline=true;
+      video.src=url;body.querySelector('.local-film').append(video);note.textContent='';
+      return;
+    }
+    openRecording(ctx,url,name,body,note).catch(e=>{
+      if(ctx===lanPreview){ctx.error=true;note.textContent=e.message||'无法预览，原片仍可下载';}
+    }).finally(()=>{
+      if(ctx!==lanPreview||ctx.startExport)return;
+      ctx.unlock?.close().catch(()=>{});ctx.unlock=null;
+      download.disabled=false;
+    });
     return;
   }
-  const origText=btn?btn.textContent:'';
-  if(btn){btn.disabled=true;btn.textContent='读取中...';}
-  try{
-    const resp=await fetch(url);
-    if(!resp.ok) throw new Error('下载失败 '+resp.status);
-    const bytes=new Uint8Array(await resp.arrayBuffer());
-    const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
-    const r32=o=>dv.getUint32(o,false), r16=o=>dv.getUint16(o,false), tag=o=>String.fromCharCode(bytes[o],bytes[o+1],bytes[o+2],bytes[o+3]);
-    const boxes=(s,e)=>{const a=[];let p=s;while(p+8<=e){let sz=r32(p),t=tag(p+4),h=8;if(sz===1&&p+16<=e){sz=Number(dv.getBigUint64(p+8,false));h=16;}else if(sz===0)sz=e-p;if(sz<h||p+sz>e)break;a.push({t,s:p,d:p+h,e:p+sz});p+=sz;}return a;};
-    const f1=(l,t)=>l.find(b=>b.t===t);
-    const moov=f1(boxes(0,bytes.length),'moov');
-    if(!moov) throw new Error('不是有效 MP4 文件');
-    let vt=null, at=null;
-    for(const tr of boxes(moov.d,moov.e).filter(b=>b.t==='trak')){
-      const mdia=f1(boxes(tr.d,tr.e),'mdia'); if(!mdia) continue;
-      const mb=boxes(mdia.d,mdia.e), mdhd=f1(mb,'mdhd'), hdlr=f1(mb,'hdlr'), minf=f1(mb,'minf');
-      if(!mdhd||!hdlr||!minf) continue;
-      const mv=bytes[mdhd.d], ts=r32(mdhd.d+(mv===1?20:12));
-      const hType=tag(hdlr.d+8);
-      const stbl=f1(boxes(minf.d,minf.e),'stbl'); if(!stbl) continue;
-      const sb=boxes(stbl.d,stbl.e), stsd=f1(sb,'stsd'), stsz=f1(sb,'stsz'), stco=f1(sb,'stco'), co64=f1(sb,'co64'), stsc=f1(sb,'stsc'), stts=f1(sb,'stts');
-      if(!stsd||!stsz||(!stco&&!co64)||!stsc||!stts) continue;
-      const fixedSz=r32(stsz.d+4), cnt=r32(stsz.d+8), sizes=new Uint32Array(cnt);
-      for(let i=0;i<cnt;i++) sizes[i]=fixedSz||r32(stsz.d+12+i*4);
-      const cOffs=[];
-      if(stco){const n=r32(stco.d+4);for(let i=0;i<n;i++)cOffs.push(r32(stco.d+8+i*4));}
-      else{const n=r32(co64.d+4);for(let i=0;i<n;i++)cOffs.push(Number(dv.getBigUint64(co64.d+8+i*8,false)));}
-      const scN=r32(stsc.d+4), sc=[];
-      for(let i=0;i<scN;i++) sc.push({fc:r32(stsc.d+8+i*12),spc:r32(stsc.d+12+i*12)});
-      const offs=new Uint32Array(cnt); let si=0;
-      for(let ci=0;ci<cOffs.length&&si<cnt;ci++){
-        let spc=1; for(let k=sc.length-1;k>=0;k--){if(ci+1>=sc[k].fc){spc=sc[k].spc;break;}}
-        let cur=cOffs[ci]; for(let j=0;j<spc&&si<cnt;j++){offs[si]=cur;cur+=sizes[si];si++;}
-      }
-      const tsN=r32(stts.d+4), durs=new Uint32Array(cnt); let di=0;
-      for(let i=0;i<tsN&&di<cnt;i++){const c=r32(stts.d+8+i*8),d=r32(stts.d+12+i*8);for(let j=0;j<c&&di<cnt;j++)durs[di++]=d;}
-      const eOff=stsd.d+8, eSz=r32(eOff), eTag=tag(eOff+4), entryRaw=bytes.slice(eOff,eOff+eSz);
-      const samps=[];
-      for(let i=0;i<cnt;i++){if(offs[i]+sizes[i]<=bytes.length)samps.push({data:bytes.subarray(offs[i],offs[i]+sizes[i]),dur:durs[i]||1});}
-      if(hType==='vide'){vt={ts,codec:eTag,w:r16(eOff+32),h:r16(eOff+34),samps};}
-      else if(hType==='soun'){at={ts,codec:eTag,entryRaw,samps};}
-    }
-    if(!vt||!vt.samps.length) throw new Error('未找到视频轨');
-    if(vt.codec==='avc1'||vt.codec==='avc3'){
-      const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([bytes],{type:'video/mp4'}));a.download=name;a.click();
-      toast('已是标准 H.264 格式，已直接下载'); return;
-    }
-    const W=vt.w&~1, H=vt.h&~1, vChunks=[], vMetas=[]; let avcC=null;
-    const enc=new VideoEncoder({
-      output:(ch,meta)=>{const b=new Uint8Array(ch.byteLength);ch.copyTo(b);vChunks.push({data:b,key:ch.type==='key',ts:ch.timestamp,dur:ch.duration||0});if(meta?.decoderConfig?.description&&!avcC)avcC=new Uint8Array(meta.decoderConfig.description);vMetas.push(meta);},
-      error:e=>{throw e;}
-    });
-    const cfg={codec:'avc1.42E01E',width:W,height:H,bitrate:900000,framerate:15,avc:{format:'avc'}};
-    const sup=await VideoEncoder.isConfigSupported(cfg);
-    if(!sup.supported) throw new Error('浏览器不支持 H.264 编码');
-    enc.configure(cfg);
-    let tUs=0;
-    for(let i=0;i<vt.samps.length;i++){
-      if(btn&&i%4===0) btn.textContent=`转码 ${Math.round((i+1)*100/vt.samps.length)}%`;
-      const s=vt.samps[i], dUs=Math.max(1000,Math.round(s.dur*1e6/vt.ts));
-      const bmp=await createImageBitmap(new Blob([s.data],{type:'image/jpeg'}));
-      const vf=new VideoFrame(bmp,{timestamp:tUs,duration:dUs});
-      enc.encode(vf,{keyFrame:i===0||i%30===0});
-      vf.close(); bmp.close(); tUs+=dUs;
-      if(enc.encodeQueueSize>6) await new Promise(r=>setTimeout(r,8));
-    }
-    await enc.flush(); enc.close();
-    if(!vChunks.length||!avcC) throw new Error('H.264 编码未产出有效帧');
-    const cat=(...parts)=>{const n=parts.reduce((a,b)=>a+b.length,0),o=new Uint8Array(n);let p=0;for(const x of parts){o.set(x,p);p+=x.length;}return o;};
-    const u32=v=>new Uint8Array([(v>>>24)&255,(v>>>16)&255,(v>>>8)&255,v&255]);
-    const u16=v=>new Uint8Array([(v>>>8)&255,v&255]);
-    const str=s=>Uint8Array.from(s,c=>c.charCodeAt(0));
-    const box=(t,...p)=>{const b=cat(...p);return cat(u32(b.length+8),str(t),b);};
-    const fbox=(t,v,f,...p)=>box(t,new Uint8Array([v,(f>>>16)&255,(f>>>8)&255,f&255]),...p);
-    const vTs=90000, vDurs=vChunks.map((c,i)=>Math.max(1,Math.round(((i+1<vChunks.length?vChunks[i+1].ts-c.ts:c.dur)||66667)*vTs/1e6)));
-    const vTot=vDurs.reduce((a,b)=>a+b,0), mTs=1000, mDur=Math.max(1,Math.round(vTot*mTs/vTs));
-    const buildTrak=(id,isV,ts,durs,samps,offs,stsdEntry)=>{
-      const tot=durs.reduce((a,b)=>a+b,0), tkDur=Math.max(1,Math.round(tot*mTs/ts));
-      const tkhd=fbox('tkhd',0,3,u32(0),u32(0),u32(id),u32(0),u32(tkDur),new Uint8Array(8),u16(0),u16(0),u16(isV?0:0x0100),u16(0),u32(0x10000),u32(0),u32(0),u32(0),u32(0x10000),u32(0),u32(0),u32(0),u32(0x40000000),u32(isV?W<<16:0),u32(isV?H<<16:0));
-      const mdhd=fbox('mdhd',0,0,u32(0),u32(0),u32(ts),u32(tot),u16(0x55c4),u16(0));
-      const hdlr=fbox('hdlr',0,0,u32(0),str(isV?'vide':'soun'),new Uint8Array(12),new Uint8Array([0]));
-      const mhd=isV?fbox('vmhd',0,1,new Uint8Array(8)):fbox('smhd',0,0,new Uint8Array(4));
-      const dinf=box('dinf',fbox('dref',0,0,u32(1),fbox('url ',0,1)));
-      const stsd=fbox('stsd',0,0,u32(1),stsdEntry);
-      const sttsRuns=[]; for(const d of durs){if(sttsRuns.length&&sttsRuns[sttsRuns.length-1][1]===d)sttsRuns[sttsRuns.length-1][0]++;else sttsRuns.push([1,d]);}
-      const stts=fbox('stts',0,0,u32(sttsRuns.length),...sttsRuns.flatMap(([c,d])=>[u32(c),u32(d)]));
-      const keys=isV?samps.map((s,i)=>s.key?i+1:0).filter(Boolean):[];
-      const stss=isV&&keys.length?fbox('stss',0,0,u32(keys.length),...keys.map(u32)):new Uint8Array(0);
-      const stsc=fbox('stsc',0,0,u32(1),u32(1),u32(1),u32(1));
-      const stsz=fbox('stsz',0,0,u32(0),u32(samps.length),...samps.map(s=>u32(s.data.length)));
-      const stco=fbox('stco',0,0,u32(offs.length),...offs.map(u32));
-      return box('trak',tkhd,box('mdia',mdhd,hdlr,box('minf',mhd,dinf,box('stbl',stsd,stts,stss,stsc,stsz,stco))));
-    };
-    const avcEntry=box('avc1',new Uint8Array(6),u16(1),new Uint8Array(16),u16(W),u16(H),u32(0x480000),u32(0x480000),u32(0),u16(1),new Uint8Array(32),u16(24),u16(0xffff),box('avcC',avcC));
-    const ftyp=box('ftyp',str('isom'),u32(512),str('isom'),str('iso2'),str('avc1'),str('mp41'));
-    const hasA=!!(at&&at.samps.length&&at.entryRaw);
-    const buildMoov=(vBase,aBase)=>{
-      let p=vBase; const vOffs=vChunks.map(c=>{const o=p;p+=c.data.length;return o;});
-      let aTrak=new Uint8Array(0);
-      if(hasA){let ap=aBase;const aOffs=at.samps.map(s=>{const o=ap;ap+=s.data.length;return o;});aTrak=buildTrak(2,false,at.ts,at.samps.map(s=>s.dur),at.samps,aOffs,at.entryRaw);}
-      const mvhd=fbox('mvhd',0,0,u32(0),u32(0),u32(mTs),u32(mDur),u32(0x10000),u16(0x0100),new Uint8Array(10),u32(0x10000),u32(0),u32(0),u32(0),u32(0x10000),u32(0),u32(0),u32(0),u32(0x40000000),new Uint8Array(24),u32(hasA?3:2));
-      return box('moov',mvhd,buildTrak(1,true,vTs,vDurs,vChunks,vOffs,avcEntry),aTrak);
-    };
-    const vBytes=vChunks.reduce((a,c)=>a+c.data.length,0);
-    const m0=buildMoov(0,0), mdatStart=ftyp.length+m0.length+8;
-    const moovOut=buildMoov(mdatStart,mdatStart+vBytes);
-    const mdatPayload=cat(...vChunks.map(c=>c.data),...(hasA?at.samps.map(s=>s.data):[]));
-    const out=cat(ftyp,moovOut,box('mdat',mdatPayload));
-    const dlName=name.replace(/\.mp4$/i,'')+'_mobile.mp4';
-    const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([out],{type:'video/mp4'})); a.download=dlName; a.click();
-    setTimeout(()=>URL.revokeObjectURL(a.href),15000);
-    toast('手机兼容 MP4 已导出：'+dlName);
-  }catch(e){
-    toast('导出失败：'+(e.message||e));
-  }finally{
-    if(btn){btn.disabled=false;btn.textContent=origText;}
-  }
+  body.firstChild.src=url;
 }
-function closeModal(){ q('modalBody').innerHTML=''; q('modal').classList.remove('open'); }
+
+// Read only the MP4 index into JS memory. Keep JPEG frames and the original
+// AAC track as Blob slices so a full recording need not be copied into RAM.
+async function readMovie(blob){
+  const fail=()=>{throw new Error('录像索引不完整，无法定位画面。请保留原片');};
+  let pos=0, bytes, base, entryCount=0;
+  const tag=(a,i)=>String.fromCharCode(...a.subarray(i,i+4));
+  for(let k=0;k<4096 && pos+8<=blob.size;k++){
+    const header=new Uint8Array(await blob.slice(pos,pos+16).arrayBuffer());
+    const d=new DataView(header.buffer);
+    let size=d.getUint32(0)||blob.size-pos, head=8;
+    if(size===1){if(header.length<16||d.getUint32(8))fail();size=d.getUint32(12);head=16;}
+    if(size<head||pos+size>blob.size)fail();
+    if(tag(header,4)==='moov'){
+      if(size>16*1024*1024)fail();
+      base=pos+head;
+      bytes=new Uint8Array(await blob.slice(base,pos+size).arrayBuffer());
+      break;
+    }
+    pos+=size;
+  }
+  if(!bytes)fail();
+  const d=new DataView(bytes.buffer);
+  const u=i=>d.getUint32(i);
+  function boxes(start,end){
+    const result=[];
+    for(let p=start;p+8<=end;){
+      const n=u(p)||end-p;
+      if(++entryCount>8192||n<8||p+n>end)fail();
+      result.push({t:tag(bytes,p+4),s:p,d:p+8,e:p+n});p+=n;
+    }
+    return result;
+  }
+  const find=(list,type)=>list.find(it=>it.t===type);
+  const children=b=>b?boxes(b.d,b.e):[];
+  const tracks=boxes(0,bytes.length).filter(it=>it.t==='trak');
+  let picture=null,audio=false;
+  for(const track of tracks){
+    const md=children(find(children(track),'mdia')),hdlr=find(md,'hdlr');
+    if(!hdlr||hdlr.d+12>hdlr.e)continue;
+    const role=tag(bytes,hdlr.d+8);
+    if(role==='soun'){audio=true;continue;}
+    if(role!=='vide'||picture)continue;
+    const st=children(find(children(find(md,'minf')),'stbl'));
+    const desc=find(st,'stsd');
+    if(!desc||desc.d+16>desc.e)fail();
+    const codec=tag(bytes,desc.d+12);
+    if(['avc1','avc3','hvc1','hev1','vp09','av01'].includes(codec))return null;
+    const mdhd=find(md,'mdhd'),sz=find(st,'stsz'),off=find(st,'stco')||find(st,'co64');
+    const sc=find(st,'stsc'),ts=find(st,'stts');
+    if(!mdhd||!sz||!off||!sc||!ts||sz.d+12>sz.e)fail();
+    const scale=u(mdhd.d+(bytes[mdhd.d]===1?20:12)),fixed=u(sz.d+4),n=u(sz.d+8);
+    if(!scale||!n||n>300000||(!fixed&&sz.d+12+4*n>sz.e))fail();
+    function count(b,step){
+      const c=u(b.d+4);
+      if(!c||c>n||b.d+8+c*step>b.e)fail();
+      return c;
+    }
+    const step=off.t==='co64'?8:4, chunks=count(off,step),runs=count(sc,12),times=count(ts,8);
+    const starts=new Float64Array(n), lengths=new Uint32Array(n),stamps=new Float64Array(n+1);
+    let sample=0,run=0;
+    if(u(sc.d+8)!==1)fail();
+    for(let i=0;i<chunks;i++){
+      const at=off.d+8+i*step;
+      let addr=step===4?u(at):u(at)*4294967296+u(at+4);
+      if(run+1<runs&&u(sc.d+8+(run+1)*12)===i+1)++run;
+      const num=u(sc.d+12+run*12);
+      if(!num||num>n-sample)fail();
+      for(let j=0;j<num;j++){
+        const len=fixed||u(sz.d+12+sample*4);
+        if(!len||len>8*1024*1024||addr+len>blob.size)fail();
+        starts[sample]=addr;lengths[sample++]=len;addr+=len;
+      }
+    }
+    if(sample!==n)fail();
+    sample=0;
+    for(let i=0;i<times;i++){
+      const a=ts.d+8+i*8,num=u(a),delta=u(a+4)/scale;
+      if(!num||num>n-sample)fail();
+      for(let j=0;j<num;j++){stamps[sample+1]=stamps[sample]+delta;sample++;}
+    }
+    if(sample!==n||!stamps[n])fail();
+    picture={track,n,starts,lengths,stamps,duration:stamps[n]};
+  }
+  if(!picture)fail();
+  const {track,n,starts,lengths,stamps,duration}=picture;
+  const sig=new Uint8Array(await blob.slice(starts[0],starts[0]+2).arrayBuffer());
+  if(sig[0]!==255||sig[1]!==216)return null;
+  // 'free' leaves mdat offsets intact. Only this in-memory view hides MJPEG
+  // from the native audio decoder. Never change bytes on the watch.
+  const at=base+track.s+4;
+  return {duration, fps:n/duration,
+    audio:audio?new Blob([blob.slice(0,at),'free',blob.slice(at+4)],{type:'audio/mp4'}):null,
+    index(t){let lo=0,hi=n;while(lo+1<hi){const mid=(lo+hi)>>1;if(stamps[mid]<=t)lo=mid;else hi=mid;}return lo;},
+    frame(i){return blob.slice(starts[i],starts[i]+lengths[i],'image/jpeg');}
+  };
+}
+async function decodeStill(blob){
+  if(typeof createImageBitmap==='function')return createImageBitmap(blob);
+  const img=new Image(),u=URL.createObjectURL(blob);
+  try{img.src=u;await img.decode();return img;}finally{URL.revokeObjectURL(u);}
+}
+function recordingType(audio){
+  if(!window.MediaRecorder?.isTypeSupported||!HTMLCanvasElement.prototype.captureStream)return '';
+  if(audio&&!(window.AudioContext||window.webkitAudioContext))return '';
+  return [(audio?'video/mp4;codecs=avc1.42E01F,mp4a.40.2':'video/mp4;codecs=avc1.42E01F'),
+          (audio?'video/webm;codecs=vp8,opus':'video/webm;codecs=vp8')].find(s=>MediaRecorder.isTypeSupported(s))||'';
+}
+async function openRecording(ctx,url,name,body,note){
+  const alive=()=>ctx===lanPreview;
+  const film=body.querySelector('.local-film'),actions=body.querySelector('.film-actions');
+  const resp=await fetch(url,{signal:ctx.abort.signal});
+  if(!resp.ok)throw new Error('无法读取录像，请检查手表连接');
+  let blob;
+  if(resp.body?.getReader){
+    const reader=resp.body.getReader(), parts=[],packed=[];
+    let size=0,pending=0,updated=0;
+    try{
+      while(alive()){
+        const {done,value}=await reader.read();
+        if(done)break;
+        size+=value.byteLength;pending+=value.byteLength;parts.push(value);
+        if(pending>=1024*1024){packed.push(new Blob(parts));parts.length=0;pending=0;}
+        if(performance.now()-updated>280){
+          note.textContent='已读取 '+(size/1048576).toFixed(1)+' MiB · 读取完成后即可播放';
+          updated=performance.now();
+        }
+      }
+    }finally{reader.releaseLock();}
+    blob=new Blob([...packed,...parts],{type:resp.headers.get('Content-Type')||'video/mp4'});
+  }else blob=await resp.blob();
+  if(!alive())return;
+  ctx.original=ctx.link(blob);
+  const raw=/\.mjp(e)?g$/i.test(name);
+  let movie;
+  if(raw){
+    if(blob.size>48*1024*1024)throw new Error('旧版录像过大，请下载原片');
+    const arr=new Uint8Array(await blob.arrayBuffer()),frames=[];
+    for(let i=0,start=-1;i+1<arr.length;i++){
+      if(arr[i]!==255)continue;
+      if(arr[i+1]===216)start=i;
+      if(arr[i+1]===217&&start>=0){
+        if(frames.length>=100000)throw new Error('录像帧数过多，请下载原片');
+        frames.push([start,i+2]);start=-1;
+      }
+    }
+    if(!frames.length)throw new Error('未找到 JPEG 画面');
+    movie={fps:20,duration:frames.length/20,index:t=>Math.min(frames.length-1,Math.floor(t*20)),frame:i=>blob.slice(...frames[i],'image/jpeg')};
+  }else movie=await readMovie(blob);
+  if(!alive())return;
+  if(!movie){
+    ctx.native=true;
+    const video=document.createElement('video');
+    video.controls=video.playsInline=true;
+    video.onloadedmetadata=()=>note.textContent=video.videoWidth?(ctx.auto?'该视频可直接播放，请选择下载原片。':''):'浏览器无法显示画面，请下载原片';
+    video.onerror=()=>note.textContent='此设备无法播放该编码，请下载原片';
+    video.src=ctx.original;film.append(video);return;
+  }
+  film.innerHTML='<canvas></canvas><div class="film-controls"><button class="btn sm primary">播放</button><input type="range" aria-label="播放进度" min="0" step="0.01" value="0"><span></span></div>';
+  const canvas=film.querySelector('canvas'),g=canvas.getContext('2d',{alpha:false});
+  const bar=film.querySelector('input'),play=film.querySelector('button'),clock=film.querySelector('span');
+  const duration=movie.duration,fmt=t=>Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0');
+  let audio=null,ac=null,source=null,dest=null,rec=null,stream=null,save=null,saving=false;
+  let t=0,base=0,playing=false,raf=0,shown=-1,drawing=false,serial=0,failed=false;
+  bar.max=duration;play.disabled=true;
+  function stamp(){
+    bar.value=t;
+    clock.textContent=fmt(t)+' / '+fmt(duration);
+  }
+  function pause(){
+    playing=false;cancelAnimationFrame(raf);audio?.pause();
+    play.textContent='播放';
+  }
+  function finish(error){
+    pause();
+    if(error){failed=true; note.textContent=error;}
+    if(rec?.state==='recording')rec.stop();
+  }
+  ctx.cleanup=()=>{
+    ++serial;finish();stream?.getTracks().forEach(track=>track.stop());ac?.close().catch(()=>{});
+  };
+  let inFlight=null;
+  function draw(){
+    if(!inFlight)inFlight=drawStill().finally(()=>{inFlight=null;});
+    return inFlight;
+  }
+  async function drawStill(){
+    const id=movie.index(t);
+    if(drawing||shown===id||!alive())return;
+    drawing=true;
+    try{
+      const img=await decodeStill(movie.frame(id));
+      try{
+        if(!alive())return;
+        if(shown<0){
+          if(img.width*img.height>4096*2160)throw new Error('画面过大');
+          canvas.width=img.width;canvas.height=img.height;
+        }
+        g.drawImage(img,0,0);shown=id;
+      }finally{img.close?.();}
+    }catch(e){finish('画面解码失败，请下载原片');}
+    finally{drawing=false;}
+    if(!playing&&shown===id&&id!==movie.index(t))await drawStill();
+  }
+  function tick(){
+    if(!alive()||!playing)return;
+    t=Math.min(duration,audio?audio.currentTime:(performance.now()-base)/1000);
+    stamp();void draw();
+    if(t>=duration){finish();return;}
+    raf=requestAnimationFrame(tick);
+  }
+  async function start(){
+    const id=++serial;
+    if(t>=duration-.01||audio?.ended){t=0;if(audio)audio.currentTime=0;}
+    playing=true;play.textContent='暂停';
+    try{
+      if(audio)await audio.play();
+      if(!alive()||!playing||serial!==id)return;
+      base=performance.now()-t*1000;tick();
+    }catch{if(alive()&&id===serial)finish('播放失败，请重新点击播放或下载原片');}
+  }
+  play.onclick=()=>{if(playing){++serial;pause();}else void start();};
+  bar.oninput=()=>{t=Number(bar.value);if(audio)audio.currentTime=t;base=performance.now()-t*1000;stamp();void draw();};
+  await draw();if(!alive()||shown<0){ctx.error=true;return;}
+  stamp();
+  const type=ctx.type=recordingType(movie.audio);
+  const ext=type.startsWith('video/mp4')?'mp4':'webm';
+  note.textContent=type?'':'当前浏览器无法转码，仍可下载原片。';
+  if(movie.audio){
+    audio=document.createElement('audio');audio.preload='auto';
+    audio.onended=()=>{t=duration;stamp();void draw();finish();};
+    audio.onerror=()=>{if(alive()){finish('音轨无法解码，当前仅预览画面');audio=null;ctx.error=true;}};
+    audio.src=ctx.link(movie.audio);film.append(audio);
+  }
+  play.disabled=false;
+  if(!type)return;
+  if(!movie.audio){ctx.unlock?.close().catch(()=>{});ctx.unlock=null;}
+  save=actions.querySelector('.film-download');
+  const label='下载';
+  function resetExport(){
+    stream?.getTracks().forEach(track=>track.stop());stream=null;
+    if(source&&audio){source.disconnect();source.connect(ac.destination);}
+    dest?.stream.getTracks().forEach(track=>track.stop());dest=null;
+    rec=null;saving=false;bar.disabled=play.disabled=false;save.textContent=label;save.onclick=choose;
+  }
+  const choose=save.onclick;
+  ctx.startExport=async()=>{
+    if(saving||!alive())return;
+    save.disabled=false;
+    save.onclick=()=>finish('已取消导出');
+    ++serial;pause();saving=true;failed=false;
+    play.disabled=bar.disabled=true;save.textContent='取消导出';
+    try{
+      if(audio){
+        if(!ac){
+          ac=ctx.unlock||new (window.AudioContext||window.webkitAudioContext)();ctx.unlock=null;
+          source=ac.createMediaElementSource(audio);
+        }
+        ctx.unlock?.close().catch(()=>{});ctx.unlock=null;
+        await ac.resume();
+        if(!alive())return;
+        if(failed){resetExport();return;}
+        source.disconnect();dest=ac.createMediaStreamDestination();source.connect(dest);
+        audio.currentTime=0;
+      }
+      t=0;stamp();await draw();
+      if(!alive())return;
+      if(failed){resetExport();return;}
+      stream=canvas.captureStream(Math.max(1,Math.min(30,Math.round(movie.fps))));
+      if(audio)stream.addTrack(dest.stream.getAudioTracks()[0]);
+      const chunks=[];
+      rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:2200000});
+      rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};
+      rec.onerror=()=>finish('此浏览器未能编码，原片可用');
+      rec.onstop=()=>{
+        if(!alive())return;
+        resetExport();if(failed)return;
+        if(!chunks.length){note.textContent='未生成可用文件，请下载原片';return;}
+        const result=new Blob(chunks,{type:type.split(';')[0]});
+        const link=document.createElement('a');link.className='btn primary';
+        link.download=name.replace(/\.[^.]+$/,'')+'_compatible.'+ext;
+        link.textContent='保存 '+ext.toUpperCase();link.href=ctx.link(result);
+        ctx.result=link;actions.prepend(link);note.textContent='转换完成，点击保存。原片保持不变。';
+        link.focus();
+      };
+      if(document.hidden){finish('请切到前台再导出');resetExport();return;}
+      rec.start(1000);
+      note.textContent='正在本机导出，请保持页面在前台';
+      await start();
+    }catch(e){if(alive()){finish('此环境未能导出，请保留原片或在云端相册下载兼容 MP4');resetExport();}}
+  };
+  if(ctx.auto)void ctx.startExport();
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden&&saving)finish('页面进入后台，已取消导出，请重新开始');
+  },{signal:ctx.abort.signal});
+}
 async function mkFolder(){
   const dir=curDir;
   const name=prompt('输入新文件夹名称（仅限当前目录）：');

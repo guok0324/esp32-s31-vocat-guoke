@@ -1,8 +1,10 @@
+#include "modules/audio/media_focus.hpp"
 /*
  * Unified device-side music session shared by ScreenMusic UI, XiaoZhi MCP tools,
  * and background playback/download orchestration.
  */
 #include "music_session.hpp"
+#include "music_sleep_timer.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -19,13 +21,16 @@
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "brookesia/service_helper.hpp"
 #include "modules/ai_agents.hpp"
+#include "modules/alarm/alarm_manager.hpp"
 #include "modules/cloud/cloud_client.hpp"
+#include "modules/cloud/intercom.hpp"
 #include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
 #include "modules/general_services.hpp"
@@ -63,6 +68,16 @@ using AudioPlaybackHelper = service::helper::AudioPlayback;
 using BtSpeakerHelper = service::helper::BtSpeaker;
 
 constexpr const char *TAG = "MusicSession";
+
+// A single sample at track transitions, never in the decoder loop.
+static void log_track_memory(const char *phase)
+{
+    multi_heap_info_t ram{};
+    heap_caps_get_info(&ram, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    ESP_LOGI(TAG, "%s sram_free=%u largest=%u boot_min=%u", phase,
+             static_cast<unsigned>(ram.total_free_bytes), static_cast<unsigned>(ram.largest_free_block),
+             static_cast<unsigned>(ram.minimum_free_bytes));
+}
 constexpr size_t kMaxCatalogEntries = 96;
 constexpr size_t kMaxOnlineResponseBytes = 8192;
 
@@ -70,7 +85,16 @@ std::mutex s_mu;
 std::atomic<uint32_t> s_request_seq{0};
 uint32_t s_session_epoch = 1;
 uint32_t s_stopping_epoch = 0;
+uint32_t s_manual_stop_generation = 0;
 uint32_t s_unavailable_epoch = 0;
+detail::MusicSleepTimer s_sleep;
+bool s_sleep_worker_running = false;
+unsigned s_sleep_retries = 0;
+
+bool sleep_stop_pending_locked()
+{
+    return s_sleep.pending(s_session_epoch) || s_sleep.due(esp_timer_get_time());
+}
 
 std::vector<TrackItem> s_local_tracks;
 std::vector<TrackItem> s_catalog;
@@ -87,6 +111,7 @@ std::string s_last_error;
 int64_t s_netease_song_id = 0;
 bool s_netease_liked = false;
 std::string s_netease_lyric_line;
+uint32_t s_netease_lyric_duration_ms = 0;
 std::function<bool(const std::string &)> s_netease_ctrl;
 
 bool s_bt_connected = false;
@@ -136,7 +161,8 @@ bool maybe_trigger_proxy_fallback(const std::string &url, const std::string &sta
     std::string title;
     {
         std::lock_guard<std::mutex> lock(s_mu);
-        if (!s_proxy_fb_active || s_unavailable_epoch == s_session_epoch ||
+        if (!watch_audio::can_start_music() || !s_proxy_fb_active || s_unavailable_epoch == s_session_epoch ||
+            s_stopping_epoch == s_session_epoch || sleep_stop_pending_locked() ||
             pending_network_start_locked(state, rejected)) return false;
         const bool netease = s_active_watch_track.source == MusicSource::Netease;
         const bool same_stream = url == s_proxy_fb_proxy_url || (url.empty() && s_active_play_url == s_proxy_fb_proxy_url);
@@ -542,6 +568,14 @@ void persist_last_local_track(const std::string &url)
 
 }  // namespace
 
+// Called from the audio service immediately before automatic resume, including
+// the interval between a timer deadline and its periodic stop worker.
+extern "C" bool vocat_music_stop_due()
+{
+    std::lock_guard lock(s_mu);
+    return sleep_stop_pending_locked();
+}
+
 // The song-id endpoint tries standard quality before returning a source
 // refusal. A validation error or a transport failure must still allow fallback.
 extern "C" void vocat_music_source_refused(const char *url, const char *body)
@@ -591,6 +625,95 @@ MusicSession &MusicSession::get_instance()
     return inst;
 }
 
+void MusicSession::set_sleep_timer(unsigned minutes)
+{
+    // Reuse a single backend timer even when the user changes the duration
+    // repeatedly. Neither the player page nor an LVGL timer has to stay alive.
+    std::lock_guard lock(s_mu);
+    s_sleep.set(minutes, esp_timer_get_time());
+    if (!minutes || s_sleep_worker_running) return;
+    auto scheduler = GeneralServices::get_instance().task_scheduler();
+    s_sleep_worker_running = scheduler && scheduler->post_periodic(tick_sleep_timer, 1000);
+    if (!s_sleep_worker_running) {
+        s_sleep.set(0, 0);
+        ESP_LOGW(TAG, "Unable to schedule music sleep timer");
+    }
+}
+
+unsigned MusicSession::sleep_remaining_seconds() const
+{
+    std::lock_guard lock(s_mu);
+    return s_sleep.remaining(esp_timer_get_time());
+}
+
+uint32_t MusicSession::playback_stop_generation() const
+{
+    std::lock_guard lock(s_mu);
+    return s_sleep.generation() + s_manual_stop_generation;
+}
+
+bool MusicSession::tick_sleep_timer()
+{
+    uint32_t epoch;
+    std::string url;
+    {
+        std::lock_guard lock(s_mu);
+        const auto now = esp_timer_get_time();
+        if (s_sleep.due(now)) {
+            // Even between songs, invalidate any in-flight online resolver.
+            s_sleep.expire(now, s_session_epoch);
+            s_sleep_retries = 0;
+        }
+        if (s_sleep.armed()) return true;
+        epoch = s_session_epoch;
+        if (!s_sleep.pending(epoch) || s_active_watch_track.track_id.empty() ||
+                s_active_play_url.empty() || s_stopping_epoch == epoch) {
+            s_sleep.set(0, 0);
+            s_sleep_worker_running = false;
+            return false;
+        }
+        // A just-selected track submits Play asynchronously. Give its status
+        // one poll to replace the previous URL before testing ownership.
+        if (s_watch_selection_us && now - s_watch_selection_us < 1000000) return true;
+        url = s_active_play_url;
+    }
+    // Calls and alarms have their own speaker lifecycle. Wait for them to
+    // release it, but suppress an automatic music resume in the meantime.
+    if (watch_audio::high_priority() ||
+            watch_alarm::AlarmManager::get_instance().is_ringing()) return true;
+
+    bool done = !AudioPlaybackHelper::is_running();
+    if (!done) {
+        auto status = AudioPlaybackHelper::call_function_sync<boost::json::object>(
+            AudioPlaybackHelper::FunctionId::GetPlaybackStatus);
+        if (status && status->contains("url") && status->at("url").is_string() &&
+                status->contains("state") && status->at("state").is_string()) {
+            // A file preview, alarm or memo can take over the shared player
+            // without changing the music catalog. Never stop that new owner.
+            done = std::string_view(status->at("url").as_string()) != url ||
+                   status->at("state").as_string() == "Idle" ||
+                   stop_watch_session(epoch, &url);
+        }
+    }
+    std::function<bool(const std::string &)> sync;
+    {
+        std::lock_guard lock(s_mu);
+        if (s_sleep.armed()) return true;
+        if (s_sleep.pending(epoch) && epoch == s_session_epoch && url == s_active_play_url) {
+            if (!done && ++s_sleep_retries < 3) return true;
+            if (!done) ESP_LOGW(TAG, "Timed music stop failed");
+            // Natural EOF may already have occurred while the service status
+            // was in flight. Keep suppressing that epoch's delayed Idle event.
+            else s_stopping_epoch = epoch;
+            if (s_active_watch_track.source == MusicSource::Netease) sync = s_netease_ctrl;
+        }
+        s_sleep.set(0, 0);
+        s_sleep_worker_running = false;
+    }
+    if (sync) sync("sync");
+    return false;
+}
+
 bool MusicSession::has_online_api_key() const
 {
     return watch_config::has_music_api_key();
@@ -599,6 +722,9 @@ bool MusicSession::has_online_api_key() const
 void MusicSession::remember_track_locked(const TrackItem &item)
 {
     if (item.track_id.empty()) return;
+    // The signed stream address is short-lived. Keep only the active one,
+    // not a second copy of every resolved URL in the 96-entry catalog.
+    if (item.source == MusicSource::Netease && is_http_url(item.url)) return;
     for (auto &existing : s_catalog) {
         if (existing.track_id == item.track_id) {
             existing = item;
@@ -724,6 +850,8 @@ std::optional<TrackItem> MusicSession::find_track_by_id(const std::string &track
 {
     if (track_id.empty()) return std::nullopt;
     std::lock_guard<std::mutex> lock(s_mu);
+    if (s_active_watch_track.source == MusicSource::Netease && s_active_watch_track.track_id == track_id)
+        return s_active_watch_track;
     for (const auto &t : s_catalog) {
         if (t.track_id == track_id) return t;
     }
@@ -843,7 +971,7 @@ SearchResponse MusicSession::search_sync(const std::string &raw_query, const std
         }
         if (source == "local") {
             resp.ok = !resp.candidates.empty();
-            if (!resp.ok) resp.error = "SD卡中未找到匹配歌曲";
+            if (!resp.ok) resp.error = storage::sd_ready() ? "SD卡中未找到匹配歌曲" : storage::sd_unavailable_message();
             return resp;
         }
         if (!resp.candidates.empty() && source != "online") {
@@ -982,6 +1110,12 @@ SearchResponse MusicSession::search_sync(const std::string &raw_query, const std
 
 PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool open_ui, std::vector<std::string> local_queue)
 {
+    return play_track_impl(track_id, open_ui, std::move(local_queue), 0);
+}
+
+PlayCommandResult MusicSession::play_track_impl(const std::string &track_id, bool open_ui,
+                                               std::vector<std::string> local_queue, uint32_t keep_queue_epoch)
+{
     PlayCommandResult out{};
     if (!AudioPlaybackHelper::is_running()) {
         out.status = "error";
@@ -990,6 +1124,7 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
         return out;
     }
 
+    log_track_memory("select");
     auto found = find_track_by_id(track_id);
     if (!found.has_value()) {
         /* Refresh local catalog once in case SD was mounted/updated recently. */
@@ -998,18 +1133,25 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
     }
     if (!found.has_value()) {
         out.status = "error";
-        out.error = "未找到对应的曲目编号";
+        out.error = track_id.starts_with("sd:") && !storage::sd_ready()
+                  ? storage::sd_unavailable_message() : "未找到对应的曲目编号";
         out.snapshot = snapshot(false);
         return out;
     }
 
-    TrackItem item = *found;
+    TrackItem &item = *found;
     if (item.source == MusicSource::Online) {
         item.local_url = MusicDownloader::get_instance().find_downloaded_url(item.title, item.url, item.artist);
         item.downloaded = !item.local_url.empty();
     }
 
     std::string play_url = !item.local_url.empty() ? item.local_url : item.url;
+    if (item.source != MusicSource::Online && play_url.starts_with("file://sdcard/") && !storage::sd_ready()) {
+        out.status = "error";
+        out.error = storage::sd_unavailable_message();
+        out.snapshot = snapshot(false);
+        return out;
+    }
     if (play_url.empty()) {
         out.status = "error";
         out.error = "曲目播放地址无效";
@@ -1017,6 +1159,14 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
         return out;
     }
 
+    if (keep_queue_epoch) {
+        std::lock_guard lock(s_mu);
+        if (keep_queue_epoch != s_session_epoch || sleep_stop_pending_locked()) {
+            out.status = "error";
+            out.error = "播放状态已变化";
+            return out;
+        }
+    }
     clear_proxy_fallback();
     bool proxied = false;
     if (item.source == MusicSource::Online && item.local_url.empty()) {
@@ -1026,6 +1176,11 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
         }
     }
 
+    if (!watch_audio::can_start_music()) {
+        out.status = "error";
+        out.error = "音频正在使用";
+        return out;
+    }
     /* Single active speaker owner: pause BT speaker before taking over the shared DAC. */
     if (BtSpeakerHelper::is_available()) {
         bool need_pause_bt = false;
@@ -1081,7 +1236,7 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
     {
         std::lock_guard<std::mutex> lock(s_mu);
         s_active_watch_track = item;
-        s_local_play_queue = std::move(local_queue);
+        if (!keep_queue_epoch || keep_queue_epoch != s_session_epoch) s_local_play_queue = std::move(local_queue);
         if (item.source == MusicSource::Online) {
             s_last_online_track = item;
         }
@@ -1107,10 +1262,11 @@ PlayCommandResult MusicSession::play_track_id(const std::string &track_id, bool 
 
     out.ok = true;
     out.status = "playing";
-    out.track = item;
-    out.snapshot = snapshot(false);
     ESP_LOGI(TAG, "Playing track [%s] \"%s\" (%s)", item.track_id.c_str(), item.title.c_str(),
              uses_network ? "http-buffered" : "local");
+    log_track_memory("queued");
+    out.track = std::move(item);
+    out.snapshot = snapshot(false);
     return out;
 }
 
@@ -1153,51 +1309,78 @@ PlayCommandResult MusicSession::resume_native()
 
 PlayCommandResult MusicSession::step_local_track(int delta, bool from_saved)
 {
-    std::vector<std::string> queue;
-    int position = -1;
+    // Select by id under the lock. Copying all TrackItem strings here used to
+    // keep a second library alive throughout the next decoder startup.
+    std::string id;
+    std::string current_url;
+    uint32_t keep_queue_epoch = 0;
+    bool scan = false;
     {
         std::lock_guard<std::mutex> lock(s_mu);
         const auto current = std::find(s_local_play_queue.begin(), s_local_play_queue.end(), s_active_watch_track.track_id);
         if (!from_saved && current != s_local_play_queue.end()) {
-            position = static_cast<int>(current - s_local_play_queue.begin());
-            queue = s_local_play_queue;
+            const int position = static_cast<int>(current - s_local_play_queue.begin());
+            const int count = static_cast<int>(s_local_play_queue.size());
+            id = s_local_play_queue[(position + delta + count) % count];
+            keep_queue_epoch = s_session_epoch;
+        } else {
+            if (!from_saved) current_url = s_active_play_url;
+            scan = s_local_tracks.empty();
         }
     }
-    if (position >= 0) {
-        const auto count = static_cast<int>(queue.size());
-        const auto id = queue[(position + delta + count) % count];
-        return play_track_id(id, false, std::move(queue));
+    if (!keep_queue_epoch) {
+        if (scan) (void)scan_local_tracks();
+        if (current_url.empty()) current_url = watch_config::get().last_music_url;
+        std::lock_guard lock(s_mu);
+        const int count = static_cast<int>(s_local_tracks.size());
+        if (count) {
+            const auto current = std::find_if(s_local_tracks.begin(), s_local_tracks.end(),
+                [&](const auto &track) { return track.url == current_url; });
+            const int index = current == s_local_tracks.end() ? 0 : static_cast<int>(current - s_local_tracks.begin());
+            id = s_local_tracks[(index + delta + count) % count].track_id;
+        }
     }
-    PlayCommandResult out{};
-    auto locals = cached_local_tracks();
-    if (locals.empty()) {
-        locals = scan_local_tracks();
+    if (id.empty()) {
+        PlayCommandResult error{};
+        error.status = "error";
+        error.error = storage::sd_ready() ? "本地歌单为空" : storage::sd_unavailable_message();
+        error.snapshot = snapshot(false);
+        return error;
     }
-    if (locals.empty()) {
-        out.status = "error";
-        out.error = "本地歌单为空";
-        out.snapshot = snapshot(false);
-        return out;
-    }
+    return play_track_impl(id, false, {}, keep_queue_epoch);
+}
 
-    std::string current_url;
-    if (!from_saved) {
-        std::lock_guard<std::mutex> lock(s_mu);
-        current_url = s_active_play_url;
+bool MusicSession::stop_watch_session(uint32_t epoch, const std::string *timer_url)
+{
+    if (timer_url && (watch_audio::high_priority() ||
+                  watch_alarm::AlarmManager::get_instance().is_ringing())) return false;
+    // Idle may be published inside Stop. Mark intent first so an observer
+    // cannot interpret it as the natural end of a song.
+    {
+        std::lock_guard lock(s_mu);
+        if (epoch != s_session_epoch || (timer_url && (!s_sleep.pending(epoch) ||
+                *timer_url != s_active_play_url || s_active_watch_track.track_id.empty()))) return false;
+        s_stopping_epoch = epoch;
+        if (!timer_url) ++s_manual_stop_generation;
+        s_proxy_fb_active = false;
+        s_proxy_fb_proxy_url.clear();
+        s_proxy_fb_direct_url.clear();
     }
-    if (current_url.empty()) {
-        current_url = watch_config::get().last_music_url;
-    }
-    int idx = 0;
-    for (int i = 0; i < static_cast<int>(locals.size()); ++i) {
-        if (locals[i].url == current_url) {
-            idx = i;
-            break;
+    if (timer_url) ai_agents_invalidate_music_resume();
+    auto stopped = AudioPlaybackHelper::call_function_sync(AudioPlaybackHelper::FunctionId::Stop);
+    {
+        std::lock_guard lock(s_mu);
+        if (!stopped || epoch != s_session_epoch) {
+            if (s_stopping_epoch == epoch) s_stopping_epoch = 0;
+            return false;
         }
+        s_watch_state = "Idle";
+        s_watch_elapsed_ms = 0;
+        s_watch_selection_us = 0;
     }
-    const int n = static_cast<int>(locals.size());
-    idx = (idx + delta + n) % n;
-    return play_track_id(locals[idx].track_id, false);
+    MusicDownloader::get_instance().set_stream_boost(false);
+    ai_agents_set_local_music_status(false, false, "", "");
+    return true;
 }
 
 PlayCommandResult MusicSession::control(const std::string &raw_action, uint32_t expected_epoch)
@@ -1212,7 +1395,21 @@ PlayCommandResult MusicSession::control(const std::string &raw_action, uint32_t 
         return out;
     }
 
-    auto snap = snapshot(true);
+    out.snapshot = snapshot(true);
+    const auto &snap = out.snapshot;
+    const bool was_netease = snap.source == MusicSource::Netease;
+    if (action != "stop" && action != "pause" && action != "like" && !watch_audio::can_start_music()) {
+        out.status = "error";
+        out.error = "音频正在使用";
+        return out;
+    }
+    if ((action == "resume" || action == "play" || action == "toggle") && snap.source != MusicSource::Bluetooth) {
+        std::lock_guard lock(s_mu);
+        if (sleep_stop_pending_locked()) {
+            out.status = "stopped";
+            return out;
+        }
+    }
     // A queued player tap belongs to the session shown at touch time. Never
     // turn a stale resume into a new selection after a stop or a source switch.
     if (expected_epoch && (snap.session_epoch != expected_epoch || snap.explicitly_stopped ||
@@ -1220,10 +1417,9 @@ PlayCommandResult MusicSession::control(const std::string &raw_action, uint32_t 
             (action == "pause" && !snap.can_pause))) {
         out.status = "error";
         out.error = "播放状态已变化";
-        out.snapshot = std::move(snap);
         return out;
     }
-    ai_agents_invalidate_music_resume();
+    if (action != "like") ai_agents_invalidate_music_resume();
     if (snap.source == MusicSource::Netease &&
             (action == "next" || action == "previous" || action == "prev" || action == "like")) {
         std::function<bool(const std::string &)> ctrl;
@@ -1239,7 +1435,6 @@ PlayCommandResult MusicSession::control(const std::string &raw_action, uint32_t 
         }
         out.status = "error";
         out.error = "网易云操作暂时不可用";
-        out.snapshot = snap;
         return out;
     }
     if (action == "toggle") {
@@ -1262,7 +1457,6 @@ PlayCommandResult MusicSession::control(const std::string &raw_action, uint32_t 
     if (!AudioPlaybackHelper::is_running()) {
         out.status = "error";
         out.error = "音频播放服务未启动";
-        out.snapshot = snap;
         return out;
     }
 
@@ -1284,6 +1478,11 @@ PlayCommandResult MusicSession::control(const std::string &raw_action, uint32_t 
         }
     } else if (action == "resume" || action == "play") {
         if (snap.state == PlayStatus::Paused) {
+            if (snap.play_url.starts_with("file://sdcard/") && !storage::sd_ready()) {
+                out.status = "error";
+                out.error = storage::sd_unavailable_message();
+                return out;
+            }
             auto r = AudioPlaybackHelper::call_function_sync(AudioPlaybackHelper::FunctionId::Resume);
             if (!r) {
                 out.status = "error";
@@ -1297,39 +1496,32 @@ PlayCommandResult MusicSession::control(const std::string &raw_action, uint32_t 
         } else if (snap.state == PlayStatus::Playing || snap.state == PlayStatus::Buffering) {
             out.ok = true;
             out.status = "playing";
+        } else if (snap.source == MusicSource::Netease ||
+                   (snap.source == MusicSource::None &&
+                    watch_config::get().default_music_app == watch_config::MusicApp::Netease)) {
+            std::function<bool(const std::string &)> ctrl;
+            {
+                std::lock_guard<std::mutex> lock(s_mu);
+                ctrl = s_netease_ctrl;
+            }
+            if (ctrl && ctrl("play")) {
+                out.ok = true;
+                out.status = "playing";
+                out.snapshot = snapshot(false);
+                return out;
+            }
+            return step_local_track(0);
         } else if (!snap.track_id.empty()) {
             return play_track_id(snap.track_id, false);
         } else {
             return step_local_track(0);
         }
     } else if (action == "stop") {
-        // Mark intent before calling the service: it can publish Idle before
-        // the synchronous Stop call returns. Do not advance the playlist.
-        {
-            std::lock_guard<std::mutex> lock(s_mu);
-            if (snap.session_epoch != s_session_epoch) {
-                out.status = "error";
-                out.error = "播放已切换";
-                return out;
-            }
-            s_stopping_epoch = snap.session_epoch;
+        if (!stop_watch_session(snap.session_epoch)) {
+            out.status = "error";
+            out.error = "停止播放失败";
+            return out;
         }
-        clear_proxy_fallback();
-        auto stopped = AudioPlaybackHelper::call_function_sync(AudioPlaybackHelper::FunctionId::Stop);
-        {
-            std::lock_guard<std::mutex> lock(s_mu);
-            if (!stopped || s_session_epoch != snap.session_epoch) {
-                if (s_stopping_epoch == snap.session_epoch) s_stopping_epoch = 0;
-                out.status = "error";
-                out.error = "停止播放失败";
-                return out;
-            }
-            s_watch_state = "Idle";
-            s_watch_elapsed_ms = 0;
-            s_watch_selection_us = 0;
-        }
-        MusicDownloader::get_instance().set_stream_boost(false);
-        ai_agents_set_local_music_status(false, false, "", "");
         out.ok = true;
         out.status = "stopped";
     } else if (action == "next") {
@@ -1341,7 +1533,7 @@ PlayCommandResult MusicSession::control(const std::string &raw_action, uint32_t 
     out.snapshot = snapshot(false);
     // The notification and voice controls can resume a track while the
     // NetEase page and its lyrics/queue timer are both asleep.
-    if (out.ok && snap.source == MusicSource::Netease && out.snapshot.source == MusicSource::Netease &&
+    if (out.ok && was_netease && out.snapshot.source == MusicSource::Netease &&
             (action == "pause" || action == "resume" || action == "play" || action == "stop")) {
         std::function<bool(const std::string &)> ctrl;
         {
@@ -1372,6 +1564,11 @@ DownloadJobResult MusicSession::download_track(const std::string &track_id)
     if (!target.has_value()) {
         out.status = "error";
         out.message = "没有可下载的在线歌曲";
+        return out;
+    }
+    if (!storage::sd_ready() && (target->source == MusicSource::Online || target->url.starts_with("file://sdcard/"))) {
+        out.status = "error";
+        out.message = storage::sd_unavailable_message();
         return out;
     }
     if (target->source != MusicSource::Online || !is_http_url(target->url)) {
@@ -1505,7 +1702,7 @@ MusicSnapshot MusicSession::snapshot(bool query_services_sync)
     std::lock_guard<std::mutex> lock(s_mu);
     snap.request_id = s_request_seq.load(std::memory_order_relaxed);
     snap.session_epoch = s_session_epoch;
-    snap.explicitly_stopped = s_stopping_epoch == s_session_epoch;
+    snap.explicitly_stopped = s_stopping_epoch == s_session_epoch || sleep_stop_pending_locked();
     snap.netease_source_unavailable = s_unavailable_epoch == s_session_epoch;
     snap.bt_connected = s_bt_connected;
     snap.bt_playing = s_bt_playing;
@@ -1587,6 +1784,7 @@ MusicSnapshot MusicSession::snapshot(bool query_services_sync)
             snap.netease_song_id = s_netease_song_id;
             snap.netease_liked = s_netease_liked;
             snap.current_lyric = s_netease_lyric_line;
+            snap.current_lyric_duration_ms = s_netease_lyric_duration_ms;
         }
         if (snap.state == PlayStatus::Playing || snap.state == PlayStatus::Buffering) {
             snap.visible_in_notifications = true;
@@ -1628,6 +1826,7 @@ void MusicSession::note_watch_playback(const std::string &url, const std::string
             }
         }
     }
+    if (state == "Playing" && s_watch_state != "Playing") log_track_memory("started");
     const bool was_playing = (s_watch_state == "Playing" || s_watch_state == "Starting");
     const bool now_playing = (state == "Playing" || state == "Starting");
     if (now_playing && !was_playing) {
@@ -1668,6 +1867,7 @@ void MusicSession::note_watch_track_selected(const TrackItem &item, const std::s
             s_netease_song_id = 0;
             s_netease_liked = false;
             s_netease_lyric_line.clear();
+            s_netease_lyric_duration_ms = 0;
         }
         remember_track_locked(item);
     }
@@ -1676,7 +1876,8 @@ void MusicSession::note_watch_track_selected(const TrackItem &item, const std::s
     }
 }
 
-void MusicSession::note_netease_meta(int64_t song_id, bool liked, const std::string &lyric_line)
+void MusicSession::note_netease_meta(int64_t song_id, bool liked, const std::string &lyric_line,
+                                     uint32_t lyric_duration_ms)
 {
     bool lyric_changed = false;
     {
@@ -1685,10 +1886,15 @@ void MusicSession::note_netease_meta(int64_t song_id, bool liked, const std::str
         s_netease_song_id = song_id;
         s_netease_liked = liked;
         s_netease_lyric_line = lyric_line;
+        s_netease_lyric_duration_ms = lyric_duration_ms;
     }
-    if (lyric_changed &&
-        Display::get_instance().current_screen_name() == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
-        ai_agents_refresh_bt_emote_banner();
+    if (lyric_changed) {
+        const auto cur = Display::get_instance().current_screen_name();
+        if (cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Emote)) {
+            ai_agents_refresh_bt_emote_banner();
+        } else if (cur == BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Notifications)) {
+            Display::get_instance().notify_notifications_lyric();
+        }
     }
 }
 

@@ -18,8 +18,12 @@
 #include <vector>
 
 #include "modules/storage/storage_manager.hpp"
+#include "modules/display/ui/media_sort.hpp"
 
 namespace media_decoder {
+
+// The last video can finish while a call is ringing, before anyone accepts it.
+void restore_video_agent_if_idle();
 
 constexpr size_t kMaxJpegFrameBytes = 128 * 1024;
 constexpr int kRoundScreenSize = 360;
@@ -54,10 +58,10 @@ bool is_mp4_file(const char *name);
 
 constexpr bool valid_media_time(std::time_t value)
 {
-    return value > 1700000000 && value < 4102444800LL;
+    return media_sort::valid_media_time(value);
 }
 
-// Use MP4 movie and track headers when the filesystem has no usable date.
+// Use MP4 movie/track headers or filename dates when filesystem mtime is invalid; returns 0 if unknown.
 std::time_t media_file_time(const char *path, std::time_t modified_at);
 bool set_mp4_recording_time(const char *path, std::time_t captured_at);
 

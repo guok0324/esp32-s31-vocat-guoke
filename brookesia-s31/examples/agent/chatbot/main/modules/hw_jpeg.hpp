@@ -52,9 +52,10 @@ bool decode_to_rgb565(const uint8_t *jpeg_data, size_t jpeg_size,
 
 bool decode_to_rgb565_ex(const uint8_t *jpeg_data, size_t jpeg_size,
                          uint16_t *dst_rgb565, int max_w, int max_h,
-                         int *out_w, int *out_h, bool quiet);
+                         int *out_w, int *out_h, bool quiet, bool photo_view = false);
 
+// photo_view enables area integration for still-image viewers only.
 bool decode_file_to_rgb565(const char *path, size_t max_bytes, uint16_t *dst_rgb565,
-                           int max_w, int max_h, int *out_w, int *out_h);
+                           int max_w, int max_h, int *out_w, int *out_h, bool photo_view = false);
 
 } // namespace hw_jpeg

@@ -12,6 +12,7 @@
 #include "modules/display/ui/ime_client.hpp"
 #include "modules/display/ui/round_keyboard.hpp"
 #include "modules/media/netease_cache.hpp"
+#include "modules/media/netease_offline_state.hpp"
 #include "common.hpp"
 
 namespace media { struct DownloadStatus; struct TrackItem; }
@@ -50,6 +51,8 @@ public:
     void download_voice_song(const OnlineSong &song) { download_or_promote_song(song, false); }
     void resume_voice_player();
     void show_current_lyrics();
+    bool like_current_from_mcp(std::string &title_out, bool &already_liked_out, std::string &error_out);
+    lv_obj_t *root_obj() const { return root_; }
 
     struct LocalSong {
         std::string track_id;
@@ -96,6 +99,9 @@ private:
     void build_qr_view();
     void build_vol_overlay();
     void build_more_overlay();
+    void build_toast_overlay();
+    void show_toast(const char *msg, uint32_t duration_ms = 2200);
+    void hide_toast();
     void destroy_ui();
     void apply_theme_styles();
 
@@ -116,12 +122,17 @@ private:
     void update_now_playing_pill();
     void update_downloads(const media::DownloadStatus &status);
     void update_player_ui();
+    void update_player_lyric_only();
     void update_player_progress();
     bool can_seek_current_track() const;
     void update_heart_icon(bool liked);
     void refresh_current_favorite();
     void update_lyrics_ui(bool rebuild_labels);
     void sync_active_lyric_line();
+    void set_elapsed_anchor(uint32_t elapsed_ms, bool running);
+    uint32_t current_playback_elapsed_ms() const;
+    uint32_t lyric_line_duration_ms(int idx) const;
+    void update_lyric_tick_timer();
     void center_active_lyric();
     void update_visible_lyrics();
 
@@ -152,20 +163,31 @@ private:
     void show_unlike_modal();
     void close_unlike_modal();
 
+    media::netease_offline::CloudBindingState cloud_binding_state() const;
+    bool is_network_available() const;
+    bool is_song_cached(int64_t song_id) const;
+    bool reconcile_cached_session_with_cloud();
+    void purge_cached_session(bool delete_files);
     void load_local_caches();
+    void refresh_cached_song_ids();
     void restore_player_selection();
     void sync_liked_queue();
     void refresh_cache_stats();
     void refresh_account_if_idle();
     void save_recent_plays();
+    void save_playback_queue();
     void fetch_charts();
     void save_liked_cache_json(const std::string &etag, int total, const std::vector<OnlineSong> &songs);
     void add_recent_search(const std::string &q);
     void fetch_status_and_liked(bool force_liked = false);
     void load_liked_page(int offset, bool refresh, bool browse_next = false, int64_t play_after = 0);
+    void load_queue_liked_window(int target_offset, int focus_global_idx = -1);
+    void maybe_finish_pending_voice_resume();
     void fetch_daily_recommend(bool force = false);
     void fetch_user_playlists(bool force = false);
-    void load_playlist_tracks(int64_t pid, const std::string &name, int offset, bool refresh);
+    enum class PlaylistFetch : uint8_t { Browse, Queue, Next, AutoNext, QueuePrevious, Previous };
+    void load_playlist_tracks(int64_t pid, const std::string &name, int offset, bool refresh,
+                              PlaylistFetch use = PlaylistFetch::Browse);
     void start_online_search(const std::string &query);
     bool scan_offline_songs();
     void scan_quality_upgrades();
@@ -197,7 +219,7 @@ private:
     void download_or_promote_song(const OnlineSong &song, bool toggle = true);
     void toggle_player_download();
     void toggle_play_pause();
-    void step_track(int delta);
+    void step_track(int delta, bool natural_end = false);
     void set_volume_direct(int val, bool finished);
     void refresh_playback_status();
     bool handle_media_control(const std::string &action);
@@ -347,11 +369,15 @@ private:
     lv_obj_t *bind_prompt_overlay_ = nullptr;
     lv_obj_t *logout_modal_ = nullptr;
     lv_obj_t *unlike_modal_ = nullptr;
+    lv_obj_t *toast_box_ = nullptr;
+    lv_obj_t *toast_lbl_ = nullptr;
 
     lv_timer_t *refresh_timer_ = nullptr;
+    lv_timer_t *lyric_tick_timer_ = nullptr;
     lv_timer_t *qr_poll_timer_ = nullptr;
     lv_timer_t *voice_timer_ = nullptr;
     lv_timer_t *voice_reset_timer_ = nullptr;
+    lv_timer_t *toast_timer_ = nullptr;
     bool qr_poll_in_flight_ = false;
     std::string qr_unikey_;
     std::string qr_url_;
@@ -378,8 +404,12 @@ private:
     bool status_loading_ = false;
     bool status_received_ = false;
     bool profile_cached_ = false;
+    bool profile_from_cache_ = false;
+    std::string cached_profile_owner_;
+    int32_t cached_profile_binding_ = -2;
     bool playback_history_loaded_ = false;
     bool offline_scanned_ = false;
+    uint32_t media_sd_generation_ = 0;
     std::string last_offline_url_;
     bool liked_loading_ = false;
     bool daily_loading_ = false;
@@ -387,6 +417,11 @@ private:
     bool pl_tracks_loading_ = false;
     bool search_loading_ = false;
     bool local_caches_loaded_ = false;
+    uint32_t loaded_sd_generation_ = 0;
+    uint32_t loaded_cache_generation_ = 0;
+    bool last_online_state_ = false;
+    std::vector<int64_t> cached_song_ids_;
+    std::shared_ptr<std::atomic<uint32_t>> queue_save_seq_ = std::make_shared<std::atomic<uint32_t>>(0);
 
     bool logged_in_ = false;
     int64_t ne_uid_ = 0;
@@ -397,6 +432,15 @@ private:
     int liked_next_offset_ = 0;
     int liked_view_start_ = 0;
     int rendered_liked_start_ = 0;
+    int queue_view_start_ = 0;
+    int rendered_queue_start_ = 0;
+    int rendered_queue_base_ = 0;
+    bool queue_focus_current_ = false;
+    bool queue_auto_advance_ = false;
+    bool queue_anchoring_ = false;
+    bool queue_window_loading_ = false;
+    bool pending_voice_resume_ = false;
+    lv_obj_t *queue_current_row_ = nullptr;
     int64_t like_pending_id_ = 0;
     bool liked_has_more_ = false;
     std::string liked_etag_;
@@ -427,9 +471,22 @@ private:
     bool playing_queued_song_ = false;
     bool pre_queue_online_ = false;
     bool using_liked_queue_ = true;
+    bool using_playlist_queue_ = false;
+    int64_t active_playlist_id_ = 0;
+    std::string active_playlist_name_;
+    int active_playlist_total_ = 0;
+    bool active_playlist_has_more_ = false;
+    int active_playlist_next_offset_ = 0;
+    int active_playlist_base_ = 0;
+    uint32_t playlist_page_seq_ = 0;
     int voice_liked_offset_ = 0;
     int voice_liked_total_ = 0;
+    int current_liked_global_idx_ = -1;
     bool voice_liked_loading_ = false;
+    std::string saved_queue_mode_;
+    int64_t saved_playlist_id_ = 0;
+    std::string saved_playlist_name_;
+    int saved_playlist_total_ = 0;
     std::vector<PlaylistSummary> charts_;
     int64_t last_status_attempt_us_ = 0;
     int64_t recent_recorded_song_ = 0;
@@ -466,6 +523,9 @@ private:
     bool expect_auto_next_ = false;
     uint32_t local_elapsed_ms_ = 0;
     uint32_t local_duration_ms_ = 0;
+    uint32_t elapsed_anchor_ms_ = 0;
+    int64_t elapsed_anchor_us_ = 0;
+    bool elapsed_anchor_running_ = false;
     bool progress_dragging_ = false;
     bool vol_popup_open_ = false;
     bool more_open_ = false;
@@ -475,6 +535,7 @@ private:
     int64_t last_volume_update_us_ = 0;
     int64_t last_lyric_sync_us_ = 0;
     bool last_dl_done_seen_ = false;
+    int64_t pending_download_song_id_ = 0;
     std::string pending_download_title_;
     lv_obj_t *download_title_ = nullptr;
     lv_obj_t *download_detail_ = nullptr;

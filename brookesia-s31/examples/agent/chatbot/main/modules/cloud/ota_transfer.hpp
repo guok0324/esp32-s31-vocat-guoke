@@ -71,6 +71,33 @@ constexpr bool retry_slow_link(int attempt, size_t received, int64_t read_us, si
            stalled_windows >= 2 && trickling(received, read_us);
 }
 
+// Version numbers, not a build/upload timestamp, define the 4.3.1
+// migration boundary. 4.3.1 prereleases still use the old layout.
+constexpr bool layout_accepts(std::string_view version, bool expanded)
+{
+    if (!version.empty() && (version.front() == 'v' || version.front() == 'V')) version.remove_prefix(1);
+    constexpr unsigned bridge[] = {4, 3, 1};
+    int order = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (version.empty() || version.front() < '0' || version.front() > '9') return false;
+        unsigned value = 0;
+        while (!version.empty() && version.front() >= '0' && version.front() <= '9') {
+            if (value > 99999) return false;
+            value = value * 10 + static_cast<unsigned>(version.front() - '0');
+            version.remove_prefix(1);
+        }
+        if (!order && value != bridge[i]) order = value < bridge[i] ? -1 : 1;
+        if (i == 2) break;
+        if (version.empty() || version.front() != '.') return false;
+        version.remove_prefix(1);
+    }
+    if (!version.empty()) {
+        if (version.size() < 2 || (version.front() != '-' && version.front() != '.')) return false;
+        if (!order) order = -1;
+    }
+    return expanded ? order >= 0 : order <= 0;
+}
+
 constexpr bool valid_release(std::string_view version, std::string_view digest, size_t bytes)
 {
     return !version.empty() && version.size() < 32 &&

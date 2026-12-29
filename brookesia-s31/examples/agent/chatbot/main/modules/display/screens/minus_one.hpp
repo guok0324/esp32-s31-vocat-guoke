@@ -12,6 +12,7 @@
 #include "lvgl.h"
 #include "brookesia/lib_utils/state_base.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
+#include "modules/display/ui/ui_transition.hpp"
 #include "common.hpp"
 
 class ScreenMinusOne : public esp_brookesia::lib_utils::StateBase {
@@ -25,6 +26,9 @@ public:
     /* Follow-the-finger drag support (slides RIGHT from left edge: -360..0). */
     void set_drag_offset(int offset);
     void settle_drag(bool commit, bool dismissing = false);
+    void mirror_live_flush(lv_display_t *display, const lv_area_t &area, bool is_scrolling);
+    bool poll_background_snapshot();
+    void mark_snapshot_dirty() { compositor_.mark_dirty(); }
 
 private:
     static constexpr int kCardCount = 4;
@@ -91,5 +95,7 @@ private:
     uint32_t theme_listener_ = 0;
     uint32_t applied_theme_ = 0xFFFFFFFFu;
     bool deferred_enter_refresh_ = false;
+    watch_ui::DialDragCompositor compositor_{};
+    uint64_t last_snapshot_sig_ = 0;
     std::atomic<bool> is_active_{false};
 };

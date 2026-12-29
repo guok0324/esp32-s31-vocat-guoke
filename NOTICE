@@ -22,6 +22,10 @@ Licensing Overview
      Licensed under the Apache License, Version 2.0
      See `brookesia-s31/license.txt` for the full license text.
 
+   - VoCat supplemental bitmap glyphs derived from Noto Sans SC
+     Licensed under SIL Open Font License 1.1. The copyright and full license
+     are in `brookesia-s31/examples/agent/chatbot/main/modules/display/fonts/FONT-SUPPLEMENT-LICENSE.txt`.
+
    - ESP-IDF & Managed Components (fetched automatically via ESP-IDF Component
      Registry during build: `lvgl`, `espressif2022/esp_emote_expression`,
      `esp-sr`, `esp_gmf_*`, `esp_audio_simple_player`, `esp_lvgl_adapter`,

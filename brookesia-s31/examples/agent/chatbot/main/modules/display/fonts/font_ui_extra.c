@@ -3,6 +3,7 @@
  * plus crisp 56px numeric glyphs for the Watch Weather hero temperature. */
 #include "lvgl.h"
 extern const lv_font_t font_vocat_cyrillic;
+extern const lv_font_t font_ui_20_supp;
 static LV_ATTRIBUTE_LARGE_CONST const uint8_t font_ui_extra_14_bitmap[] = {
     0x04, 0xee, 0x40, 0x0e, 0x33, 0xe0, 0x0e, 0x33, 0xe0, 0x04, 0xee, 0x40, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -896,7 +897,7 @@ const lv_font_t font_ui_extra_20 = {
     .underline_position = -2,
     .underline_thickness = 2,
     .dsc = &font_ui_extra_20_dsc,
-    .fallback = &font_vocat_cyrillic,
+    .fallback = &font_ui_20_supp,
 };
 
 static LV_ATTRIBUTE_LARGE_CONST const uint8_t font_weather_56_bitmap[] = {

@@ -6,6 +6,7 @@
 #include "album.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -15,6 +16,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "brookesia/service_helper.hpp"
 #include "modules/camera_capture.hpp"
@@ -22,9 +24,11 @@
 #include "modules/config/watch_config.hpp"
 #include "modules/display/display.hpp"
 #include "modules/ai_agents.hpp"
+#include "modules/display/ui/media_sort.hpp"
 #include "modules/display/ui/ui_theme.hpp"
 #include "modules/display/ui/ui_widgets.hpp"
 #include "modules/hw_jpeg.hpp"
+#include "modules/media_resample.hpp"
 #include "modules/storage/storage_manager.hpp"
 #include "private/utils.hpp"
 #include "src/misc/cache/instance/lv_image_cache.h"
@@ -108,6 +112,7 @@ ScreenAlbum::~ScreenAlbum()
     stop_video_playback();
     close_delete_modal();
     release_thumbnails();
+    release_photo();
     destroy_ui();
 }
 
@@ -224,19 +229,132 @@ void ScreenAlbum::build_ui()
     lv_obj_remove_flag(viewer_view_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(viewer_view_, LV_OBJ_FLAG_HIDDEN);
 
+    /* Unified viewer gesture handler:
+       - Single tap (Photo & Video): toggle HUD visibility
+       - Double tap: toggle centred view / fill with pan, preserving the original aspect ratio.
+       - Double-tap-and-hold vertical drag (Photo): continuous zoom 1.0x..2.5x (up = zoom in) */
     lv_obj_add_event_cb(viewer_view_, [](lv_event_t *e) {
-        if (!Display::get_instance().is_click_allowed()) return;
         auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
-        if (!self || self->delete_modal_open_) return;
-        if (lv_event_get_target(e) == self->viewer_view_ || lv_event_get_target(e) == self->zoom_scroll_) {
-            self->set_hud_visible(!self->hud_visible_);
-            if (self->hud_visible_ && self->view_mode_ == ViewMode::Video && !self->video_paused_) {
-                self->schedule_hud_autohide();
+        if (!self || self->delete_modal_open_ || !self->is_subview_open()) return;
+        lv_obj_t *tgt = static_cast<lv_obj_t *>(lv_event_get_target(e));
+        if (tgt != self->viewer_view_ && tgt != self->zoom_scroll_ && tgt != self->media_img_) return;
+
+        const lv_event_code_t code = lv_event_get_code(e);
+        if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING &&
+            code != LV_EVENT_RELEASED && code != LV_EVENT_PRESS_LOST) {
+            return;
+        }
+        lv_indev_t *indev = lv_event_get_indev(e);
+        lv_point_t pt = self->press_pt_;
+        if (indev != nullptr) {
+            lv_indev_get_point(indev, &pt);
+        }
+        const int64_t now_us = esp_timer_get_time();
+
+        if (code == LV_EVENT_PRESSED) {
+            self->press_pt_ = pt;
+            self->press_us_ = now_us;
+            const int dx = std::abs(pt.x - self->last_tap_pt_.x);
+            const int dy = std::abs(pt.y - self->last_tap_pt_.y);
+            if (self->tap_pending_us_ > 0 && (now_us - self->tap_pending_us_) <= 340000LL &&
+                dx <= 44 && dy <= 44) {
+                if (self->single_tap_timer_) {
+                    lv_timer_delete(self->single_tap_timer_);
+                    self->single_tap_timer_ = nullptr;
+                }
+                self->second_tap_armed_ = true;
+                self->zoom_dragging_ = false;
+                self->drag_start_zoom_ = self->zoom_scale_;
+                if (self->view_mode_ == ViewMode::Photo && self->zoom_scroll_) {
+                    lv_obj_stop_scroll_anim(self->zoom_scroll_);
+                    lv_obj_remove_flag(self->zoom_scroll_, LV_OBJ_FLAG_SCROLLABLE);
+                }
+            } else {
+                self->second_tap_armed_ = false;
+                self->zoom_dragging_ = false;
+                if (self->view_mode_ == ViewMode::Photo && self->zoomed_ && self->zoom_scroll_) {
+                    lv_obj_add_flag(self->zoom_scroll_, LV_OBJ_FLAG_SCROLLABLE);
+                    lv_obj_set_scroll_dir(self->zoom_scroll_, LV_DIR_ALL);
+                }
+            }
+        } else if (code == LV_EVENT_PRESSING) {
+            if (!self->second_tap_armed_ || self->view_mode_ != ViewMode::Photo) return;
+            const int dy = self->press_pt_.y - pt.y; // drag UP = zoom IN
+            if (!self->zoom_dragging_ && std::abs(dy) >= 6) {
+                // Keep the same photo point under the screen centre throughout the drag.
+                const auto center = [](int32_t size, int32_t scroll) {
+                    return size > kScreenSize ? static_cast<float>(scroll + kScreenSize / 2) / size : 0.5f;
+                };
+                self->drag_center_x_ = center(lv_obj_get_width(self->media_img_),
+                                              lv_obj_get_scroll_x(self->zoom_scroll_));
+                self->drag_center_y_ = center(lv_obj_get_height(self->media_img_),
+                                              lv_obj_get_scroll_y(self->zoom_scroll_));
+                self->zoom_dragging_ = true;
+                self->show_zoom_pill(self->zoom_scale_, 0);
+            }
+            if (self->zoom_dragging_) {
+                const float next_z = std::clamp(self->drag_start_zoom_ + static_cast<float>(dy) * (1.5f / 120.0f),
+                                                1.0f, 2.5f);
+                self->set_zoom_scale(next_z, false);
+                self->show_zoom_pill(self->zoom_scale_, 0);
+            }
+        } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+            if (self->zoom_dragging_) {
+                self->second_tap_armed_ = false;
+                self->tap_pending_us_ = 0;
+                self->zoom_gesture_guard_until_us_ = now_us + 260000LL;
+                const float final_z = (self->zoom_scale_ < 1.08f) ? 1.0f : self->zoom_scale_;
+                self->set_zoom_scale(final_z, true);
+                self->zoom_dragging_ = false;
+                self->show_zoom_pill(self->zoom_scale_, 1200);
+            } else if (self->second_tap_armed_) {
+                self->second_tap_armed_ = false;
+                self->tap_pending_us_ = 0;
+                if (code == LV_EVENT_RELEASED) {
+                    if (self->view_mode_ == ViewMode::Photo) {
+                        self->set_zoom(!self->zoomed_);
+                        self->show_zoom_pill(self->zoom_scale_, 1200);
+                    } else if (self->view_mode_ == ViewMode::Video) {
+                        self->toggle_video_fit_mode();
+                    }
+                }
+            } else if (code == LV_EVENT_RELEASED) {
+                const int dx = std::abs(pt.x - self->press_pt_.x);
+                const int dy = std::abs(pt.y - self->press_pt_.y);
+                if (Display::get_instance().is_click_allowed() &&
+                    (now_us - self->press_us_) <= 280000LL && dx <= 18 && dy <= 18) {
+                    self->tap_pending_us_ = now_us;
+                    self->last_tap_pt_ = pt;
+                    if (self->single_tap_timer_) {
+                        lv_timer_delete(self->single_tap_timer_);
+                        self->single_tap_timer_ = nullptr;
+                    }
+                    self->single_tap_timer_ = lv_timer_create([](lv_timer_t *t) {
+                        auto *s = static_cast<ScreenAlbum *>(lv_timer_get_user_data(t));
+                        if (!s) return;
+                        s->single_tap_timer_ = nullptr;
+                        s->tap_pending_us_ = 0;
+                        if (s->delete_modal_open_ || !s->is_subview_open() || s->second_tap_armed_) return;
+                        s->set_hud_visible(!s->hud_visible_);
+                        if (s->hud_visible_ && s->view_mode_ == ViewMode::Video && !s->video_paused_) {
+                            s->schedule_hud_autohide();
+                        }
+                    }, 230, self);
+                    if (self->single_tap_timer_) lv_timer_set_repeat_count(self->single_tap_timer_, 1);
+                } else {
+                    self->tap_pending_us_ = 0;
+                }
+            }
+            /* Always guarantee pan scrolling remains enabled whenever photo is zoomed and finger is up. */
+            if (self->view_mode_ == ViewMode::Photo && self->zoomed_ && self->zoom_scroll_) {
+                lv_obj_add_flag(self->zoom_scroll_, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_set_scroll_dir(self->zoom_scroll_, LV_DIR_ALL);
             }
         }
-    }, LV_EVENT_SHORT_CLICKED, this);
+    }, LV_EVENT_ALL, this);
 
-    /* Pannable zoom container for 1.8x photo inspection */
+    /* Pannable zoom container for 1.0x..2.5x photo inspection.
+       Disable elastic overscroll & momentum so panning stops cleanly at image edges (no negative-coord lockup). */
     zoom_scroll_ = lv_obj_create(viewer_view_);
     lv_obj_remove_style_all(zoom_scroll_);
     lv_obj_set_size(zoom_scroll_, kScreenSize, kScreenSize);
@@ -245,21 +363,26 @@ void ScreenAlbum::build_ui()
     lv_obj_add_flag(zoom_scroll_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(zoom_scroll_, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_remove_flag(zoom_scroll_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(zoom_scroll_, LV_OBJ_FLAG_SCROLL_ELASTIC);
+    lv_obj_remove_flag(zoom_scroll_, LV_OBJ_FLAG_SCROLL_MOMENTUM);
+    lv_obj_add_event_cb(zoom_scroll_, [](lv_event_t *e) {
+        auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
+        if (!self) return;
+        self->tap_pending_us_ = 0;
+        if (self->single_tap_timer_) {
+            lv_timer_delete(self->single_tap_timer_);
+            self->single_tap_timer_ = nullptr;
+        }
+    }, LV_EVENT_SCROLL_BEGIN, this);
 
     media_img_ = lv_image_create(zoom_scroll_);
     lv_obj_set_pos(media_img_, 0, 0);
     lv_obj_set_size(media_img_, kPhotoW, kPhotoH);
     lv_image_set_scale(media_img_, 256);
     lv_obj_add_flag(media_img_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(media_img_, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_flag(media_img_, LV_OBJ_FLAG_SCROLL_CHAIN);
     lv_obj_remove_flag(media_img_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(media_img_, [](lv_event_t *e) {
-        if (!Display::get_instance().is_click_allowed()) return;
-        auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
-        if (!self || self->delete_modal_open_) return;
-        if (self->view_mode_ == ViewMode::Video) self->toggle_video_fit_mode();
-        else self->set_hud_visible(!self->hud_visible_);
-    }, LV_EVENT_SHORT_CLICKED, this);
 
     viewer_status_lbl_ = lv_label_create(viewer_view_);
     lv_obj_set_style_text_font(viewer_status_lbl_, &font_ui_20, 0);
@@ -268,7 +391,7 @@ void ScreenAlbum::build_ui()
     lv_obj_center(viewer_status_lbl_);
     lv_obj_add_flag(viewer_status_lbl_, LV_OBJ_FLAG_HIDDEN);
 
-    /* Top counter + timestamp capsule */
+    /* Top counter + timestamp capsule (y=14..35, strictly clear above non-fullscreen 16:9 media @ y=79) */
     counter_pill_ = lv_label_create(viewer_view_);
     lv_label_set_text(counter_pill_, "");
     lv_obj_set_style_text_font(counter_pill_, &font_ui_14, 0);
@@ -276,9 +399,26 @@ void ScreenAlbum::build_ui()
     lv_obj_set_style_bg_color(counter_pill_, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(counter_pill_, 175, 0);
     lv_obj_set_style_radius(counter_pill_, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_pad_hor(counter_pill_, 12, 0);
-    lv_obj_set_style_pad_ver(counter_pill_, 4, 0);
-    lv_obj_align(counter_pill_, LV_ALIGN_TOP_MID, 0, 20);
+    lv_obj_set_style_pad_hor(counter_pill_, 10, 0);
+    lv_obj_set_style_pad_ver(counter_pill_, 3, 0);
+    lv_obj_align(counter_pill_, LV_ALIGN_TOP_MID, 0, 14);
+
+    /* Transient photo zoom indicator */
+    zoom_pill_ = lv_label_create(viewer_view_);
+    lv_label_set_text(zoom_pill_, "1.0x");
+    lv_obj_set_style_text_font(zoom_pill_, &font_ui_14, 0);
+    lv_obj_set_style_text_color(zoom_pill_, lv_color_hex(watch_ui::C_AMBER), 0);
+    lv_obj_set_style_bg_color(zoom_pill_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(zoom_pill_, 190, 0);
+    lv_obj_set_style_border_width(zoom_pill_, 1, 0);
+    lv_obj_set_style_border_color(zoom_pill_, lv_color_hex(watch_ui::C_AMBER), 0);
+    lv_obj_set_style_border_opa(zoom_pill_, 120, 0);
+    lv_obj_set_style_radius(zoom_pill_, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(zoom_pill_, 10, 0);
+    lv_obj_set_style_pad_ver(zoom_pill_, 3, 0);
+    lv_obj_align(zoom_pill_, LV_ALIGN_TOP_MID, 0, 294);
+    lv_obj_add_flag(zoom_pill_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(zoom_pill_, LV_OBJ_FLAG_CLICKABLE);
 
     auto make_hud_btn = [this](int size, int x, int y, const char *sym, const lv_font_t *font,
                                lv_obj_t **lbl_out = nullptr) -> lv_obj_t * {
@@ -288,11 +428,12 @@ void ScreenAlbum::build_ui()
         lv_obj_set_size(btn, size, size);
         lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(btn, lv_color_black(), 0);
-        lv_obj_set_style_bg_opa(btn, 175, 0);
+        lv_obj_set_style_bg_opa(btn, 180, 0);
         lv_obj_set_style_bg_opa(btn, 235, LV_STATE_PRESSED);
         lv_obj_set_style_border_width(btn, 1, 0);
         lv_obj_set_style_border_color(btn, lv_color_white(), 0);
         lv_obj_set_style_border_opa(btn, 85, 0);
+        lv_obj_set_ext_click_area(btn, 8);
         lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -305,44 +446,70 @@ void ScreenAlbum::build_ui()
         return btn;
     };
 
-    /* Prev / Next arrows at equator safe positions */
-    prev_btn_ = make_hud_btn(46, 12, 157, WI_BACK, &font_icons);
-    lv_obj_add_event_cb(prev_btn_, [](lv_event_t *e) {
+    /* Top-left Back and Top-right Trash Delete pushed cleanly outward near the circular rim
+       (y=39..77 strictly above non-fullscreen media @ y=79; outer circle radius = 172.4px,
+       leaving a crisp ~7.6px gap inside R=180 without clipping). */
+    back_btn_ = make_hud_btn(38, 68, 39, WI_BACK, &font_icons);
+    lv_obj_add_event_cb(back_btn_, [](lv_event_t *e) {
+        if (!Display::get_instance().is_click_allowed()) return;
+        auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
+        if (self) self->handle_back();
+    }, LV_EVENT_SHORT_CLICKED, this);
+
+    del_btn_ = make_hud_btn(38, 254, 39, WI_DELETE, &font_icons, &del_lbl_);
+    lv_obj_add_event_cb(del_btn_, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
         if (!self || self->filtered_indices_.empty()) return;
-        const int n = static_cast<int>(self->filtered_indices_.size());
-        self->open_media_index((self->current_filtered_idx_ - 1 + n) % n);
+        self->open_delete_modal();
     }, LV_EVENT_SHORT_CLICKED, this);
 
-    next_btn_ = make_hud_btn(46, 302, 157, WI_CHEV_R, &font_icons);
-    lv_obj_add_event_cb(next_btn_, [](lv_event_t *e) {
+    /* Video-only bottom transport bar (y=284..320, strictly below non-fullscreen 16:9 video @ y=279
+       and strictly inside R_safe 172px: farthest corner (88,320) -> r=167.5px) */
+    action_btn_ = make_hud_btn(36, 88, 284, WI_PAUSE, &font_icons, &action_lbl_);
+    lv_obj_add_event_cb(action_btn_, [](lv_event_t *e) {
         if (!Display::get_instance().is_click_allowed()) return;
         auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
-        if (!self || self->filtered_indices_.empty()) return;
-        const int n = static_cast<int>(self->filtered_indices_.size());
-        self->open_media_index((self->current_filtered_idx_ + 1) % n);
+        if (!self || self->view_mode_ != ViewMode::Video) return;
+        if (self->video_ended_) {
+            const auto &item = self->all_items_[self->filtered_indices_[self->current_filtered_idx_]];
+            self->show_video_item(item, 0, false, true);
+            return;
+        }
+        self->video_paused_ = !self->video_paused_;
+        if (self->video_player_) {
+            self->video_player_->set_paused(self->video_paused_);
+        }
+        if (self->action_lbl_) {
+            lv_label_set_text(self->action_lbl_, self->video_paused_ ? WI_PLAY : WI_PAUSE);
+        }
+        if (self->video_paused_) {
+            self->cancel_hud_autohide();
+        } else {
+            self->schedule_hud_autohide();
+        }
     }, LV_EVENT_SHORT_CLICKED, this);
 
-    /* Video progress HUD (y = 224..256, strictly inside R_safe=172!) */
     vid_hud_ = lv_obj_create(viewer_view_);
     lv_obj_remove_style_all(vid_hud_);
-    lv_obj_set_size(vid_hud_, 224, 34);
-    lv_obj_align(vid_hud_, LV_ALIGN_TOP_MID, 0, 224);
+    lv_obj_set_size(vid_hud_, 150, 36);
+    lv_obj_set_pos(vid_hud_, 128, 284);
     lv_obj_set_style_bg_color(vid_hud_, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(vid_hud_, 170, 0);
-    lv_obj_set_style_radius(vid_hud_, 14, 0);
+    lv_obj_set_style_bg_opa(vid_hud_, 175, 0);
+    lv_obj_set_style_radius(vid_hud_, 18, 0);
     lv_obj_remove_flag(vid_hud_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(vid_hud_, LV_OBJ_FLAG_HIDDEN);
 
+    /* Vertically centered inside vid_hud_ (center y=302, aligned on the exact same
+       horizontal line as the Play/Pause button center & triangle tip). */
     vid_bar_ = lv_slider_create(vid_hud_);
-    lv_obj_set_size(vid_bar_, 196, 8);
-    lv_obj_align(vid_bar_, LV_ALIGN_TOP_MID, 0, 7);
+    lv_obj_set_size(vid_bar_, 126, 6);
+    lv_obj_center(vid_bar_);
     lv_slider_set_range(vid_bar_, 0, 1);
     lv_slider_set_value(vid_bar_, 0, LV_ANIM_OFF);
-    lv_obj_set_ext_click_area(vid_bar_, 8);
+    lv_obj_set_ext_click_area(vid_bar_, 12);
     lv_obj_set_style_bg_color(vid_bar_, lv_color_white(), LV_PART_KNOB);
-    lv_obj_set_style_pad_all(vid_bar_, 2, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(vid_bar_, 3, LV_PART_KNOB);
     lv_obj_set_style_bg_color(vid_bar_, lv_color_hex(0x2A3240), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(vid_bar_, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_radius(vid_bar_, 3, LV_PART_MAIN);
@@ -374,55 +541,18 @@ void ScreenAlbum::build_ui()
         }
     }, LV_EVENT_ALL, this);
 
-    vid_time_lbl_ = lv_label_create(vid_hud_);
+    vid_time_lbl_ = lv_label_create(viewer_view_);
     lv_obj_set_style_text_font(vid_time_lbl_, &font_ui_14, 0);
     lv_obj_set_style_text_color(vid_time_lbl_, lv_color_white(), 0);
+    lv_obj_set_style_bg_color(vid_time_lbl_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(vid_time_lbl_, 160, 0);
+    lv_obj_set_style_radius(vid_time_lbl_, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(vid_time_lbl_, 8, 0);
+    lv_obj_set_style_pad_ver(vid_time_lbl_, 1, 0);
     lv_label_set_text(vid_time_lbl_, "播放中");
-    lv_obj_align(vid_time_lbl_, LV_ALIGN_BOTTOM_MID, 0, -2);
-
-    /* Safe-zone bottom 48x48 action triad (y = 268..316, total span 180px <= W_safe(316)=210px!) */
-    back_btn_ = make_hud_btn(48, 90, 268, WI_BACK, &font_icons);
-    lv_obj_add_event_cb(back_btn_, [](lv_event_t *e) {
-        if (!Display::get_instance().is_click_allowed()) return;
-        auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
-        if (self) self->handle_back();
-    }, LV_EVENT_SHORT_CLICKED, this);
-
-    action_btn_ = make_hud_btn(48, 156, 268, WI_SEARCH, &font_icons, &action_lbl_);
-    lv_obj_add_event_cb(action_btn_, [](lv_event_t *e) {
-        if (!Display::get_instance().is_click_allowed()) return;
-        auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
-        if (!self) return;
-        if (self->view_mode_ == ViewMode::Photo) {
-            self->set_zoom(!self->zoomed_);
-        } else if (self->view_mode_ == ViewMode::Video) {
-            if (self->video_ended_) {
-                const auto &item = self->all_items_[self->filtered_indices_[self->current_filtered_idx_]];
-                self->show_video_item(item, 0, false, true);
-                return;
-            }
-            self->video_paused_ = !self->video_paused_;
-            if (self->video_player_) {
-                self->video_player_->set_paused(self->video_paused_);
-            }
-            if (self->action_lbl_) {
-                lv_label_set_text(self->action_lbl_, self->video_paused_ ? WI_PLAY : WI_PAUSE);
-            }
-            if (self->video_paused_) {
-                self->cancel_hud_autohide();
-            } else {
-                self->schedule_hud_autohide();
-            }
-        }
-    }, LV_EVENT_SHORT_CLICKED, this);
-
-    del_btn_ = make_hud_btn(48, 222, 268, "删除", &font_ui_14, &del_lbl_);
-    lv_obj_add_event_cb(del_btn_, [](lv_event_t *e) {
-        if (!Display::get_instance().is_click_allowed()) return;
-        auto *self = static_cast<ScreenAlbum *>(lv_event_get_user_data(e));
-        if (!self || self->filtered_indices_.empty()) return;
-        self->open_delete_modal();
-    }, LV_EVENT_SHORT_CLICKED, this);
+    lv_obj_align(vid_time_lbl_, LV_ALIGN_TOP_MID, 0, 325);
+    lv_obj_remove_flag(vid_time_lbl_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(vid_time_lbl_, LV_OBJ_FLAG_HIDDEN);
 
     /* Centered circular-safe delete confirmation modal (strictly inside R_safe=172) */
     del_modal_ = lv_obj_create(viewer_view_);
@@ -548,14 +678,15 @@ void ScreenAlbum::update_filter_buttons()
 
 void ScreenAlbum::destroy_ui()
 {
+    cancel_tap_timers();
     if (root_) {
         lv_obj_delete(root_);
         root_ = nullptr;
     }
     grid_view_ = grid_scroll_ = grid_pill_ = grid_pill_lbl_ = grid_box_ = grid_empty_lbl_ = nullptr;
     for (int i = 0; i < 3; ++i) filter_btns_[i] = nullptr;
-    viewer_view_ = zoom_scroll_ = media_img_ = viewer_status_lbl_ = counter_pill_ = nullptr;
-    prev_btn_ = next_btn_ = back_btn_ = action_btn_ = action_lbl_ = del_btn_ = del_lbl_ = nullptr;
+    viewer_view_ = zoom_scroll_ = media_img_ = viewer_status_lbl_ = counter_pill_ = zoom_pill_ = nullptr;
+    back_btn_ = action_btn_ = action_lbl_ = del_btn_ = del_lbl_ = nullptr;
     del_modal_ = del_modal_card_ = del_modal_title_ = del_modal_sub_ = del_cancel_btn_ = del_confirm_btn_ = nullptr;
     vid_hud_ = vid_bar_ = vid_time_lbl_ = nullptr;
 }
@@ -606,6 +737,7 @@ void ScreenAlbum::close_delete_modal()
 
 void ScreenAlbum::confirm_delete_current()
 {
+    if (!delete_modal_open_) return;
     close_delete_modal();
     if (filtered_indices_.empty() || current_filtered_idx_ < 0 ||
         current_filtered_idx_ >= static_cast<int>(filtered_indices_.size())) {
@@ -618,17 +750,20 @@ void ScreenAlbum::confirm_delete_current()
 
     ++*decode_request_;
     stop_video_playback();
-    if (media_img_) lv_image_set_src(media_img_, nullptr);
-    lv_image_cache_drop(&photo_dsc_);
-    photo_pixels_.reset();
+    release_photo();
 
     const bool on_sd = victim.starts_with("/sdcard/");
     storage::SdAccess sd(on_sd);
     const bool removed = on_sd
-        ? (sd && std::remove(victim.c_str()) == 0)
+        ? (sd && storage::sd_generation() == scanned_sd_generation_ && std::remove(victim.c_str()) == 0)
         : watch_config::run_on_internal_stack([&victim]() { return std::remove(victim.c_str()) == 0; });
     if (!removed) {
         BROOKESIA_LOGW("Album: failed to remove %1%", victim);
+        if (viewer_status_lbl_) {
+            lv_label_set_text(viewer_status_lbl_, on_sd && !storage::sd_ready() ?
+                              storage::sd_unavailable_message() : "删除失败");
+            lv_obj_remove_flag(viewer_status_lbl_, LV_OBJ_FLAG_HIDDEN);
+        }
         return;
     }
     BROOKESIA_LOGI("Album: deleted %1%", victim);
@@ -643,12 +778,6 @@ void ScreenAlbum::confirm_delete_current()
     render_grid();
 
     if (filtered_indices_.empty()) {
-        if (grid_empty_lbl_) {
-            lv_label_set_text(grid_empty_lbl_,
-                              filter_ == FilterMode::Video ? "暂无录像"
-                              : (filter_ == FilterMode::Photo ? "暂无照片" : "暂无照片或录像"));
-            lv_obj_remove_flag(grid_empty_lbl_, LV_OBJ_FLAG_HIDDEN);
-        }
         show_grid_view(true);
         return;
     }
@@ -679,12 +808,9 @@ void ScreenAlbum::scan_media()
         if (gen->load() != req) return;
         storage::mount();
         storage::SdAccess sd;
+        const auto card_generation = storage::sd_generation();
         const std::string pdir = storage::photo_dir();
         std::vector<MediaItem> found;
-        const auto newer = [](const MediaItem &a, const MediaItem &b) {
-            if (a.mtime != b.mtime) return a.mtime > b.mtime;
-            return a.name > b.name;
-        };
 
         auto scan_folder = [&](const std::string &dir_path) {
             if (dir_path.empty() || (dir_path.starts_with("/sdcard/") && !sd)) return;
@@ -702,7 +828,7 @@ void ScreenAlbum::scan_media()
                     it.type = video ? MediaType::Video : MediaType::Photo;
                     struct stat st{};
                     if (stat(it.path.c_str(), &st) != 0 || st.st_size <= 0 || !S_ISREG(st.st_mode)) continue;
-                    it.mtime = video ? media_decoder::media_file_time(it.path.c_str(), st.st_mtime) : st.st_mtime;
+                    it.mtime = media_decoder::media_file_time(it.path.c_str(), st.st_mtime);
                     found.push_back(std::move(it));
                 }
                 closedir(dir);
@@ -718,23 +844,32 @@ void ScreenAlbum::scan_media()
         scan_folder(pdir);
         if (sd && pdir != storage::record_dir()) scan_folder(storage::record_dir());
 
-        /* Sort chronologically newest-first (fallback to filename descending if mtime equal) */
-        std::sort(found.begin(), found.end(), newer);
+        /* Sort chronologically newest-first with sequence-anchored placement for any undated captures */
+        media_sort::sort_media_chronologically(
+            found,
+            [](const MediaItem &item) { return std::string_view(item.name); },
+            [](const MediaItem &item) { return item.type == MediaType::Video; },
+            [](const MediaItem &item) { return item.mtime; });
         const auto videos = std::count_if(found.begin(), found.end(), [](const MediaItem &item) {
             return item.type == MediaType::Video;
         });
-        ESP_LOGI("Album", "Scanned %u items, %u videos",
-                 static_cast<unsigned>(found.size()), static_cast<unsigned>(videos));
+        const auto undated = std::count_if(found.begin(), found.end(), [](const MediaItem &item) {
+            return !media_decoder::valid_media_time(item.mtime);
+        });
+        ESP_LOGI("Album", "Scanned %u items (%u videos, %u undated)",
+                 static_cast<unsigned>(found.size()), static_cast<unsigned>(videos),
+                 static_cast<unsigned>(undated));
 
-        Display::get_instance().send_display_task([this, gen, req, items = std::move(found)]() mutable {
+        Display::get_instance().send_display_task([this, gen, req, card_generation, items = std::move(found)]() mutable {
             if (gen->load() != req || !is_active_.load(std::memory_order_acquire)) return;
+            scanned_sd_generation_ = card_generation;
             all_items_ = std::move(items);
             rebuild_filtered();
             render_grid();
         });
     })) {
         if (grid_empty_lbl_) {
-            lv_label_set_text(grid_empty_lbl_, "暂无照片或录像");
+            lv_label_set_text(grid_empty_lbl_, "相册忙，请重试");
             lv_obj_remove_flag(grid_empty_lbl_, LV_OBJ_FLAG_HIDDEN);
         }
     }
@@ -765,7 +900,7 @@ void ScreenAlbum::render_grid()
     if (filtered_indices_.empty()) {
         if (grid_empty_lbl_) {
             lv_label_set_text(grid_empty_lbl_,
-                              filter_ == FilterMode::Video ? "暂无录像"
+                              filter_ == FilterMode::Video ? (storage::sd_ready() ? "暂无录像" : storage::sd_unavailable_message())
                               : (filter_ == FilterMode::Photo ? "暂无照片" : "暂无照片或录像"));
             lv_obj_remove_flag(grid_empty_lbl_, LV_OBJ_FLAG_HIDDEN);
         }
@@ -895,7 +1030,7 @@ void ScreenAlbum::render_grid()
         lv_obj_set_style_pad_hor(ts, 5, 0);
         lv_obj_set_style_pad_ver(ts, 1, 0);
         lv_label_set_long_mode(ts, LV_LABEL_LONG_CLIP);
-        lv_label_set_text(ts, format_short_time(item.mtime, is_vid ? "时间未知" : item.name).c_str());
+        lv_label_set_text(ts, format_short_time(item.mtime, "时间未知").c_str());
         lv_obj_align(ts, LV_ALIGN_BOTTOM_MID, 0, -4);
     }
 
@@ -1058,11 +1193,10 @@ void ScreenAlbum::show_grid_view(bool animate)
     stop_video_playback();
     close_delete_modal();
     set_zoom(false);
-    if (media_img_) lv_image_set_src(media_img_, nullptr);
-    lv_image_cache_drop(&photo_dsc_);
-    photo_pixels_.reset();
+    release_photo();
 
     view_mode_ = ViewMode::Grid;
+    cancel_tap_timers();
     if (viewer_view_) lv_obj_add_flag(viewer_view_, LV_OBJ_FLAG_HIDDEN);
     if (grid_view_) lv_obj_remove_flag(grid_view_, LV_OBJ_FLAG_HIDDEN);
     if (grid_scroll_) lv_obj_scroll_to_y(grid_scroll_, saved_grid_scroll_y_, LV_ANIM_OFF);
@@ -1084,16 +1218,18 @@ void ScreenAlbum::open_media_index(int filtered_idx)
         saved_grid_scroll_y_ = lv_obj_get_scroll_y(grid_scroll_);
     }
     current_filtered_idx_ = filtered_idx;
+    cancel_tap_timers();
     close_delete_modal();
     stop_video_playback();
+    release_photo();
     set_zoom(false);
     hud_visible_ = true;
 
     const auto &item = all_items_[filtered_indices_[filtered_idx]];
     if (grid_view_) lv_obj_add_flag(grid_view_, LV_OBJ_FLAG_HIDDEN);
     if (viewer_view_) lv_obj_remove_flag(viewer_view_, LV_OBJ_FLAG_HIDDEN);
-    for (auto *control : {counter_pill_, back_btn_, action_btn_, del_btn_}) {
-        watch_ui::slide_in_y(control, 8, 120);
+    for (auto *control : {counter_pill_, back_btn_, del_btn_}) {
+        watch_ui::slide_in_y(control, -6, 120);
     }
 
     char hdr[64];
@@ -1113,51 +1249,145 @@ void ScreenAlbum::open_media_index(int filtered_idx)
     set_hud_visible(true);
 }
 
+bool ScreenAlbum::owns_zoom_gesture() const
+{
+    return zoom_dragging_ || second_tap_armed_ ||
+           esp_timer_get_time() < zoom_gesture_guard_until_us_;
+}
+
+void ScreenAlbum::navigate_media(int delta)
+{
+    if (!is_subview_open() || delete_modal_open_ || zoomed_ || filtered_indices_.size() <= 1) return;
+    const int n = static_cast<int>(filtered_indices_.size());
+    const int next_idx = (current_filtered_idx_ + delta + n) % n;
+    open_media_index(next_idx);
+}
+
+void ScreenAlbum::cancel_tap_timers()
+{
+    if (single_tap_timer_) {
+        lv_timer_delete(single_tap_timer_);
+        single_tap_timer_ = nullptr;
+    }
+    hide_zoom_pill();
+    tap_pending_us_ = 0;
+    second_tap_armed_ = false;
+    zoom_dragging_ = false;
+    zoom_gesture_guard_until_us_ = 0;
+}
+
+void ScreenAlbum::hide_zoom_pill()
+{
+    if (zoom_hide_timer_) {
+        lv_timer_delete(zoom_hide_timer_);
+        zoom_hide_timer_ = nullptr;
+    }
+    if (zoom_pill_) {
+        lv_obj_add_flag(zoom_pill_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void ScreenAlbum::show_zoom_pill(float scale, uint32_t auto_hide_ms)
+{
+    if (!zoom_pill_) return;
+    if (zoom_hide_timer_) {
+        lv_timer_delete(zoom_hide_timer_);
+        zoom_hide_timer_ = nullptr;
+    }
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%.1fx", static_cast<double>(scale));
+    if (std::strcmp(lv_label_get_text(zoom_pill_), buf) != 0) {
+        lv_label_set_text(zoom_pill_, buf);
+    }
+    lv_obj_align(zoom_pill_, LV_ALIGN_TOP_MID, 0, 294);
+    lv_obj_remove_flag(zoom_pill_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(zoom_pill_);
+    if (auto_hide_ms > 0) {
+        zoom_hide_timer_ = lv_timer_create([](lv_timer_t *t) {
+            auto *s = static_cast<ScreenAlbum *>(lv_timer_get_user_data(t));
+            if (!s) return;
+            s->zoom_hide_timer_ = nullptr;
+            if (s->zoom_pill_) lv_obj_add_flag(s->zoom_pill_, LV_OBJ_FLAG_HIDDEN);
+        }, auto_hide_ms, this);
+        if (zoom_hide_timer_) lv_timer_set_repeat_count(zoom_hide_timer_, 1);
+    }
+}
+
 void ScreenAlbum::set_zoom(bool zoomed)
 {
-    zoomed_ = zoomed;
-    if (!media_img_ || !zoom_scroll_) return;
-    if (zoomed_ && view_mode_ == ViewMode::Photo) {
-        /* 1.8x zoom: expand image to 648x648 inside pannable 360x360 viewport */
-        lv_image_set_pivot(media_img_, 0, 0);
-        lv_image_set_inner_align(media_img_, LV_IMAGE_ALIGN_TOP_LEFT);
-        lv_image_set_scale(media_img_, 460);
-        lv_obj_set_size(media_img_, 648, 648);
-        lv_obj_set_pos(media_img_, 0, 0);
-        lv_obj_add_flag(zoom_scroll_, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_scroll_dir(zoom_scroll_, LV_DIR_ALL);
-        lv_obj_scroll_to(zoom_scroll_, 144, 144, LV_ANIM_OFF);
-        if (action_btn_) {
-            lv_obj_set_style_bg_color(action_btn_, watch_ui::lv_col(watch_ui::theme().accent), 0);
-            lv_obj_set_style_bg_opa(action_btn_, LV_OPA_COVER, 0);
-        }
-        if (action_lbl_) {
-            lv_obj_set_style_text_font(action_lbl_, &font_ui_14, 0);
-            lv_label_set_text(action_lbl_, "1×");
-        }
-    } else {
-        lv_image_set_scale(media_img_, 256);
-        lv_image_set_inner_align(media_img_, LV_IMAGE_ALIGN_CENTER);
-        lv_obj_set_size(media_img_, kPhotoW, kPhotoH);
-        lv_obj_set_pos(media_img_, 0, 0);
-        lv_obj_scroll_to(zoom_scroll_, 0, 0, LV_ANIM_OFF);
-        lv_obj_remove_flag(zoom_scroll_, LV_OBJ_FLAG_SCROLLABLE);
-        if (action_btn_) {
-            lv_obj_set_style_bg_color(action_btn_, lv_color_black(), 0);
-            lv_obj_set_style_bg_opa(action_btn_, 175, 0);
-        }
-        if (action_lbl_ && view_mode_ == ViewMode::Photo) {
-            lv_obj_set_style_text_font(action_lbl_, &font_icons, 0);
-            lv_label_set_text(action_lbl_, WI_SEARCH);
+    if (zoomed && !photo_pixels_) return;
+    const float target = zoomed ? media_resample::fill_zoom(photo_dsc_.header.w, photo_dsc_.header.h) : 1.0f;
+    set_zoom_scale(target, true);
+}
+
+void ScreenAlbum::set_zoom_scale(float scale, bool allow_scroll)
+{
+    if (scale > 1.0f && !photo_pixels_) return;
+    // Invalidate an older detail decode on any new zoom gesture. Never cancel
+    // the initial file read or a video worker from here.
+    if (photo_pixels_ && view_mode_ == ViewMode::Photo) {
+        ++*decode_request_;
+        if (detail_pixels_) {
+            if (media_img_ && lv_image_get_src(media_img_) == &detail_dsc_) {
+                lv_image_set_src(media_img_, &photo_dsc_);
+            }
+            lv_image_cache_drop(&detail_dsc_);
+            detail_dsc_ = {};
+            detail_pixels_.reset();
         }
     }
-    set_hud_visible(hud_visible_);
+    const bool was_zoomed = zoomed_;
+    zoom_scale_ = std::clamp(scale, 1.0f, 2.5f);
+    zoomed_ = (zoom_scale_ > 1.05f) && (view_mode_ == ViewMode::Photo);
+    if (!media_img_ || !zoom_scroll_) return;
+    lv_obj_stop_scroll_anim(zoom_scroll_);
+    const int32_t src_w = photo_dsc_.header.w > 0 ? static_cast<int32_t>(photo_dsc_.header.w) : kPhotoW;
+    const int32_t src_h = photo_dsc_.header.h > 0 ? static_cast<int32_t>(photo_dsc_.header.h) : kPhotoH;
+    if (zoomed_) {
+        const uint32_t lv_scale = static_cast<uint32_t>(std::lround(zoom_scale_ * 256.0f));
+        const int32_t scaled_w = static_cast<int32_t>((static_cast<uint32_t>(src_w) * lv_scale) / 256U);
+        const int32_t scaled_h = static_cast<int32_t>((static_cast<uint32_t>(src_h) * lv_scale) / 256U);
+        /* Reset alignment from LV_ALIGN_CENTER -> LV_ALIGN_TOP_LEFT so scroll coordinates stay strictly >= 0. */
+        lv_obj_set_align(media_img_, LV_ALIGN_TOP_LEFT);
+        lv_image_set_pivot(media_img_, 0, 0);
+        lv_image_set_inner_align(media_img_, LV_IMAGE_ALIGN_TOP_LEFT);
+        lv_image_set_scale(media_img_, lv_scale);
+        lv_obj_set_size(media_img_, scaled_w, scaled_h);
+        lv_obj_set_pos(media_img_,
+                       std::max<int32_t>(0, (kScreenSize - scaled_w) / 2),
+                       std::max<int32_t>(0, (kScreenSize - scaled_h) / 2));
+        if (allow_scroll) {
+            lv_obj_add_flag(zoom_scroll_, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_scroll_dir(zoom_scroll_, LV_DIR_ALL);
+        } else {
+            lv_obj_remove_flag(zoom_scroll_, LV_OBJ_FLAG_SCROLLABLE);
+        }
+        lv_obj_update_layout(zoom_scroll_);
+        const auto offset = [this](int32_t size, float center) {
+            const int32_t limit = std::max<int32_t>(0, size - kScreenSize);
+            if (!zoom_dragging_) return limit / 2;
+            return std::clamp<int32_t>(std::lround(center * size) - kScreenSize / 2, 0, limit);
+        };
+        lv_obj_scroll_to(zoom_scroll_, offset(scaled_w, drag_center_x_), offset(scaled_h, drag_center_y_), LV_ANIM_OFF);
+        if (allow_scroll && std::max(src_w, src_h) == kPhotoW) {
+            load_zoom_detail(scaled_w, scaled_h);
+        }
+    } else {
+        zoom_scale_ = 1.0f;
+        lv_image_set_scale(media_img_, 256);
+        lv_image_set_inner_align(media_img_, LV_IMAGE_ALIGN_CENTER);
+        lv_obj_set_size(media_img_, src_w, src_h);
+        lv_obj_align(media_img_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_scroll_to(zoom_scroll_, 0, 0, LV_ANIM_OFF);
+        lv_obj_remove_flag(zoom_scroll_, LV_OBJ_FLAG_SCROLLABLE);
+    }
+    // Get controls out of the way when zooming in. A tap can always bring them back.
+    set_hud_visible(was_zoomed == zoomed_ ? hud_visible_ : !zoomed_);
 }
 
 void ScreenAlbum::set_hud_visible(bool visible)
 {
     hud_visible_ = visible;
-    const bool multi = filtered_indices_.size() > 1;
     auto apply = [](lv_obj_t *o, bool show) {
         if (!o) return;
         if (show) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
@@ -1165,20 +1395,79 @@ void ScreenAlbum::set_hud_visible(bool visible)
     };
     apply(counter_pill_, visible);
     apply(back_btn_, visible);
-    apply(action_btn_, visible);
     apply(del_btn_, visible);
-    apply(prev_btn_, visible && multi && !zoomed_);
-    apply(next_btn_, visible && multi && !zoomed_);
+    apply(action_btn_, visible && view_mode_ == ViewMode::Video);
     apply(vid_hud_, visible && view_mode_ == ViewMode::Video);
+    apply(vid_time_lbl_, visible && view_mode_ == ViewMode::Video);
+}
+
+void ScreenAlbum::release_photo()
+{
+    if (media_img_) lv_image_set_src(media_img_, nullptr);
+    lv_image_cache_drop(&detail_dsc_);
+    lv_image_cache_drop(&photo_dsc_);
+    detail_dsc_ = {};
+    photo_dsc_ = {};
+    detail_pixels_.reset();
+    photo_pixels_.reset();
+}
+
+static void set_photo_descriptor(lv_image_dsc_t &desc, const uint16_t *pixels, int w, int h)
+{
+    desc = {};
+    desc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    desc.header.cf = LV_COLOR_FORMAT_RGB565;
+    desc.header.w = w;
+    desc.header.h = h;
+    desc.header.stride = w * 2;
+    desc.data_size = static_cast<uint32_t>(w) * h * 2;
+    desc.data = reinterpret_cast<const uint8_t *>(pixels);
+}
+
+void ScreenAlbum::load_zoom_detail(int width, int height)
+{
+    if (current_filtered_idx_ < 0 || current_filtered_idx_ >= static_cast<int>(filtered_indices_.size())) return;
+    const int idx = filtered_indices_[current_filtered_idx_];
+    if (idx < 0 || idx >= static_cast<int>(all_items_.size())) return;
+    const int edge = std::max(width, height);
+    if (edge <= kPhotoW || edge > 900) return;
+    const auto gen = decode_request_;
+    const auto request = gen->load();
+    // Keep gestures responsive using the fitted photo until the original
+    // finishes decoding. Decode only once on release, preserving pan offsets.
+    Display::get_instance().send_camera_task(
+        [this, gen, request, width, height, edge, path = all_items_[idx].path]() {
+            if (gen->load() != request) return;
+            // Allow for the sub-pixel rounding of the fitted short edge, without reserving
+            // a square 900x900 image for a wide shot.
+            const int max_w = std::min(width + 3, edge), max_h = std::min(height + 3, edge);
+            const size_t bytes = static_cast<size_t>(max_w) * max_h * sizeof(uint16_t);
+            std::shared_ptr<uint16_t> detail(
+                static_cast<uint16_t *>(heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_SPIRAM)), heap_caps_free);
+            int w = 0, h = 0;
+            if (!detail ||
+                !hw_jpeg::decode_file_to_rgb565(path.c_str(), 2 * 1024 * 1024, detail.get(), max_w, max_h, &w, &h,
+                                                true) ||
+                w <= 0 || h <= 0 || std::max(w, h) <= kPhotoW || gen->load() != request)
+                return;
+            Display::get_instance().send_display_task([this, gen, request, width, height, detail, w, h]() {
+                if (gen->load() != request || !zoomed_ || view_mode_ != ViewMode::Photo || !photo_pixels_) return;
+                detail_pixels_ = detail;
+                set_photo_descriptor(detail_dsc_, detail.get(), w, h);
+                lv_image_set_src(media_img_, &detail_dsc_);
+                // LVGL truncates transformed extents, so round up to cover the fitted image.
+                lv_image_set_scale_x(media_img_, (width * 256 + w - 1) / w);
+                lv_image_set_scale_y(media_img_, (height * 256 + h - 1) / h);
+                ESP_LOGI("Album", "Photo detail ready %dx%d for %dx%d", w, h, width, height);
+            });
+        });
 }
 
 void ScreenAlbum::show_photo_item(const MediaItem &item)
 {
     if (vid_hud_) lv_obj_add_flag(vid_hud_, LV_OBJ_FLAG_HIDDEN);
-    if (action_lbl_) {
-        lv_obj_set_style_text_font(action_lbl_, &font_icons, 0);
-        lv_label_set_text(action_lbl_, WI_SEARCH);
-    }
+    if (vid_time_lbl_) lv_obj_add_flag(vid_time_lbl_, LV_OBJ_FLAG_HIDDEN);
+    if (action_btn_) lv_obj_add_flag(action_btn_, LV_OBJ_FLAG_HIDDEN);
     if (media_img_) lv_obj_add_flag(media_img_, LV_OBJ_FLAG_HIDDEN);
     if (viewer_status_lbl_) {
         lv_label_set_text(viewer_status_lbl_, "正在读取照片...");
@@ -1194,12 +1483,13 @@ void ScreenAlbum::show_photo_item(const MediaItem &item)
         std::shared_ptr<uint16_t> decoded(pixels, heap_caps_free);
         int w = 0, h = 0;
         const bool ready = pixels && hw_jpeg::decode_file_to_rgb565(
-            path.c_str(), 2 * 1024 * 1024, pixels, kPhotoW, kPhotoH, &w, &h);
-        Display::get_instance().send_display_task([this, gen, req, decoded, ready, w, h]() {
+            path.c_str(), 2 * 1024 * 1024, pixels, kPhotoW, kPhotoH, &w, &h, true);
+        Display::get_instance().send_display_task([this, gen, req, decoded, ready, w, h, on_sd = path.starts_with("/sdcard/")]() {
             if (gen->load() != req || view_mode_ != ViewMode::Photo) return;
             if (!ready) {
                 if (viewer_status_lbl_) {
-                    lv_label_set_text(viewer_status_lbl_, "无法读取照片");
+                    lv_label_set_text(viewer_status_lbl_, on_sd && !storage::sd_ready() ?
+                                      storage::sd_unavailable_message() : "无法读取照片");
                     lv_obj_remove_flag(viewer_status_lbl_, LV_OBJ_FLAG_HIDDEN);
                 }
                 return;
@@ -1207,14 +1497,7 @@ void ScreenAlbum::show_photo_item(const MediaItem &item)
             lv_image_set_src(media_img_, nullptr);
             lv_image_cache_drop(&photo_dsc_);
             photo_pixels_ = decoded;
-            photo_dsc_ = {};
-            photo_dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
-            photo_dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
-            photo_dsc_.header.w = w;
-            photo_dsc_.header.h = h;
-            photo_dsc_.header.stride = w * 2;
-            photo_dsc_.data_size = static_cast<uint32_t>(w) * h * 2;
-            photo_dsc_.data = reinterpret_cast<const uint8_t *>(decoded.get());
+            set_photo_descriptor(photo_dsc_, decoded.get(), w, h);
             lv_obj_set_size(media_img_, w, h);
             lv_obj_center(media_img_);
             lv_image_set_src(media_img_, &photo_dsc_);
@@ -1280,8 +1563,9 @@ void ScreenAlbum::toggle_video_fit_mode()
         // aspect mode so toggling circle <-> square never seeks past the last video frame.
         show_video_item(item, 0, true, true);
     }
-    set_hud_visible(true);
-    schedule_hud_autohide();
+    if (hud_visible_ && !video_paused_) {
+        schedule_hud_autohide();
+    }
 }
 
 void ScreenAlbum::update_video_time(uint32_t position)
@@ -1314,6 +1598,7 @@ void ScreenAlbum::stop_video_playback()
     video_pixels_.reset();
     video_paused_ = video_ended_ = video_seeking_ = false;
     video_duration_ms_ = 0;
+
 }
 
 void ScreenAlbum::show_video_item(const MediaItem &item, uint32_t position, bool paused, bool keep_fit)
@@ -1389,8 +1674,8 @@ void ScreenAlbum::show_video_item(const MediaItem &item, uint32_t position, bool
         });
     };
 
-    auto on_error = [this, weak, gen, req](const std::string &err) {
-        Display::get_instance().send_display_task([this, weak, gen, req, err]() {
+    auto on_error = [this, weak, gen, req, on_sd = item.path.starts_with("/sdcard/")](const std::string &err) {
+        Display::get_instance().send_display_task([this, weak, gen, req, err, on_sd]() {
             if (gen->load() != req) return;
             auto owner = weak.lock();
             if (!owner || video_player_ != owner || view_mode_ != ViewMode::Video) return;
@@ -1400,7 +1685,8 @@ void ScreenAlbum::show_video_item(const MediaItem &item, uint32_t position, bool
             set_hud_visible(true);
             if (action_lbl_) lv_label_set_text(action_lbl_, WI_PLAY);
             if (viewer_status_lbl_) {
-                lv_label_set_text(viewer_status_lbl_, err.empty() ? "无法播放视频" : err.c_str());
+                lv_label_set_text(viewer_status_lbl_, on_sd && !storage::sd_ready() ?
+                                  storage::sd_unavailable_message() : (err.empty() ? "无法播放视频" : err.c_str()));
                 lv_obj_remove_flag(viewer_status_lbl_, LV_OBJ_FLAG_HIDDEN);
             }
         });
@@ -1482,12 +1768,11 @@ bool ScreenAlbum::on_exit(const std::string &to_state, const std::string &action
     is_active_.store(false, std::memory_order_release);
     ++*decode_request_;
     ++*scan_request_;
+    cancel_tap_timers();
     stop_video_playback();
     close_delete_modal();
     release_thumbnails();
-    if (media_img_) lv_image_set_src(media_img_, nullptr);
-    lv_image_cache_drop(&photo_dsc_);
-    photo_pixels_.reset();
+    release_photo();
     all_items_.clear();
     filtered_indices_.clear();
 
